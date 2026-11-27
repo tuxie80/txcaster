@@ -1,0 +1,698 @@
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use reqwest::blocking::Client;
+use socket2::{Domain, Protocol, Socket, Type};
+use url::Url;
+
+use crate::net_utils::{format_hms, get_all_local_ipv4s, get_local_lan_ip, parse_hms, xml_escape};
+
+pub const COMMON_DMR_ENDPOINTS: &[(u16, &str)] = &[
+    // Samsung Tizen / Orsay
+    (9197, "/dmr"),
+    (7676, "/dmr"),
+    (7676, "/smp_2_"),
+    (7676, "/smp_4_"),
+    (7676, "/smp_7_"),
+    (52235, "/dmr/SamsungMRDesc.xml"),
+    (9119, "/screen_sharing"),
+    // Sony Bravia
+    (52323, "/dmr.xml"),
+    // Panasonic Viera
+    (55000, "/dmr/ddd.xml"),
+    // LG / Philips / Android TV / Kodi / Generic UPnP
+    (49152, "/description.xml"),
+    (49153, "/description.xml"),
+    (49154, "/description.xml"),
+    (1400, "/xml/device_description.xml"),
+];
+
+#[derive(Debug, Clone)]
+pub struct TVDevice {
+    pub friendly_name: String,
+    pub manufacturer: String,
+    pub model_name: String,
+    pub host: String,
+    pub location: String,
+    pub av_transport_url: String,
+    #[allow(dead_code)]
+    pub rendering_control_url: Option<String>,
+    pub udn: String,
+    pub is_samsung: bool,
+}
+
+impl TVDevice {
+    pub fn display_label(&self) -> String {
+        let brand = self
+            .manufacturer
+            .split_whitespace()
+            .next()
+            .filter(|s| !s.is_empty())
+            .or(if self.is_samsung { Some("Samsung") } else { None })
+            .unwrap_or("");
+        let prefix = if !brand.is_empty() && !self.friendly_name.to_lowercase().contains(&brand.to_lowercase()) {
+            format!("[{brand}] ")
+        } else {
+            String::new()
+        };
+        let model = if !self.model_name.is_empty() && !self.friendly_name.contains(&self.model_name) {
+            format!(" ({})", self.model_name)
+        } else {
+            String::new()
+        };
+        format!("{prefix}{}{model} — {}", self.friendly_name, self.host)
+    }
+}
+
+fn http_client(timeout_secs: u64) -> Client {
+    Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(timeout_secs.min(3)))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+fn parse_ssdp_headers(raw: &[u8]) -> HashMap<String, String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut map = HashMap::new();
+    for line in text.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            map.insert(k.trim().to_ascii_uppercase(), v.trim().to_string());
+        }
+    }
+    map
+}
+
+fn direct_child_text(node: roxmltree::Node<'_, '_>, local_name: &str) -> String {
+    for child in node.children() {
+        if child.is_element() && child.tag_name().name() == local_name {
+            if let Some(txt) = child.text() {
+                return txt.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn fetch_device_description(location: &str, server_hint: &str, timeout_secs: u64) -> Option<TVDevice> {
+    let client = http_client(timeout_secs);
+    let resp = client.get(location).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let xml = resp.text().ok()?;
+    parse_device_description_xml(&xml, location, server_hint)
+}
+
+pub fn parse_device_description_xml(xml: &str, location: &str, server_hint: &str) -> Option<TVDevice> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+
+    let mut url_base = location.to_string();
+    for node in doc.descendants() {
+        if node.is_element() && node.tag_name().name() == "URLBase" {
+            if let Some(t) = node.text() {
+                let t = t.trim();
+                if !t.is_empty() {
+                    url_base = t.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    let base_url = Url::parse(&url_base).or_else(|_| Url::parse(location)).ok()?;
+
+    let device_node = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "device")?;
+
+    let host = Url::parse(location)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+
+    let mut friendly_name = direct_child_text(device_node, "friendlyName");
+    if friendly_name.is_empty() {
+        friendly_name = if host.is_empty() { "DLNA TV".to_string() } else { host.clone() };
+    }
+    let manufacturer = direct_child_text(device_node, "manufacturer");
+    let model_name = direct_child_text(device_node, "modelName");
+    let udn = direct_child_text(device_node, "UDN");
+
+    let mut av_transport_url: Option<String> = None;
+    let mut rendering_control_url: Option<String> = None;
+
+    for node in doc.descendants() {
+        if !node.is_element() || node.tag_name().name() != "service" {
+            continue;
+        }
+        let stype = direct_child_text(node, "serviceType");
+        let ctrl = direct_child_text(node, "controlURL");
+        if ctrl.is_empty() {
+            continue;
+        }
+        let full_ctrl = base_url.join(&ctrl).map(|u| u.to_string()).unwrap_or(ctrl);
+        if stype.contains("AVTransport") && av_transport_url.is_none() {
+            av_transport_url = Some(full_ctrl);
+        } else if stype.contains("RenderingControl") && rendering_control_url.is_none() {
+            rendering_control_url = Some(full_ctrl);
+        }
+    }
+
+    let av_transport_url = av_transport_url?;
+    let combined = format!("{friendly_name} {manufacturer} {model_name} {server_hint}").to_lowercase();
+    let is_samsung = combined.contains("samsung") || combined.contains("tizen");
+
+    Some(TVDevice {
+        friendly_name,
+        manufacturer,
+        model_name,
+        host,
+        location: location.to_string(),
+        av_transport_url,
+        rendering_control_url,
+        udn,
+        is_samsung,
+    })
+}
+
+fn is_tcp_port_open(ip: Ipv4Addr, port: u16, timeout_ms: u64) -> bool {
+    let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
+}
+
+fn check_samsung_rest_api(ip: &str) -> Option<String> {
+    let client = http_client(1);
+    let resp = client.get(format!("http://{ip}:8001/api/v2/")).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: serde_json::Value = resp.json().ok()?;
+    let name = val
+        .get("device")
+        .and_then(|d| d.get("name"))
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("name").and_then(|v| v.as_str()))
+        .unwrap_or("Samsung TV");
+    let model = val
+        .get("device")
+        .and_then(|d| d.get("modelName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    Some(format!("{name} ({model})").trim().to_string())
+}
+
+pub fn probe_tv_by_ip(ip_or_url: &str, timeout_secs: u64, log_cb: Option<&(dyn Fn(String) + Send + Sync)>) -> Option<TVDevice> {
+    let input = ip_or_url.trim();
+    if input.is_empty() {
+        return None;
+    }
+    if input.starts_with("http://") || input.starts_with("https://") {
+        return fetch_device_description(input, "", timeout_secs);
+    }
+
+    let ip: Ipv4Addr = input.parse().ok()?;
+    let mut unique_ports = Vec::new();
+    for &(p, _) in COMMON_DMR_ENDPOINTS {
+        if !unique_ports.contains(&p) {
+            unique_ports.push(p);
+        }
+    }
+
+    let open_ports: HashSet<u16> = unique_ports
+        .into_iter()
+        .filter(|&p| is_tcp_port_open(ip, p, 380))
+        .collect();
+
+    for &(port, path) in COMMON_DMR_ENDPOINTS {
+        if !open_ports.contains(&port) {
+            continue;
+        }
+        let url = format!("http://{ip}:{port}{path}");
+        if let Some(dev) = fetch_device_description(&url, "", timeout_secs) {
+            return Some(dev);
+        }
+    }
+
+    if let Some(cb) = log_cb {
+        if let Some(tizen) = check_samsung_rest_api(input) {
+            cb(format!(
+                "Na {input} nalezena Samsung TV ({tizen}) na portu 8001, ale DLNA DMR port (9197/7676) neodpověděl."
+            ));
+        }
+    }
+    None
+}
+
+fn ssdp_search_on_interface(iface_ip: Ipv4Addr, timeout_secs: f32) -> (HashMap<String, String>, HashSet<String>) {
+    let mut locations = HashMap::new();
+    let mut hosts = HashSet::new();
+
+    let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+        Ok(s) => s,
+        Err(_) => return (locations, hosts),
+    };
+    let _ = sock.set_reuse_address(true);
+    let _ = sock.set_multicast_ttl_v4(3);
+
+    if !iface_ip.is_unspecified() {
+        let _ = sock.set_multicast_if_v4(&iface_ip);
+        let bind_addr = SocketAddrV4::new(iface_ip, 0);
+        if sock.bind(&bind_addr.into()).is_err() {
+            let _ = sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into());
+        }
+    } else {
+        let _ = sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into());
+    }
+
+    let std_sock: std::net::UdpSocket = sock.into();
+    let multicast_dest = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
+    let targets = [
+        "urn:schemas-upnp-org:device:MediaRenderer:1",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "upnp:rootdevice",
+        "ssdp:all",
+    ];
+
+    for _ in 0..2 {
+        for st in targets {
+            let msg = format!(
+                "M-SEARCH * HTTP/1.1\r\n\
+                 HOST: 239.255.255.250:1900\r\n\
+                 MAN: \"ssdp:discover\"\r\n\
+                 MX: 2\r\n\
+                 ST: {st}\r\n\
+                 USER-AGENT: TxCaster/0.1 UPnP/1.1\r\n\r\n"
+            );
+            let _ = std_sock.send_to(msg.as_bytes(), multicast_dest);
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs_f32(timeout_secs);
+    let mut buf = [0u8; 8192];
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let _ = std_sock.set_read_timeout(Some(rem.min(Duration::from_millis(350))));
+        match std_sock.recv_from(&mut buf) {
+            Ok((n, addr)) => {
+                hosts.insert(addr.ip().to_string());
+                let headers = parse_ssdp_headers(&buf[..n]);
+                if let Some(loc) = headers.get("LOCATION") {
+                    locations
+                        .entry(loc.clone())
+                        .or_insert_with(|| headers.get("SERVER").cloned().unwrap_or_default());
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+
+    (locations, hosts)
+}
+
+fn scan_lan_for_tvs(log_cb: Arc<dyn Fn(String) + Send + Sync>) -> Vec<TVDevice> {
+    let local_ip = get_local_lan_ip("8.8.8.8");
+    if local_ip.is_loopback() || local_ip.is_unspecified() {
+        return Vec::new();
+    }
+    let octets = local_ip.octets();
+    let subnet_prefix = format!("{}.{}.{}.", octets[0], octets[1], octets[2]);
+    log_cb(format!(
+        "SSDP nic nenašlo – spouštím záložní TCP sken {subnet_prefix}0/24 (DLNA porty Smart TV)..."
+    ));
+
+    let all_ips: Vec<Ipv4Addr> = (1u8..=254)
+        .map(|last| Ipv4Addr::new(octets[0], octets[1], octets[2], last))
+        .filter(|&ip| ip != local_ip)
+        .collect();
+
+    // Parallel scan in chunks of ~8 hosts per worker (~32 workers) -> ~1.5s total
+    let mut handles = Vec::new();
+    for chunk in all_ips.chunks(8) {
+        let ips = chunk.to_vec();
+        handles.push(thread::spawn(move || {
+            let mut found = Vec::new();
+            for ip in ips {
+                for port in [9197u16, 7676, 52323, 55000, 8001] {
+                    if is_tcp_port_open(ip, port, 240) {
+                        found.push(ip);
+                        break;
+                    }
+                }
+            }
+            found
+        }));
+    }
+
+    let mut candidates = Vec::new();
+    for h in handles {
+        if let Ok(mut v) = h.join() {
+            candidates.append(&mut v);
+        }
+    }
+
+    if !candidates.is_empty() {
+        let list: Vec<String> = candidates.iter().map(|ip| ip.to_string()).collect();
+        log_cb(format!("TCP sken našel potenciální TV na IP: {}", list.join(", ")));
+    }
+
+    let mut probe_handles = Vec::new();
+    for ip in candidates {
+        let cb = Arc::clone(&log_cb);
+        probe_handles.push(thread::spawn(move || {
+            probe_tv_by_ip(&ip.to_string(), 2, Some(cb.as_ref()))
+        }));
+    }
+
+    let mut devices = Vec::new();
+    for h in probe_handles {
+        if let Ok(Some(dev)) = h.join() {
+            devices.push(dev);
+        }
+    }
+    devices
+}
+
+pub fn discover_dlna_tvs(
+    timeout_secs: f32,
+    log_cb: Arc<dyn Fn(String) + Send + Sync>,
+    fallback_lan_scan: bool,
+) -> Vec<TVDevice> {
+    let ifaces = get_all_local_ipv4s();
+    let iface_strs: Vec<String> = ifaces.iter().map(|i| i.to_string()).collect();
+    log_cb(format!("SSDP hledání na síťových rozhraních: {}", iface_strs.join(", ")));
+
+    let mut handles = Vec::new();
+    for ip in &ifaces {
+        let ip = *ip;
+        handles.push(thread::spawn(move || ssdp_search_on_interface(ip, timeout_secs)));
+    }
+
+    let mut locations: HashMap<String, String> = HashMap::new();
+    let mut ssdp_hosts: HashSet<String> = HashSet::new();
+    for h in handles {
+        if let Ok((locs, hosts)) = h.join() {
+            for (k, v) in locs {
+                locations.entry(k).or_insert(v);
+            }
+            ssdp_hosts.extend(hosts);
+        }
+    }
+
+    log_cb(format!(
+        "SSDP přijalo {} URL ze {} zařízení v síti.",
+        locations.len(),
+        ssdp_hosts.len()
+    ));
+
+    let mut devices: Vec<TVDevice> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut found_hosts: HashSet<String> = HashSet::new();
+
+    fn push_unique(
+        devices: &mut Vec<TVDevice>,
+        seen_keys: &mut HashSet<String>,
+        found_hosts: &mut HashSet<String>,
+        dev: TVDevice,
+    ) {
+        let key = if !dev.udn.is_empty() {
+            dev.udn.clone()
+        } else {
+            dev.av_transport_url.clone()
+        };
+        if seen_keys.insert(key) {
+            if !dev.host.is_empty() {
+                found_hosts.insert(dev.host.clone());
+            }
+            devices.push(dev);
+        }
+    }
+
+    // 1) Fetch all SSDP LOCATION XMLs in parallel
+    let mut fetch_handles = Vec::new();
+    for (loc, srv) in locations {
+        fetch_handles.push(thread::spawn(move || fetch_device_description(&loc, &srv, 2)));
+    }
+    for h in fetch_handles {
+        if let Ok(Some(dev)) = h.join() {
+            push_unique(&mut devices, &mut seen_keys, &mut found_hosts, dev);
+        }
+    }
+
+    // 2) Probe hosts seen via SSDP (e.g. Samsung DIAL :7678) that didn't expose AVTransport directly
+    let local_set: HashSet<String> = iface_strs.into_iter().collect();
+    let mut probe_handles = Vec::new();
+    for host in ssdp_hosts {
+        if !found_hosts.contains(&host) && !local_set.contains(&host) {
+            probe_handles.push(thread::spawn(move || probe_tv_by_ip(&host, 2, None)));
+        }
+    }
+    for h in probe_handles {
+        if let Ok(Some(dev)) = h.join() {
+            push_unique(&mut devices, &mut seen_keys, &mut found_hosts, dev);
+        }
+    }
+
+    // 3) Fallback TCP LAN scan if multicast SSDP found nothing
+    if devices.is_empty() && fallback_lan_scan {
+        for dev in scan_lan_for_tvs(Arc::clone(&log_cb)) {
+            push_unique(&mut devices, &mut seen_keys, &mut found_hosts, dev);
+        }
+    }
+
+    devices.sort_by(|a, b| {
+        (!a.is_samsung)
+            .cmp(&(!b.is_samsung))
+            .then_with(|| a.friendly_name.to_lowercase().cmp(&b.friendly_name.to_lowercase()))
+    });
+    devices
+}
+
+// =============================================================================
+// DIDL-Lite + UPnP AVTransport SOAP Controller
+// =============================================================================
+
+pub fn build_didl_lite(
+    title: &str,
+    video_url: &str,
+    mime_type: &str,
+    duration_sec: f64,
+    file_size: Option<u64>,
+    seekable_bytes: bool,
+    subtitle_url: Option<&str>,
+) -> String {
+    let op_flag = if seekable_bytes { "01" } else { "00" };
+    let ci_flag = if seekable_bytes { "0" } else { "1" };
+    let dlna_flags = format!(
+        "DLNA.ORG_OP={op_flag};DLNA.ORG_CI={ci_flag};DLNA.ORG_FLAGS=01700000000000000000000000000000"
+    );
+    let protocol_info = format!("http-get:*:{mime_type}:{dlna_flags}");
+
+    let mut res_attrs = vec![format!("protocolInfo=\"{}\"", xml_escape(&protocol_info))];
+    if duration_sec > 0.0 {
+        res_attrs.push(format!("duration=\"{}\"", format_hms(duration_sec)));
+    }
+    if let Some(sz) = file_size.filter(|&s| s > 0) {
+        res_attrs.push(format!("size=\"{sz}\""));
+    }
+
+    let sub_xml = if let Some(sub) = subtitle_url {
+        let esc = xml_escape(sub);
+        format!(
+            "<sec:CaptionInfoEx sec:type=\"srt\">{esc}</sec:CaptionInfoEx>\
+             <sec:CaptionInfo sec:type=\"srt\">{esc}</sec:CaptionInfo>\
+             <pv:subtitleFileType>SRT</pv:subtitleFileType>\
+             <pv:subtitleFileUri>{esc}</pv:subtitleFileUri>\
+             <res protocolInfo=\"http-get:*:text/srt:*\">{esc}</res>"
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
+         xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+         xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" \
+         xmlns:sec=\"http://www.sec.co.kr/\" \
+         xmlns:pv=\"http://www.pv.com/pvns/\">\
+         <item id=\"0\" parentID=\"-1\" restricted=\"1\">\
+         <dc:title>{}</dc:title>\
+         <upnp:class>object.item.videoItem.movie</upnp:class>\
+         <res {}>{}</res>\
+         {sub_xml}\
+         </item>\
+         </DIDL-Lite>",
+        xml_escape(title),
+        res_attrs.join(" "),
+        xml_escape(video_url)
+    )
+}
+
+#[derive(Clone)]
+pub struct DLNAController {
+    pub device: TVDevice,
+    client: Client,
+}
+
+impl DLNAController {
+    const SERVICE_TYPE: &'static str = "urn:schemas-upnp-org:service:AVTransport:1";
+
+    pub fn new(device: TVDevice) -> Self {
+        Self {
+            device,
+            client: http_client(5),
+        }
+    }
+
+    fn soap_call(&self, action: &str, body_inner: &str) -> Result<String, String> {
+        let envelope = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+             <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
+             s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
+             <s:Body>\
+             <u:{action} xmlns:u=\"{svc}\">{body_inner}</u:{action}>\
+             </s:Body>\
+             </s:Envelope>",
+            svc = Self::SERVICE_TYPE
+        );
+
+        let resp = self
+            .client
+            .post(&self.device.av_transport_url)
+            .header("Content-Type", "text/xml; charset=\"utf-8\"")
+            .header("SOAPACTION", format!("\"{}#{action}\"", Self::SERVICE_TYPE))
+            .header("Connection", "close")
+            .body(envelope)
+            .send()
+            .map_err(|e| format!("UPnP SOAP {action} chyba spojení: {e}"))?;
+
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            let preview: String = text.chars().take(250).collect();
+            return Err(format!("UPnP SOAP {action} chyba HTTP {status}: {preview}"));
+        }
+        Ok(text)
+    }
+
+    pub fn set_av_transport_uri(&self, uri: &str, didl_metadata: &str) -> Result<(), String> {
+        let inner = format!(
+            "<InstanceID>0</InstanceID>\
+             <CurrentURI>{}</CurrentURI>\
+             <CurrentURIMetaData>{}</CurrentURIMetaData>",
+            xml_escape(uri),
+            xml_escape(didl_metadata)
+        );
+        self.soap_call("SetAVTransportURI", &inner).map(|_| ())
+    }
+
+    pub fn play(&self) -> Result<(), String> {
+        self.soap_call("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+            .map(|_| ())
+    }
+
+    pub fn pause(&self) -> Result<(), String> {
+        self.soap_call("Pause", "<InstanceID>0</InstanceID>").map(|_| ())
+    }
+
+    pub fn stop(&self) -> Result<(), String> {
+        self.soap_call("Stop", "<InstanceID>0</InstanceID>").map(|_| ())
+    }
+
+    pub fn seek(&self, target_sec: f64) -> Result<(), String> {
+        let target = format_hms(target_sec);
+        let inner = format!(
+            "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>{target}</Target>"
+        );
+        self.soap_call("Seek", &inner).map(|_| ())
+    }
+
+    pub fn get_position_info(&self) -> Result<(f64, f64), String> {
+        let xml = self.soap_call("GetPositionInfo", "<InstanceID>0</InstanceID>")?;
+        let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("Neplatné XML: {e}"))?;
+        let mut rel_time = 0.0;
+        let mut duration = 0.0;
+        for node in doc.descendants() {
+            if !node.is_element() {
+                continue;
+            }
+            match node.tag_name().name() {
+                "RelTime" => {
+                    if let Some(t) = node.text() {
+                        rel_time = parse_hms(t);
+                    }
+                }
+                "TrackDuration" => {
+                    if let Some(t) = node.text() {
+                        duration = parse_hms(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((rel_time, duration))
+    }
+
+    pub fn get_transport_state(&self) -> Result<String, String> {
+        let xml = self.soap_call("GetTransportInfo", "<InstanceID>0</InstanceID>")?;
+        let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("Neplatné XML: {e}"))?;
+        for node in doc.descendants() {
+            if node.is_element() && node.tag_name().name() == "CurrentTransportState" {
+                if let Some(t) = node.text() {
+                    return Ok(t.trim().to_string());
+                }
+            }
+        }
+        Ok("UNKNOWN".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_didl_lite_valid_xml() {
+        let xml = build_didl_lite(
+            "Dune & Part 2",
+            "http://192.168.0.10:8200/video/abc.mkv",
+            "video/x-matroska",
+            5400.0,
+            Some(123456),
+            true,
+            Some("http://192.168.0.10:8200/subtitles/abc.srt"),
+        );
+        assert!(roxmltree::Document::parse(&xml).is_ok());
+        assert!(xml.contains("sec:CaptionInfoEx"));
+        assert!(xml.contains("pv:subtitleFileUri"));
+        assert!(xml.contains("01:30:00"));
+    }
+
+    #[test]
+    fn test_parse_samsung_dmr_xml() {
+        let sample = r#"<?xml version="1.0"?>
+        <root xmlns="urn:schemas-upnp-org:device-1-0">
+          <device>
+            <friendlyName>[TV] Samsung Q80T</friendlyName>
+            <manufacturer>Samsung Electronics</manufacturer>
+            <modelName>QE55Q80T</modelName>
+            <UDN>uuid:1234</UDN>
+            <serviceList>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                <controlURL>/upnp/control/AVTransport1</controlURL>
+              </service>
+            </serviceList>
+          </device>
+        </root>"#;
+        let dev = parse_device_description_xml(sample, "http://192.168.0.50:9197/dmr", "").unwrap();
+        assert!(dev.is_samsung);
+        assert_eq!(dev.av_transport_url, "http://192.168.0.50:9197/upnp/control/AVTransport1");
+    }
+}

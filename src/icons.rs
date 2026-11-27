@@ -1,0 +1,204 @@
+use eframe::egui::{self, Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub enum Icon {
+    Cast,
+    Play,
+    Pause,
+    Stop,
+    Rewind,
+    Forward,
+    Refresh,
+    Folder,
+    Subtitles,
+    Clear,
+    Terminal,
+}
+
+fn snap_px(v: f32, ppp: f32) -> f32 {
+    (v * ppp).round() / ppp
+}
+
+fn snap_pos(p: Pos2, ppp: f32) -> Pos2 {
+    pos2(snap_px(p.x, ppp), snap_px(p.y, ppp))
+}
+
+fn snap_rect(r: Rect, ppp: f32) -> Rect {
+    Rect::from_min_max(snap_pos(r.min, ppp), snap_pos(r.max, ppp))
+}
+
+pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let ppp = painter.pixels_per_point().max(1.0);
+    let c = snap_pos(rect.center(), ppp);
+    let s = rect.width().min(rect.height());
+    let sw = ((s * 0.115).clamp(1.3, 2.0) * ppp).round().max(1.0) / ppp;
+    let stroke = Stroke::new(sw, color);
+
+    match icon {
+        Icon::Play => {
+            let r = s * 0.36;
+            let pts = vec![
+                pos2(c.x - r * 0.65, c.y - r),
+                pos2(c.x + r * 0.95, c.y),
+                pos2(c.x - r * 0.65, c.y + r),
+            ];
+            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        Icon::Pause => {
+            let bw = (s * 0.22).max(2.5);
+            let bh = s * 0.66;
+            let gap = s * 0.15;
+            let left = snap_rect(
+                Rect::from_center_size(pos2(c.x - gap - bw * 0.5, c.y), vec2(bw, bh)),
+                ppp,
+            );
+            let right = snap_rect(
+                Rect::from_center_size(pos2(c.x + gap + bw * 0.5, c.y), vec2(bw, bh)),
+                ppp,
+            );
+            painter.rect_filled(left, 1.5, color);
+            painter.rect_filled(right, 1.5, color);
+        }
+        Icon::Stop => {
+            let side = s * 0.58;
+            let r = snap_rect(Rect::from_center_size(c, Vec2::splat(side)), ppp);
+            painter.rect_filled(r, 2.0, color);
+        }
+        Icon::Rewind => {
+            let r = s * 0.30;
+            for dx in [-r * 0.62, r * 0.52] {
+                let pts = vec![
+                    pos2(c.x + dx + r * 0.55, c.y - r * 0.9),
+                    pos2(c.x + dx - r * 0.75, c.y),
+                    pos2(c.x + dx + r * 0.55, c.y + r * 0.9),
+                ];
+                painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+            }
+        }
+        Icon::Forward => {
+            let r = s * 0.30;
+            for dx in [-r * 0.52, r * 0.62] {
+                let pts = vec![
+                    pos2(c.x + dx - r * 0.55, c.y - r * 0.9),
+                    pos2(c.x + dx + r * 0.75, c.y),
+                    pos2(c.x + dx - r * 0.55, c.y + r * 0.9),
+                ];
+                painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+            }
+        }
+        Icon::Cast => {
+            // TV frame + bottom-left broadcast arcs
+            let frame = snap_rect(
+                Rect::from_center_size(c, vec2(s * 0.84, s * 0.64)),
+                ppp,
+            );
+            let pts = [
+                pos2(frame.left(), frame.top() + frame.height() * 0.32),
+                frame.left_top(),
+                frame.right_top(),
+                frame.right_bottom(),
+                pos2(frame.left() + frame.width() * 0.56, frame.bottom()),
+            ];
+            painter.add(Shape::line(pts.to_vec(), stroke));
+
+            // 2 quarter-circle broadcast arcs + origin dot
+            let origin = pos2(frame.left() + sw * 0.6, frame.bottom() - sw * 0.6);
+            painter.circle_filled(origin, sw * 0.95, color);
+            for radius in [s * 0.19, s * 0.33] {
+                let mut arc = Vec::with_capacity(9);
+                for i in 0..=8 {
+                    let a = (i as f32 / 8.0) * std::f32::consts::FRAC_PI_2;
+                    arc.push(pos2(origin.x + radius * a.cos(), origin.y - radius * a.sin()));
+                }
+                painter.add(Shape::line(arc, stroke));
+            }
+        }
+        Icon::Refresh => {
+            let rad = s * 0.34;
+            let mut pts = Vec::with_capacity(18);
+            for i in 0..=16 {
+                let a = -0.5 + (i as f32 / 16.0) * (std::f32::consts::TAU * 0.78);
+                pts.push(pos2(c.x + rad * a.cos(), c.y + rad * a.sin()));
+            }
+            painter.add(Shape::line(pts, stroke));
+            let tip = pos2(c.x + rad * (-0.5f32).cos(), c.y + rad * (-0.5f32).sin());
+            painter.line_segment([tip, pos2(tip.x - s * 0.18, tip.y - s * 0.04)], stroke);
+            painter.line_segment([tip, pos2(tip.x + s * 0.03, tip.y - s * 0.20)], stroke);
+        }
+        Icon::Folder => {
+            let r = snap_rect(Rect::from_center_size(c, vec2(s * 0.80, s * 0.60)), ppp);
+            let pts = vec![
+                pos2(r.left(), r.bottom()),
+                pos2(r.left(), r.top()),
+                pos2(r.left() + r.width() * 0.38, r.top()),
+                pos2(r.left() + r.width() * 0.48, r.top() + r.height() * 0.22),
+                pos2(r.right(), r.top() + r.height() * 0.22),
+                pos2(r.right(), r.bottom()),
+                pos2(r.left(), r.bottom()),
+            ];
+            painter.add(Shape::line(pts, stroke));
+        }
+        Icon::Subtitles => {
+            let r = snap_rect(Rect::from_center_size(c, vec2(s * 0.82, s * 0.58)), ppp);
+            painter.rect_stroke(r, 2.5, stroke, StrokeKind::Inside);
+            let y1 = snap_px(r.top() + r.height() * 0.52, ppp);
+            let y2 = snap_px(r.top() + r.height() * 0.74, ppp);
+            painter.line_segment([pos2(r.left() + r.width() * 0.18, y1), pos2(r.left() + r.width() * 0.52, y1)], stroke);
+            painter.line_segment([pos2(r.left() + r.width() * 0.62, y1), pos2(r.right() - r.width() * 0.18, y1)], stroke);
+            painter.line_segment([pos2(r.left() + r.width() * 0.18, y2), pos2(r.left() + r.width() * 0.36, y2)], stroke);
+            painter.line_segment([pos2(r.left() + r.width() * 0.46, y2), pos2(r.right() - r.width() * 0.18, y2)], stroke);
+        }
+        Icon::Clear => {
+            let d = s * 0.26;
+            painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], stroke);
+            painter.line_segment([pos2(c.x + d, c.y - d), pos2(c.x - d, c.y + d)], stroke);
+        }
+        Icon::Terminal => {
+            let r = snap_rect(Rect::from_center_size(c, vec2(s * 0.80, s * 0.62)), ppp);
+            painter.rect_stroke(r, 2.5, stroke, StrokeKind::Inside);
+            let x0 = r.left() + r.width() * 0.22;
+            let mid_y = r.center().y;
+            painter.add(Shape::line(
+                vec![
+                    pos2(x0, mid_y - r.height() * 0.18),
+                    pos2(x0 + r.width() * 0.16, mid_y),
+                    pos2(x0, mid_y + r.height() * 0.18),
+                ],
+                stroke,
+            ));
+            painter.line_segment(
+                [
+                    pos2(r.center().x, mid_y + r.height() * 0.16),
+                    pos2(r.right() - r.width() * 0.20, mid_y + r.height() * 0.16),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    tooltip: &str,
+    size: f32,
+    fg: Color32,
+    bg: Color32,
+    hover_bg: Color32,
+    border: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.hovered() { hover_bg } else { bg };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(7),
+            fill,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        draw(ui.painter(), rect.shrink(size * 0.22), icon, fg);
+    }
+    resp.on_hover_text(tooltip)
+}

@@ -1,0 +1,14 @@
+/target/
+/rust-cast/
+/ffmpeg.exe
+/ffprobe.exe
+/ffmpeg
+/ffprobe
+/txcaster.exe
+/txcaster
+*.zip
+*.tar.xz
+*.part
+__pycache__/
+.DS_Store
+Thumbs.db
