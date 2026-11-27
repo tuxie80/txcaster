@@ -2,17 +2,14 @@ use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
 /// Returns the primary outbound IPv4 address for reaching `target_ip` (does not transmit packets).
 pub fn get_local_lan_ip(target_ip: &str) -> Ipv4Addr {
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        let dest = format!("{target_ip}:80");
-        if sock.connect(&dest).is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                if let IpAddr::V4(ip) = local.ip() {
-                    if !ip.is_loopback() && !ip.is_unspecified() {
-                        return ip;
-                    }
-                }
-            }
-        }
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect(format!("{target_ip}:80")).is_ok()
+        && let Ok(local) = sock.local_addr()
+        && let IpAddr::V4(ip) = local.ip()
+        && !ip.is_loopback()
+        && !ip.is_unspecified()
+    {
+        return ip;
     }
 
     for ip in get_all_local_ipv4s() {
@@ -26,16 +23,15 @@ pub fn get_local_lan_ip(target_ip: &str) -> Ipv4Addr {
 /// Enumerates all active non-loopback, non-link-local IPv4 interface addresses (primary first).
 pub fn get_all_local_ipv4s() -> Vec<Ipv4Addr> {
     let mut ips = Vec::new();
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                if let IpAddr::V4(ip) = local.ip() {
-                    if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
-                        ips.push(ip);
-                    }
-                }
-            }
-        }
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("8.8.8.8:80").is_ok()
+        && let Ok(local) = sock.local_addr()
+        && let IpAddr::V4(ip) = local.ip()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+    {
+        ips.push(ip);
     }
 
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
@@ -43,10 +39,13 @@ pub fn get_all_local_ipv4s() -> Vec<Ipv4Addr> {
             if iface.is_loopback() {
                 continue;
             }
-            if let IpAddr::V4(ip) = iface.ip() {
-                if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && !ips.contains(&ip) {
-                    ips.push(ip);
-                }
+            if let IpAddr::V4(ip) = iface.ip()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !ips.contains(&ip)
+            {
+                ips.push(ip);
             }
         }
     }
@@ -69,7 +68,10 @@ pub fn format_hms(seconds: f64) -> String {
 /// Parses `HH:MM:SS(.ms)` into seconds.
 pub fn parse_hms(hms: &str) -> f64 {
     let trimmed = hms.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NOT_IMPLEMENTED") || trimmed.eq_ignore_ascii_case("NONE") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("NOT_IMPLEMENTED")
+        || trimmed.eq_ignore_ascii_case("NONE")
+    {
         return 0.0;
     }
     let parts: Vec<&str> = trimmed.split(':').collect();

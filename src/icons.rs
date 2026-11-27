@@ -178,6 +178,7 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn icon_button(
     ui: &mut egui::Ui,
     icon: Icon,

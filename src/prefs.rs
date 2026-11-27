@@ -41,18 +41,17 @@ fn prefs_path() -> PathBuf {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        return base.join("TxCaster").join("preferences.json");
+        base.join("TxCaster").join("preferences.json")
     }
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        return home
-            .join("Library")
+        home.join("Library")
             .join("Application Support")
             .join("TxCaster")
-            .join("preferences.json");
+            .join("preferences.json")
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {

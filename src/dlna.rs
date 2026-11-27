@@ -8,6 +8,7 @@ use reqwest::blocking::Client;
 use socket2::{Domain, Protocol, Socket, Type};
 use url::Url;
 
+use crate::APP_VERSION;
 use crate::net_utils::{format_hms, get_all_local_ipv4s, get_local_lan_ip, parse_hms, xml_escape};
 
 pub const COMMON_DMR_ENDPOINTS: &[(u16, &str)] = &[
@@ -88,10 +89,11 @@ fn parse_ssdp_headers(raw: &[u8]) -> HashMap<String, String> {
 
 fn direct_child_text(node: roxmltree::Node<'_, '_>, local_name: &str) -> String {
     for child in node.children() {
-        if child.is_element() && child.tag_name().name() == local_name {
-            if let Some(txt) = child.text() {
-                return txt.trim().to_string();
-            }
+        if child.is_element()
+            && child.tag_name().name() == local_name
+            && let Some(txt) = child.text()
+        {
+            return txt.trim().to_string();
         }
     }
     String::new()
@@ -112,13 +114,14 @@ pub fn parse_device_description_xml(xml: &str, location: &str, server_hint: &str
 
     let mut url_base = location.to_string();
     for node in doc.descendants() {
-        if node.is_element() && node.tag_name().name() == "URLBase" {
-            if let Some(t) = node.text() {
-                let t = t.trim();
-                if !t.is_empty() {
-                    url_base = t.to_string();
-                    break;
-                }
+        if node.is_element()
+            && node.tag_name().name() == "URLBase"
+            && let Some(t) = node.text()
+        {
+            let t = t.trim();
+            if !t.is_empty() {
+                url_base = t.to_string();
+                break;
             }
         }
     }
@@ -204,7 +207,11 @@ fn check_samsung_rest_api(ip: &str) -> Option<String> {
     Some(format!("{name} ({model})").trim().to_string())
 }
 
-pub fn probe_tv_by_ip(ip_or_url: &str, timeout_secs: u64, log_cb: Option<&(dyn Fn(String) + Send + Sync)>) -> Option<TVDevice> {
+pub fn probe_tv_by_ip(
+    ip_or_url: &str,
+    timeout_secs: u64,
+    log_cb: Option<&(dyn Fn(String) + Send + Sync)>,
+) -> Option<TVDevice> {
     let input = ip_or_url.trim();
     if input.is_empty() {
         return None;
@@ -236,12 +243,12 @@ pub fn probe_tv_by_ip(ip_or_url: &str, timeout_secs: u64, log_cb: Option<&(dyn F
         }
     }
 
-    if let Some(cb) = log_cb {
-        if let Some(tizen) = check_samsung_rest_api(input) {
-            cb(format!(
-                "Na {input} nalezena Samsung TV ({tizen}) na portu 8001, ale DLNA DMR port (9197/7676) neodpověděl."
-            ));
-        }
+    if let Some(cb) = log_cb
+        && let Some(tizen) = check_samsung_rest_api(input)
+    {
+        cb(format!(
+            "Samsung TV ({tizen}) detected on {input}:8001, but DLNA DMR port (9197/7676) did not respond."
+        ));
     }
     None
 }
@@ -284,7 +291,7 @@ fn ssdp_search_on_interface(iface_ip: Ipv4Addr, timeout_secs: f32) -> (HashMap<S
                  MAN: \"ssdp:discover\"\r\n\
                  MX: 2\r\n\
                  ST: {st}\r\n\
-                 USER-AGENT: TxCaster/0.1 UPnP/1.1\r\n\r\n"
+                 USER-AGENT: TxCaster/{APP_VERSION} UPnP/1.1\r\n\r\n"
             );
             let _ = std_sock.send_to(msg.as_bytes(), multicast_dest);
         }
@@ -324,7 +331,7 @@ fn scan_lan_for_tvs(log_cb: Arc<dyn Fn(String) + Send + Sync>) -> Vec<TVDevice> 
     let octets = local_ip.octets();
     let subnet_prefix = format!("{}.{}.{}.", octets[0], octets[1], octets[2]);
     log_cb(format!(
-        "SSDP nic nenašlo – spouštím záložní TCP sken {subnet_prefix}0/24 (DLNA porty Smart TV)..."
+        "SSDP found no renderers — running fallback TCP scan on {subnet_prefix}0/24..."
     ));
 
     let all_ips: Vec<Ipv4Addr> = (1u8..=254)
@@ -332,7 +339,6 @@ fn scan_lan_for_tvs(log_cb: Arc<dyn Fn(String) + Send + Sync>) -> Vec<TVDevice> 
         .filter(|&ip| ip != local_ip)
         .collect();
 
-    // Parallel scan in chunks of ~8 hosts per worker (~32 workers) -> ~1.5s total
     let mut handles = Vec::new();
     for chunk in all_ips.chunks(8) {
         let ips = chunk.to_vec();
@@ -359,7 +365,7 @@ fn scan_lan_for_tvs(log_cb: Arc<dyn Fn(String) + Send + Sync>) -> Vec<TVDevice> 
 
     if !candidates.is_empty() {
         let list: Vec<String> = candidates.iter().map(|ip| ip.to_string()).collect();
-        log_cb(format!("TCP sken našel potenciální TV na IP: {}", list.join(", ")));
+        log_cb(format!("TCP scan found candidate host(s): {}", list.join(", ")));
     }
 
     let mut probe_handles = Vec::new();
@@ -386,7 +392,7 @@ pub fn discover_dlna_tvs(
 ) -> Vec<TVDevice> {
     let ifaces = get_all_local_ipv4s();
     let iface_strs: Vec<String> = ifaces.iter().map(|i| i.to_string()).collect();
-    log_cb(format!("SSDP hledání na síťových rozhraních: {}", iface_strs.join(", ")));
+    log_cb(format!("SSDP scan on interface(s): {}", iface_strs.join(", ")));
 
     let mut handles = Vec::new();
     for ip in &ifaces {
@@ -406,7 +412,7 @@ pub fn discover_dlna_tvs(
     }
 
     log_cb(format!(
-        "SSDP přijalo {} URL ze {} zařízení v síti.",
+        "SSDP received {} URL(s) from {} host(s).",
         locations.len(),
         ssdp_hosts.len()
     ));
@@ -434,7 +440,6 @@ pub fn discover_dlna_tvs(
         }
     }
 
-    // 1) Fetch all SSDP LOCATION XMLs in parallel
     let mut fetch_handles = Vec::new();
     for (loc, srv) in locations {
         fetch_handles.push(thread::spawn(move || fetch_device_description(&loc, &srv, 2)));
@@ -445,7 +450,6 @@ pub fn discover_dlna_tvs(
         }
     }
 
-    // 2) Probe hosts seen via SSDP (e.g. Samsung DIAL :7678) that didn't expose AVTransport directly
     let local_set: HashSet<String> = iface_strs.into_iter().collect();
     let mut probe_handles = Vec::new();
     for host in ssdp_hosts {
@@ -459,7 +463,6 @@ pub fn discover_dlna_tvs(
         }
     }
 
-    // 3) Fallback TCP LAN scan if multicast SSDP found nothing
     if devices.is_empty() && fallback_lan_scan {
         for dev in scan_lan_for_tvs(Arc::clone(&log_cb)) {
             push_unique(&mut devices, &mut seen_keys, &mut found_hosts, dev);
@@ -570,13 +573,13 @@ impl DLNAController {
             .header("Connection", "close")
             .body(envelope)
             .send()
-            .map_err(|e| format!("UPnP SOAP {action} chyba spojení: {e}"))?;
+            .map_err(|e| format!("UPnP SOAP {action} connection error: {e}"))?;
 
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
         if !status.is_success() {
             let preview: String = text.chars().take(250).collect();
-            return Err(format!("UPnP SOAP {action} chyba HTTP {status}: {preview}"));
+            return Err(format!("UPnP SOAP {action} HTTP {status}: {preview}"));
         }
         Ok(text)
     }
@@ -615,7 +618,7 @@ impl DLNAController {
 
     pub fn get_position_info(&self) -> Result<(f64, f64), String> {
         let xml = self.soap_call("GetPositionInfo", "<InstanceID>0</InstanceID>")?;
-        let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("Neplatné XML: {e}"))?;
+        let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("Invalid XML: {e}"))?;
         let mut rel_time = 0.0;
         let mut duration = 0.0;
         for node in doc.descendants() {
@@ -641,12 +644,13 @@ impl DLNAController {
 
     pub fn get_transport_state(&self) -> Result<String, String> {
         let xml = self.soap_call("GetTransportInfo", "<InstanceID>0</InstanceID>")?;
-        let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("Neplatné XML: {e}"))?;
+        let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("Invalid XML: {e}"))?;
         for node in doc.descendants() {
-            if node.is_element() && node.tag_name().name() == "CurrentTransportState" {
-                if let Some(t) = node.text() {
-                    return Ok(t.trim().to_string());
-                }
+            if node.is_element()
+                && node.tag_name().name() == "CurrentTransportState"
+                && let Some(t) = node.text()
+            {
+                return Ok(t.trim().to_string());
             }
         }
         Ok("UNKNOWN".to_string())

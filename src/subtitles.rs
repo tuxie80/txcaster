@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use chardetng::EncodingDetector;
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1250};
+use uuid::Uuid;
 
 const CZECH_CHARS: &str = "ěščřžýáíéůúďťňĚŠČŘŽÝÁÍÉŮÚĎŤŇľĺŕôä";
 const MOJIBAKE_CHARS: &str = "¾¿¹º»¼½«¬®¯¤¦¨´¸ÃÅÄ";
@@ -25,8 +26,10 @@ pub fn find_matching_subtitle(video_path: &Path) -> Option<PathBuf> {
         return Some(exact);
     }
 
-    // 2) Language-tagged matches (Czech / Slovak first)
-    for suffix in [".cs.srt", ".cz.srt", ".cze.srt", ".sk.srt", ".en.srt", ".eng.srt"] {
+    // 2) Language-tagged matches (Czech / Slovak / German / English)
+    for suffix in [
+        ".cs.srt", ".cz.srt", ".cze.srt", ".sk.srt", ".de.srt", ".ger.srt", ".en.srt", ".eng.srt",
+    ] {
         let cand = parent.join(format!("{stem}{suffix}"));
         if cand.is_file() {
             return Some(cand);
@@ -81,9 +84,9 @@ fn czech_score(s: &str) -> i32 {
     score
 }
 
-/// Detects encoding (UTF-8, Windows-1250, ISO-8859-2, etc.) and writes a clean UTF-8 `subs.srt`.
+/// Detects encoding (UTF-8, Windows-1250, ISO-8859-2, etc.) and writes a clean unique UTF-8 `.srt`.
 pub fn convert_srt_to_utf8(srt_path: &Path, temp_dir: &Path) -> Result<PreparedSubtitle, String> {
-    let raw = fs::read(srt_path).map_err(|e| format!("Nelze přečíst titulky: {e}"))?;
+    let raw = fs::read(srt_path).map_err(|e| format!("Cannot read subtitles: {e}"))?;
 
     let (text, detected_enc): (String, String) = if let Some(stripped) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         (String::from_utf8_lossy(stripped).into_owned(), "utf-8-sig".to_string())
@@ -102,9 +105,10 @@ pub fn convert_srt_to_utf8(srt_path: &Path, temp_dir: &Path) -> Result<PreparedS
             "windows-1252" | "iso-8859-1" | "iso-8859-2" | "macintosh" | "x-mac-cyrillic"
         );
 
-        if guessed == WINDOWS_1250 || (suspect && czech_score(&cp1250_cow) >= czech_score(&guessed_cow)) {
-            (cp1250_cow.into_owned(), "windows-1250".to_string())
-        } else if guessed == UTF_8 {
+        if guessed == WINDOWS_1250
+            || guessed == UTF_8
+            || (suspect && czech_score(&cp1250_cow) >= czech_score(&guessed_cow))
+        {
             (cp1250_cow.into_owned(), "windows-1250".to_string())
         } else {
             (guessed_cow.into_owned(), guessed.name().to_lowercase())
@@ -120,9 +124,11 @@ pub fn convert_srt_to_utf8(srt_path: &Path, temp_dir: &Path) -> Result<PreparedS
         format!("{}\r\n\r\n", trimmed.replace('\n', "\r\n"))
     };
 
-    fs::create_dir_all(temp_dir).map_err(|e| format!("Nelze vytvořit dočasnou složku: {e}"))?;
-    let out_path = temp_dir.join("subs.srt");
-    fs::write(&out_path, final_srt.as_bytes()).map_err(|e| format!("Nelze uložit UTF-8 titulky: {e}"))?;
+    fs::create_dir_all(temp_dir).map_err(|e| format!("Cannot create temp directory: {e}"))?;
+    // Unique filename prevents overwriting an active stream's subtitle file
+    let unique_name = format!("subs_{}.srt", &Uuid::new_v4().simple().to_string()[..8]);
+    let out_path = temp_dir.join(unique_name);
+    fs::write(&out_path, final_srt.as_bytes()).map_err(|e| format!("Cannot write UTF-8 subtitles: {e}"))?;
 
     Ok(PreparedSubtitle {
         original_path: srt_path.to_path_buf(),
@@ -137,7 +143,7 @@ mod tests {
 
     #[test]
     fn test_cp1250_and_utf8_conversion() {
-        let dir = std::env::temp_dir().join(format!("smart_tv_cast_sub_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("txcaster_sub_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
 
         let sample = "1\n00:00:01,000 --> 00:00:04,000\nPříliš žluťoučký kůň úpěl ďábelské ódy.";
@@ -150,6 +156,10 @@ mod tests {
         let out = fs::read_to_string(&prep.utf8_path).unwrap();
         assert!(out.contains("Příliš žluťoučký kůň úpěl ďábelské ódy."));
         assert!(out.ends_with("\r\n\r\n"));
+
+        // Verify unique output filenames don't collide
+        let prep2 = convert_srt_to_utf8(&srt, &dir).unwrap();
+        assert_ne!(prep.utf8_path, prep2.utf8_path);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -76,10 +76,9 @@ END
         if let Ok(status) = Command::new("windres")
             .args([rc_path.to_str().unwrap(), "-O", "coff", "-o", obj_path.to_str().unwrap()])
             .status()
+            && status.success()
         {
-            if status.success() {
-                println!("cargo:rustc-link-arg-bin=txcaster={}", obj_path.display());
-            }
+            println!("cargo:rustc-link-arg-bin=txcaster={}", obj_path.display());
         }
         return;
     }

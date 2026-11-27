@@ -29,7 +29,7 @@ jobs:
           - os: macos-latest
             name: macos-arm64
             target: aarch64-apple-darwin
-          - os: macos-13
+          - os: macos-latest
             name: macos-x86_64
             target: x86_64-apple-darwin
           - os: ubuntu-latest
@@ -70,7 +70,8 @@ jobs:
           echo "REL_TAG=$REL_TAG" >> "$GITHUB_ENV"
           echo "PKG_VER=$PKG_VER" >> "$GITHUB_ENV"
 
-      - name: Run unit tests
+      - name: Run unit tests (native target)
+        if: matrix.name != 'macos-x86_64'
         run: cargo test --target ${{ matrix.target }}
 
       - name: Build release binary

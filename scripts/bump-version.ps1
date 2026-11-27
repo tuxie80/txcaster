@@ -16,30 +16,36 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
-# 1. Cargo.toml
+# 1. Read previous version from Cargo.toml so replacements are exact and never clobber unrelated versions
 $cargoPath = Join-Path $root 'Cargo.toml'
 $cargo = Get-Content $cargoPath -Raw -Encoding UTF8
-$cargo = $cargo -replace '(?m)^version = "[^"]+"', "version = `"$Version`""
+if ($cargo -notmatch '(?m)^version = "(\d+\.\d+\.\d+)"') {
+    throw "Could not parse current version from Cargo.toml"
+}
+$oldVersion = $Matches[1]
+$oldEsc = [regex]::Escape($oldVersion)
+
+$cargo = $cargo -replace "(?m)^version = `"$oldEsc`"", "version = `"$Version`""
 Set-Content $cargoPath $cargo -NoNewline -Encoding UTF8
 
-# 2. README.md
+# 2. README.md (exact previous version only)
 $readmePath = Join-Path $root 'README.md'
 if (Test-Path $readmePath) {
     $readme = Get-Content $readmePath -Raw -Encoding UTF8
-    $readme = $readme -replace 'version-\d+\.\d+\.\d+-', "version-$Version-"
-    $readme = $readme -replace 'v\d+\.\d+\.\d+', "v$Version"
+    $readme = $readme -replace "version-$oldEsc-", "version-$Version-"
+    $readme = $readme -replace "v$oldEsc", "v$Version"
     Set-Content $readmePath $readme -NoNewline -Encoding UTF8
 }
 
-# 3. web/index.html
+# 3. web/index.html (exact previous version only)
 $webPath = Join-Path $root 'web\index.html'
 if (Test-Path $webPath) {
     $web = Get-Content $webPath -Raw -Encoding UTF8
-    $web = $web -replace 'v\d+\.\d+\.\d+', "v$Version"
+    $web = $web -replace "v$oldEsc", "v$Version"
     Set-Content $webPath $web -NoNewline -Encoding UTF8
 }
 
-Write-Host "Updated TxCaster version to v$Version." -ForegroundColor Cyan
+Write-Host "Updated TxCaster version: v$oldVersion -> v$Version." -ForegroundColor Cyan
 
 if ($Release) {
     Push-Location $root

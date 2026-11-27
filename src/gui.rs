@@ -102,7 +102,7 @@ pub struct TxCasterApp {
     palette: Palette,
     ephemeral: bool,
 
-    server: Arc<DLNAHTTPServer>,
+    server: Option<Arc<DLNAHTTPServer>>,
     temp_dir: PathBuf,
 
     ffmpeg_bin: Option<PathBuf>,
@@ -172,10 +172,10 @@ impl TxCasterApp {
             log_ctx.request_repaint();
         });
 
-        let server = Arc::new(
-            DLNAHTTPServer::start(DEFAULT_HTTP_PORT, Arc::clone(&log_cb))
-                .expect("Failed to start local DLNA HTTP server"),
-        );
+        let (server, server_err) = match DLNAHTTPServer::start(DEFAULT_HTTP_PORT, Arc::clone(&log_cb)) {
+            Ok(srv) => (Some(Arc::new(srv)), None),
+            Err(e) => (None, Some(e)),
+        };
 
         let (ffmpeg_bin, ffprobe_bin) = find_ffmpeg_binaries();
         let (_, _, os_human) = detect_os_and_arch();
@@ -224,11 +224,19 @@ impl TxCasterApp {
             return app;
         }
 
-        app.push_log(format!(
-            "TxCaster v{APP_VERSION} · {os_human} · HTTP {}:{}",
-            get_local_lan_ip("8.8.8.8"),
-            app.server.port()
-        ));
+        if let Some(err) = server_err {
+            app.push_log(format!("HTTP server error: {err}"));
+            app.ffmpeg_modal = FfmpegModal::Notice {
+                title: "HTTP Server Error".to_string(),
+                body: format!("{err}\n\nPlease check your firewall or port permissions."),
+            };
+        } else if let Some(srv) = &app.server {
+            app.push_log(format!(
+                "TxCaster v{APP_VERSION} · {os_human} · HTTP {}:{}",
+                get_local_lan_ip("8.8.8.8"),
+                srv.port()
+            ));
+        }
 
         if let (Some(ff), Some(_fp)) = (&app.ffmpeg_bin, &app.ffprobe_bin) {
             app.push_log(format!("FFmpeg: {}", ff.display()));
@@ -570,16 +578,21 @@ impl TxCasterApp {
             .to_string_lossy()
             .into_owned();
 
-        self.server.set_session(session.clone());
+        let Some(server) = self.server.clone() else {
+            self.push_log("HTTP server is not running.".to_string());
+            return;
+        };
+
+        server.set_session(session.clone());
         let controller = DLNAController::new(device.clone());
         self.controller = Some(controller.clone());
         self.stream_offset_sec = if use_ff { start_sec } else { 0.0 };
 
         let lan_ip = get_local_lan_ip(&device.host).to_string();
-        let Some(video_url) = self.server.get_video_url(&lan_ip, start_sec) else {
+        let Some(video_url) = server.get_video_url(&lan_ip, start_sec) else {
             return;
         };
-        let sub_url = self.server.get_subtitle_url(&lan_ip);
+        let sub_url = server.get_subtitle_url(&lan_ip);
 
         let mode_desc = if session.burn_in && session.subtitle.is_some() {
             "FFmpeg Burn-in"
@@ -646,7 +659,7 @@ impl TxCasterApp {
         let Some(ctrl) = self.controller.clone() else {
             return;
         };
-        let Some(sess) = self.server.current_session() else {
+        let Some(sess) = self.server.as_ref().and_then(|s| s.current_session()) else {
             return;
         };
         let clamped = if self.total_dur_sec > 1.0 {
@@ -944,11 +957,11 @@ impl TxCasterApp {
             if resp.drag_started() {
                 self.slider_dragging = true;
             }
-            if resp.dragged() || resp.clicked() {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let f = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
-                    self.current_pos_sec = f * max_val;
-                }
+            if (resp.dragged() || resp.clicked())
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                let f = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
+                self.current_pos_sec = f * max_val;
             }
             if resp.drag_stopped() || resp.clicked() {
                 self.slider_dragging = false;
@@ -1120,7 +1133,7 @@ impl TxCasterApp {
                     .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
                     .unwrap_or(false)
                 {
-                    let rgb: Vec<u8> = flipped.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]]).collect();
+                    let rgb: Vec<u8> = flipped.as_chunks::<4>().0.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
                     let _ = image::save_buffer(&out_path, &rgb, w as u32, h as u32, image::ColorType::Rgb8);
                 } else {
                     let _ = image::save_buffer(&out_path, &flipped, w as u32, h as u32, image::ColorType::Rgba8);
@@ -1143,7 +1156,9 @@ impl TxCasterApp {
 
 impl Drop for TxCasterApp {
     fn drop(&mut self) {
-        self.server.shutdown();
+        if let Some(srv) = &self.server {
+            srv.shutdown();
+        }
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
 }
@@ -1304,7 +1319,9 @@ impl eframe::App for TxCasterApp {
                         self.send_simple_cmd("Pause", |c| c.pause());
                     }
                     if icons::icon_button(ui, Icon::Stop, s.tip_stop, 32.0, p.danger, p.surface, p.hover, p.border).clicked() {
-                        self.server.kill_all_ffmpeg();
+                        if let Some(srv) = &self.server {
+                            srv.kill_all_ffmpeg();
+                        }
                         self.playback_state = "STOPPED".to_string();
                         self.send_simple_cmd("Stop", |c| c.stop());
                     }
@@ -1331,7 +1348,7 @@ impl eframe::App for TxCasterApp {
                                 let res = if self.context_menu_registered {
                                     shell::unregister_context_menu()
                                 } else {
-                                    shell::register_context_menu()
+                                    shell::register_context_menu(self.prefs.lang)
                                 };
                                 match res {
                                     Ok(()) => {
@@ -1476,14 +1493,13 @@ impl eframe::App for TxCasterApp {
                         );
                     }
 
-                    if drop_resp.clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
+                    if drop_resp.clicked()
+                        && let Some(path) = rfd::FileDialog::new()
                             .set_title(s.pick_video_title)
                             .add_filter("Video", VIDEO_EXTS)
                             .pick_file()
-                        {
-                            self.load_video_file(path);
-                        }
+                    {
+                        self.load_video_file(path);
                     }
 
                     ui.add_space(6.0);

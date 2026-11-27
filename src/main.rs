@@ -49,7 +49,7 @@ fn main() -> eframe::Result<()> {
                 return Ok(());
             }
             "--register-context-menu" => {
-                if let Err(e) = shell::register_context_menu() {
+                if let Err(e) = shell::register_context_menu(i18n::Lang::detect_system()) {
                     eprintln!("Error: {e}");
                     std::process::exit(1);
                 }
@@ -83,8 +83,8 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("TxCaster v{APP_VERSION}"))
-        .with_inner_size([860.0, 745.0])
-        .with_min_inner_size([700.0, 580.0])
+        .with_inner_size([860.0, 780.0])
+        .with_min_inner_size([700.0, 600.0])
         .with_drag_and_drop(true)
         .with_app_id("eu.tuxie.txcaster");
 

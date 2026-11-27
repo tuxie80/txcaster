@@ -12,6 +12,8 @@ use crate::ffmpeg::{StreamSession, apply_no_window};
 use crate::net_utils::format_hms;
 
 pub const DEFAULT_HTTP_PORT: u16 = 8200;
+const MAX_HEADER_LINE_BYTES: u64 = 8_192;
+const MAX_HEADER_COUNT: usize = 64;
 
 struct ServerState {
     session: RwLock<Option<StreamSession>>,
@@ -31,12 +33,12 @@ impl ServerState {
     }
 
     fn terminate_proc(&self, pid: u32) {
-        if let Ok(mut procs) = self.active_procs.lock() {
-            if let Some(pos) = procs.iter().position(|c| c.id() == pid) {
-                let mut child = procs.remove(pos);
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        if let Ok(mut procs) = self.active_procs.lock()
+            && let Some(pos) = procs.iter().position(|c| c.id() == pid)
+        {
+            let mut child = procs.remove(pos);
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -59,6 +61,18 @@ impl ServerState {
     }
 }
 
+/// RAII guard ensuring spawned FFmpeg processes are always reaped even on panic or early return.
+struct ProcGuard {
+    state: Arc<ServerState>,
+    pid: u32,
+}
+
+impl Drop for ProcGuard {
+    fn drop(&mut self) {
+        self.state.terminate_proc(self.pid);
+    }
+}
+
 pub struct DLNAHTTPServer {
     state: Arc<ServerState>,
 }
@@ -67,11 +81,11 @@ impl DLNAHTTPServer {
     pub fn start(preferred_port: u16, log_cb: Arc<dyn Fn(String) + Send + Sync>) -> Result<Self, String> {
         let listener = TcpListener::bind(("0.0.0.0", preferred_port))
             .or_else(|_| TcpListener::bind(("0.0.0.0", 0)))
-            .map_err(|e| format!("Nelze spustit lokální HTTP server: {e}"))?;
+            .map_err(|e| format!("Failed to bind local HTTP server: {e}"))?;
 
         let port = listener
             .local_addr()
-            .map_err(|e| format!("Nelze zjistit port HTTP serveru: {e}"))?
+            .map_err(|e| format!("Failed to read HTTP server port: {e}"))?
             .port();
         let _ = listener.set_nonblocking(true);
 
@@ -101,7 +115,7 @@ impl DLNAHTTPServer {
                     }
                 }
             })
-            .map_err(|e| format!("Nelze spustit vlákno HTTP serveru: {e}"))?;
+            .map_err(|e| format!("Failed to start HTTP accept thread: {e}"))?;
 
         Ok(Self { state })
     }
@@ -157,8 +171,20 @@ impl Drop for DLNAHTTPServer {
     }
 }
 
+fn read_bounded_line(reader: &mut BufReader<TcpStream>, max_bytes: u64) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    let n = reader.take(max_bytes).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(String::new());
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    // Prevent dead/dropped TV connections from keeping ffmpeg processes blocked indefinitely
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(25)));
+
     let lan_ip = stream
         .local_addr()
         .map(|a| a.ip().to_string())
@@ -169,10 +195,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
         Err(_) => return,
     });
 
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
-    }
+    let request_line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+        Ok(l) if !l.is_empty() => l,
+        _ => return,
+    };
 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -187,11 +213,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     };
 
     let mut headers = HashMap::new();
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
+    for _ in 0..MAX_HEADER_COUNT {
+        let line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) {
+            Ok(l) if !l.is_empty() => l,
+            _ => break,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
@@ -219,10 +245,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     if path == format!("/video/{}{}", session.token, session.url_extension()) {
         let mut start_sec = 0.0f64;
         for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "start" {
-                    start_sec = v.parse::<f64>().unwrap_or(0.0).max(0.0);
-                }
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "start"
+            {
+                start_sec = v.parse::<f64>().unwrap_or(0.0).max(0.0);
             }
         }
 
@@ -282,7 +308,10 @@ fn serve_subtitle(stream: &mut TcpStream, session: &StreamSession, send_body: bo
     let _ = stream.flush();
 }
 
-fn parse_byte_range(range_hdr: &str, total: u64) -> Option<(u64, u64)> {
+pub(crate) fn parse_byte_range(range_hdr: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
     let spec = range_hdr.trim().strip_prefix("bytes=")?;
     let first = spec.split(',').next()?.trim();
     let (s_str, e_str) = first.split_once('-')?;
@@ -388,7 +417,7 @@ fn serve_direct_file(
 
 fn serve_ffmpeg_stream(
     stream: &mut TcpStream,
-    state: &ServerState,
+    state: &Arc<ServerState>,
     session: &StreamSession,
     lan_ip: &str,
     start_sec: f64,
@@ -410,13 +439,13 @@ fn serve_ffmpeg_stream(
     let _ = stream.flush();
 
     let Some(ff_bin) = &session.ffmpeg_bin else {
-        (state.log_cb)("Chyba: FFmpeg není k dispozici.".to_string());
+        (state.log_cb)("FFmpeg error: binary not available.".to_string());
         return;
     };
 
     let args = session.build_ffmpeg_args(start_sec);
     (state.log_cb)(format!(
-        "Spouštím FFmpeg stream (start={}): {} {}",
+        "FFmpeg stream (start={}): {} {}",
         format_hms(start_sec),
         ff_bin.display(),
         args.join(" ")
@@ -426,13 +455,13 @@ fn serve_ffmpeg_stream(
     cmd.args(&args)
         .current_dir(&session.temp_dir)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     apply_no_window(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            (state.log_cb)(format!("Nepodařilo se spustit FFmpeg: {e}"));
+            (state.log_cb)(format!("Failed to launch FFmpeg: {e}"));
             return;
         }
     };
@@ -443,7 +472,26 @@ fn serve_ffmpeg_stream(
         return;
     };
 
+    // Forward FFmpeg stderr lines into Event Log so playback errors are never silent
+    if let Some(stderr) = child.stderr.take() {
+        let log_cb = Arc::clone(&state.log_cb);
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok).take(20) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    log_cb(format!("FFmpeg: {trimmed}"));
+                }
+            }
+        });
+    }
+
     let pid = state.register_proc(child);
+    let _guard = ProcGuard {
+        state: Arc::clone(state),
+        pid,
+    };
+
     let mut buf = vec![0u8; 65_536];
     loop {
         match stdout.read(&mut buf) {
@@ -457,5 +505,22 @@ fn serve_ffmpeg_stream(
         }
     }
     let _ = stream.flush();
-    state.terminate_proc(pid);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_byte_range() {
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_byte_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_byte_range("bytes=0-5000", 1000), Some((0, 999)));
+        assert_eq!(parse_byte_range("bytes=1000-1005", 1000), None);
+        assert_eq!(parse_byte_range("bytes=500-400", 1000), None);
+        assert_eq!(parse_byte_range("bytes=-0", 1000), None);
+        assert_eq!(parse_byte_range("bytes=0-1", 0), None);
+        assert_eq!(parse_byte_range("invalid", 1000), None);
+    }
 }
