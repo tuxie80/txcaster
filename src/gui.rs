@@ -419,73 +419,41 @@ impl TxCasterApp {
         self.ffprobe_bin = Some(PathBuf::from("ffprobe.exe"));
         self.hw_accel = HwAccel::NvencCuda;
         self.current_media = Some(MediaInfo {
-            path: PathBuf::from(r"D:\Movies\Dune.Part.Two.2024.2160p.4K.HDR.mkv"),
-            duration: 9972.0,
-            video_codec: "hevc".to_string(),
+            path: PathBuf::from(r"D:\Videos\19150364-uhd_3840_2160_60fps.mp4"),
+            duration: 12.9,
+            video_codec: "h264".to_string(),
             width: 3840,
             height: 2160,
-            video_bitrate_bps: 18_400_000,
-            audio_codec: "dts".to_string(),
-            audio_channels: 6,
-            audio_bitrate_bps: 1_536_000,
-            file_size: 28_450_000_000,
-            audio_tracks: vec![
-                AudioTrack {
-                    audio_index: 0,
-                    codec_name: "dts".into(),
-                    channels: 6,
-                    bitrate_bps: 1_536_000,
-                    language: "eng".into(),
-                    title: "Original 5.1".into(),
-                    is_default: true,
-                },
-                AudioTrack {
-                    audio_index: 1,
-                    codec_name: "ac3".into(),
-                    channels: 6,
-                    bitrate_bps: 640_000,
-                    language: "ces".into(),
-                    title: "Český dabing 5.1".into(),
-                    is_default: false,
-                },
-            ],
-            embedded_subtitles: vec![
-                EmbeddedSubtitle {
-                    sub_index: 0,
-                    codec_name: "subrip".into(),
-                    language: "cze".into(),
-                    title: "České titulky".into(),
-                    is_default: true,
-                    is_forced: false,
-                    is_sdh: false,
-                    is_text: true,
-                },
-                EmbeddedSubtitle {
-                    sub_index: 1,
-                    codec_name: "subrip".into(),
-                    language: "eng".into(),
-                    title: "English SDH".into(),
-                    is_default: false,
-                    is_forced: false,
-                    is_sdh: true,
-                    is_text: true,
-                },
-            ],
+            video_bitrate_bps: 25_096_386,
+            audio_codec: "aac".to_string(),
+            audio_channels: 2,
+            audio_bitrate_bps: 189_375,
+            file_size: 40_630_393,
+            audio_tracks: vec![AudioTrack {
+                audio_index: 0,
+                codec_name: "aac".into(),
+                channels: 2,
+                bitrate_bps: 189_375,
+                language: "und".into(),
+                title: "Stereo 48kHz".into(),
+                is_default: true,
+            }],
+            embedded_subtitles: Vec::new(),
         });
         self.external_subtitle = Some(PreparedSubtitle {
-            original_path: PathBuf::from(r"D:\Movies\Dune.Part.Two.2024.2160p.4K.HDR.cs.srt"),
+            original_path: PathBuf::from(r"D:\Videos\19150364-uhd_3840_2160_60fps.cs.srt"),
             utf8_path: self.temp_dir.join("subs.srt"),
             detected_encoding: "windows-1250".to_string(),
         });
         self.sub_selection = SubSelection::External;
         self.playback_state = "PLAYING".to_string();
-        self.current_pos_sec = 2538.0;
-        self.total_dur_sec = 9972.0;
-        self.telemetry.live_total_bps = 19_040_000;
-        self.telemetry.live_video_bps = 18_400_000;
-        self.telemetry.live_audio_bps = 640_000;
+        self.current_pos_sec = 4.5;
+        self.total_dur_sec = 12.9;
+        self.telemetry.live_total_bps = 25_285_761;
+        self.telemetry.live_video_bps = 25_096_386;
+        self.telemetry.live_audio_bps = 189_375;
         self.telemetry.sub_bps = 82;
-        self.telemetry.sub_bytes = 102_400;
+        self.telemetry.sub_bytes = 2_048;
         self.telemetry.sub_served = true;
         self.telemetry.sub_mode = SubTelemetryMode::ExternalSrt;
         self.telemetry.buf_bytes = 62 * 1024 * 1024;
@@ -494,8 +462,8 @@ impl TxCasterApp {
         self.logs = vec![
             format!("[20:14:02] TxCaster v{APP_VERSION} · Windows (64-bit x86_64) · HTTP 192.168.0.231:8200"),
             "[20:14:03] SSDP discovered 2 DLNA renderers: Living Room Q80T 65\", OLED55C3".into(),
-            "[20:14:08] Subtitles detected: Dune.Part.Two.2024.2160p.4K.HDR.cs.srt (windows-1250 -> UTF-8)".into(),
-            "[20:14:09] Casting -> Living Room Q80T 65\" | 4K HEVC (-c:v copy) + DTS -> AC3 5.1 (640k) + CaptionInfoEx".into(),
+            "[20:14:08] Subtitles detected: 19150364-uhd_3840_2160_60fps.cs.srt (windows-1250 -> UTF-8)".into(),
+            "[20:14:09] Casting -> Living Room Q80T 65\" | 4K H264 (3840x2160) + AAC 2ch (189k) + CaptionInfoEx".into(),
         ];
     }
 
