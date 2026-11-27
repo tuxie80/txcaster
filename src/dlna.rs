@@ -5,6 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use url::Url;
 
@@ -31,7 +32,7 @@ pub const COMMON_DMR_ENDPOINTS: &[(u16, &str)] = &[
     (1400, "/xml/device_description.xml"),
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TVDevice {
     pub friendly_name: String,
     pub manufacturer: String,
@@ -46,6 +47,13 @@ pub struct TVDevice {
 }
 
 impl TVDevice {
+    pub fn matches_same_tv(&self, other: &TVDevice) -> bool {
+        if self.av_transport_url == other.av_transport_url {
+            return true;
+        }
+        !self.udn.is_empty() && self.udn == other.udn
+    }
+
     pub fn display_label(&self) -> String {
         let brand = self
             .manufacturer
@@ -606,6 +614,42 @@ impl DLNAController {
 
     pub fn stop(&self) -> Result<(), String> {
         self.soap_call("Stop", "<InstanceID>0</InstanceID>").map(|_| ())
+    }
+
+    /// Fast short-timeout UPnP Stop used on application exit so the TV stops immediately
+    /// instead of playing from buffer for ~10s and displaying a network error.
+    pub fn stop_fast(&self) -> Result<(), String> {
+        let fast_client = Client::builder()
+            .connect_timeout(Duration::from_millis(800))
+            .timeout(Duration::from_millis(1500))
+            .user_agent(format!("TxCaster/{APP_VERSION}"))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+
+        let envelope = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+             <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
+             s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
+             <s:Body>\
+             <u:Stop xmlns:u=\"{svc}\"><InstanceID>0</InstanceID></u:Stop>\
+             </s:Body>\
+             </s:Envelope>",
+            svc = Self::SERVICE_TYPE
+        );
+
+        let resp = fast_client
+            .post(&self.device.av_transport_url)
+            .header("Content-Type", "text/xml; charset=\"utf-8\"")
+            .header("SOAPACTION", format!("\"{}#Stop\"", Self::SERVICE_TYPE))
+            .header("Connection", "close")
+            .body(envelope)
+            .send()
+            .map_err(|e| format!("UPnP SOAP Stop connection error: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("UPnP SOAP Stop HTTP {}", resp.status()));
+        }
+        Ok(())
     }
 
     pub fn seek(&self, target_sec: f64) -> Result<(), String> {

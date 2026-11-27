@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, Pos2,
+    Rect, ResizeDirection, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
 use uuid::Uuid;
 
@@ -18,17 +19,16 @@ use crate::dlna::{
     DLNAController, TVDevice, build_didl_lite, discover_dlna_tvs, probe_tv_by_ip,
 };
 use crate::ffmpeg::{
-    AudioTarget, ContainerFormat, EmbeddedSubtitle, MediaInfo, StreamSession, SubtitleBgStyle,
-    SubtitleStyle, detect_os_and_arch, download_and_install_ffmpeg,
-    extract_embedded_subtitle_to_srt, find_ffmpeg_binaries, get_ffmpeg_download_plans,
-    get_ffmpeg_install_dir, probe_media, read_ttf_family_name,
+    AudioTarget, AudioTrack, ContainerFormat, EmbeddedSubtitle, HwAccel, MediaInfo, StreamSession,
+    SubtitleBgStyle, SubtitleStyle, detect_hw_accel, detect_os_and_arch,
+    download_and_install_ffmpeg, extract_embedded_subtitle_to_srt, find_ffmpeg_binaries,
+    get_ffmpeg_download_plans, get_ffmpeg_install_dir, probe_media, read_ttf_family_name,
 };
 use crate::http_server::{DEFAULT_HTTP_PORT, DLNAHTTPServer};
 use crate::i18n::{self, Lang};
 use crate::icons::{self, Icon};
 use crate::net_utils::{format_hms, get_local_lan_ip};
 use crate::prefs::Preferences;
-use crate::shell;
 use crate::subtitles::{PreparedSubtitle, convert_srt_to_utf8, find_matching_subtitle};
 use crate::theme::{self, Palette, ThemeId};
 
@@ -38,7 +38,10 @@ const VIDEO_EXTS: &[&str] = &[
 
 enum AppEvent {
     Log(String),
-    TvsDiscovered(Vec<TVDevice>),
+    TvsDiscovered {
+        devices: Vec<TVDevice>,
+        replace_all: bool,
+    },
     ManualTvProbed(String, Option<TVDevice>),
     VideoAnalyzed {
         info: MediaInfo,
@@ -63,6 +66,7 @@ enum AppEvent {
         total: u64,
     },
     FfmpegDownloadDone(Result<(PathBuf, PathBuf), String>),
+    HwAccelDetected(HwAccel),
 }
 
 enum FfmpegModal {
@@ -112,6 +116,7 @@ pub struct TxCasterApp {
 
     ffmpeg_bin: Option<PathBuf>,
     ffprobe_bin: Option<PathBuf>,
+    hw_accel: HwAccel,
     ffmpeg_modal: FfmpegModal,
     show_sub_style_modal: bool,
 
@@ -123,6 +128,7 @@ pub struct TxCasterApp {
 
     current_media: Option<MediaInfo>,
     analyzing_media: bool,
+    selected_audio: usize,
     external_subtitle: Option<PreparedSubtitle>,
     extracted_mkv_subtitle: Option<(usize, PreparedSubtitle)>,
     sub_selection: SubSelection,
@@ -130,6 +136,7 @@ pub struct TxCasterApp {
     sub_error_note: Option<String>,
 
     controller: Option<DLNAController>,
+    active_cast_path: Option<PathBuf>,
     playback_state: String,
     current_pos_sec: f64,
     total_dur_sec: f64,
@@ -139,9 +146,10 @@ pub struct TxCasterApp {
     poll_in_flight: bool,
     pending_stream_apply: bool,
     pending_resume_after_extract: Option<f64>,
+    stop_sent_on_exit: bool,
+    telemetry: StreamTelemetry,
 
     autoplay_pending: bool,
-    context_menu_registered: bool,
     logs: Vec<String>,
 
     screenshot_out: Option<PathBuf>,
@@ -153,6 +161,85 @@ enum SubSelection {
     None,
     External,
     Embedded(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubTelemetryMode {
+    Off,
+    ExternalSrt,
+    BurnInText,
+    BurnInBitmap,
+}
+
+struct StreamTelemetry {
+    last_sample_at: Instant,
+    prev_media_bytes: u64,
+    window_bps: VecDeque<f64>,
+    live_total_bps: u64,
+    live_video_bps: u64,
+    live_audio_bps: u64,
+    sub_bps: u64,
+    sub_bytes: u64,
+    sub_served: bool,
+    sub_mode: SubTelemetryMode,
+    buf_bytes: u64,
+    buf_cap_bytes: u64,
+}
+
+impl StreamTelemetry {
+    fn new() -> Self {
+        Self {
+            last_sample_at: Instant::now(),
+            prev_media_bytes: 0,
+            window_bps: VecDeque::with_capacity(4),
+            live_total_bps: 0,
+            live_video_bps: 0,
+            live_audio_bps: 0,
+            sub_bps: 0,
+            sub_bytes: 0,
+            sub_served: false,
+            sub_mode: SubTelemetryMode::Off,
+            buf_bytes: 0,
+            buf_cap_bytes: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_sample_at = Instant::now();
+        self.prev_media_bytes = 0;
+        self.window_bps.clear();
+        self.live_total_bps = 0;
+        self.live_video_bps = 0;
+        self.live_audio_bps = 0;
+        self.sub_bps = 0;
+        self.sub_bytes = 0;
+        self.sub_served = false;
+        self.sub_mode = SubTelemetryMode::Off;
+        self.buf_bytes = 0;
+        self.buf_cap_bytes = 0;
+    }
+
+    fn buffer_pct(&self) -> Option<u8> {
+        if self.buf_cap_bytes == 0 {
+            return None;
+        }
+        let pct = ((self.buf_bytes as f64 / self.buf_cap_bytes as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        Some(pct)
+    }
+}
+
+fn format_bitrate(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        format!("{:.1} Mb/s", bps as f64 / 1_000_000.0)
+    } else if bps >= 1_000 {
+        format!("{} kb/s", (bps as f64 / 1_000.0).round() as u64)
+    } else if bps > 0 {
+        format!("{bps} b/s")
+    } else {
+        "0 b/s".to_string()
+    }
 }
 
 impl TxCasterApp {
@@ -188,7 +275,21 @@ impl TxCasterApp {
         let (ffmpeg_bin, ffprobe_bin) = find_ffmpeg_binaries();
         let (_, _, os_human) = detect_os_and_arch();
         let manual_ip = prefs.last_manual_ip.clone();
-        let ready_status = i18n::strings(prefs.lang).status_ready.to_string();
+
+        let saved_devices = if ephemeral {
+            Vec::new()
+        } else {
+            prefs.saved_tvs.clone()
+        };
+        let initial_selected_tv = if saved_devices.is_empty() {
+            None
+        } else {
+            prefs
+                .last_selected_tv_url
+                .as_deref()
+                .and_then(|url| saved_devices.iter().position(|d| d.av_transport_url == url))
+                .or(Some(0))
+        };
 
         let mut app = Self {
             tx,
@@ -201,22 +302,25 @@ impl TxCasterApp {
             temp_dir,
             ffmpeg_bin,
             ffprobe_bin,
+            hw_accel: HwAccel::Cpu,
             ffmpeg_modal: FfmpegModal::None,
             show_sub_style_modal: false,
-            devices: Vec::new(),
-            selected_tv: None,
+            devices: saved_devices,
+            selected_tv: initial_selected_tv,
             discovering: false,
             manual_ip,
             probing_ip: false,
             current_media: None,
             analyzing_media: false,
+            selected_audio: 0,
             external_subtitle: None,
             extracted_mkv_subtitle: None,
             sub_selection: SubSelection::None,
             extracting_mkv_sub: false,
             sub_error_note: None,
             controller: None,
-            playback_state: ready_status,
+            active_cast_path: None,
+            playback_state: "READY".to_string(),
             current_pos_sec: 0.0,
             total_dur_sec: 0.0,
             stream_offset_sec: 0.0,
@@ -225,8 +329,9 @@ impl TxCasterApp {
             poll_in_flight: false,
             pending_stream_apply: false,
             pending_resume_after_extract: None,
+            stop_sent_on_exit: false,
+            telemetry: StreamTelemetry::new(),
             autoplay_pending: cfg.autoplay && cfg.initial_file.is_some(),
-            context_menu_registered: shell::is_context_menu_registered(),
             logs: Vec::new(),
             screenshot_out: cfg.screenshot_out,
             screenshot_frames: 0,
@@ -251,8 +356,9 @@ impl TxCasterApp {
             ));
         }
 
-        if let (Some(ff), Some(_fp)) = (&app.ffmpeg_bin, &app.ffprobe_bin) {
+        if let (Some(ff), Some(_fp)) = (app.ffmpeg_bin.clone(), &app.ffprobe_bin) {
             app.push_log(format!("FFmpeg: {}", ff.display()));
+            app.detect_hw_accel_async(ff);
         } else {
             let mut missing = Vec::new();
             if app.ffmpeg_bin.is_none() {
@@ -269,7 +375,16 @@ impl TxCasterApp {
             app.load_video_file(path);
         }
 
-        app.discover_tvs_async();
+        if app.devices.is_empty() {
+            app.discover_tvs_async(false);
+        } else {
+            let names: Vec<String> = app.devices.iter().map(|d| d.friendly_name.clone()).collect();
+            app.push_log(format!(
+                "Loaded {} saved home TV(s): {} (instant start, no scan needed)",
+                app.devices.len(),
+                names.join(", ")
+            ));
+        }
         app
     }
 
@@ -302,15 +417,38 @@ impl TxCasterApp {
         self.manual_ip = "192.168.0.50".to_string();
         self.ffmpeg_bin = Some(PathBuf::from("ffmpeg.exe"));
         self.ffprobe_bin = Some(PathBuf::from("ffprobe.exe"));
+        self.hw_accel = HwAccel::NvencCuda;
         self.current_media = Some(MediaInfo {
             path: PathBuf::from(r"D:\Movies\Dune.Part.Two.2024.2160p.4K.HDR.mkv"),
             duration: 9972.0,
             video_codec: "hevc".to_string(),
             width: 3840,
             height: 2160,
+            video_bitrate_bps: 18_400_000,
             audio_codec: "dts".to_string(),
             audio_channels: 6,
+            audio_bitrate_bps: 1_536_000,
             file_size: 28_450_000_000,
+            audio_tracks: vec![
+                AudioTrack {
+                    audio_index: 0,
+                    codec_name: "dts".into(),
+                    channels: 6,
+                    bitrate_bps: 1_536_000,
+                    language: "eng".into(),
+                    title: "Original 5.1".into(),
+                    is_default: true,
+                },
+                AudioTrack {
+                    audio_index: 1,
+                    codec_name: "ac3".into(),
+                    channels: 6,
+                    bitrate_bps: 640_000,
+                    language: "ces".into(),
+                    title: "Český dabing 5.1".into(),
+                    is_default: false,
+                },
+            ],
             embedded_subtitles: vec![
                 EmbeddedSubtitle {
                     sub_index: 0,
@@ -343,9 +481,18 @@ impl TxCasterApp {
         self.playback_state = "PLAYING".to_string();
         self.current_pos_sec = 2538.0;
         self.total_dur_sec = 9972.0;
+        self.telemetry.live_total_bps = 19_040_000;
+        self.telemetry.live_video_bps = 18_400_000;
+        self.telemetry.live_audio_bps = 640_000;
+        self.telemetry.sub_bps = 82;
+        self.telemetry.sub_bytes = 102_400;
+        self.telemetry.sub_served = true;
+        self.telemetry.sub_mode = SubTelemetryMode::ExternalSrt;
+        self.telemetry.buf_bytes = 62 * 1024 * 1024;
+        self.telemetry.buf_cap_bytes = 64 * 1024 * 1024;
         self.prefs.show_log = true;
         self.logs = vec![
-            "[20:14:02] TxCaster v1.0.0 · Windows (64-bit x86_64) · HTTP 192.168.0.231:8200".into(),
+            format!("[20:14:02] TxCaster v{APP_VERSION} · Windows (64-bit x86_64) · HTTP 192.168.0.231:8200"),
             "[20:14:03] SSDP discovered 2 DLNA renderers: Living Room Q80T 65\", OLED55C3".into(),
             "[20:14:08] Subtitles detected: Dune.Part.Two.2024.2160p.4K.HDR.cs.srt (windows-1250 -> UTF-8)".into(),
             "[20:14:09] Casting -> Living Room Q80T 65\" | 4K HEVC (-c:v copy) + DTS -> AC3 5.1 (640k) + CaptionInfoEx".into(),
@@ -356,6 +503,15 @@ impl TxCasterApp {
         if !self.ephemeral {
             self.prefs.save();
         }
+    }
+
+    fn detect_hw_accel_async(&self, ffmpeg_bin: PathBuf) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx_ref.clone();
+        thread::spawn(move || {
+            let accel = detect_hw_accel(&ffmpeg_bin);
+            Self::send_event_bg(&tx, &ctx, AppEvent::HwAccelDetected(accel));
+        });
     }
 
     fn push_log(&mut self, msg: String) {
@@ -448,9 +604,45 @@ impl TxCasterApp {
     // TV Discovery & Manual IP
     // -------------------------------------------------------------------------
 
-    fn discover_tvs_async(&mut self) {
+    fn persist_tvs(&mut self) {
+        self.prefs.saved_tvs = self.devices.clone();
+        self.prefs.last_selected_tv_url = self
+            .selected_tv
+            .and_then(|i| self.devices.get(i))
+            .map(|d| d.av_transport_url.clone());
+        self.save_prefs();
+    }
+
+    fn merge_discovered_tvs(&mut self, found: Vec<TVDevice>) -> (usize, usize) {
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        for dev in found {
+            if let Some(existing) = self.devices.iter_mut().find(|d| d.matches_same_tv(&dev)) {
+                *existing = dev;
+                updated += 1;
+            } else {
+                self.devices.push(dev);
+                added += 1;
+            }
+        }
+        if self.selected_tv.is_none() && !self.devices.is_empty() {
+            self.selected_tv = Some(0);
+        } else if let Some(idx) = self.selected_tv
+            && idx >= self.devices.len()
+        {
+            self.selected_tv = if self.devices.is_empty() { None } else { Some(0) };
+        }
+        (added, updated)
+    }
+
+    fn discover_tvs_async(&mut self, replace_all: bool) {
         if self.discovering {
             return;
+        }
+        if replace_all {
+            self.devices.clear();
+            self.selected_tv = None;
+            self.persist_tvs();
         }
         self.discovering = true;
         let s = i18n::strings(self.prefs.lang);
@@ -465,7 +657,14 @@ impl TxCasterApp {
                 Self::send_event_bg(&log_tx, &log_ctx, AppEvent::Log(m));
             });
             let devices = discover_dlna_tvs(3.0, log_cb, true);
-            Self::send_event_bg(&tx, &ctx, AppEvent::TvsDiscovered(devices));
+            Self::send_event_bg(
+                &tx,
+                &ctx,
+                AppEvent::TvsDiscovered {
+                    devices,
+                    replace_all,
+                },
+            );
         });
     }
 
@@ -600,6 +799,34 @@ impl TxCasterApp {
                 );
             });
         }
+    }
+
+    fn pick_best_audio_track(&self, tracks: &[AudioTrack]) -> usize {
+        if tracks.is_empty() {
+            return 0;
+        }
+        let preferred_langs: &[&str] = match self.prefs.lang {
+            Lang::Cs => &["cze", "ces", "cs", "slk", "slo", "sk"],
+            Lang::De => &["deu", "ger", "de"],
+            Lang::En => &["eng", "en"],
+        };
+        let lang_match = |t: &AudioTrack| {
+            preferred_langs
+                .iter()
+                .any(|l| t.language.eq_ignore_ascii_case(l))
+        };
+        // 1) Track matching UI language (prefer default or direct-playable track first)
+        if let Some((i, _)) = tracks.iter().enumerate().find(|(_, t)| t.is_default && lang_match(t)) {
+            return i;
+        }
+        if let Some((i, _)) = tracks.iter().enumerate().find(|(_, t)| lang_match(t)) {
+            return i;
+        }
+        // 2) Default track
+        if let Some((i, _)) = tracks.iter().enumerate().find(|(_, t)| t.is_default) {
+            return i;
+        }
+        0
     }
 
     fn pick_best_embedded_text_sub(&self, subs: &[EmbeddedSubtitle]) -> Option<usize> {
@@ -739,9 +966,12 @@ impl TxCasterApp {
             embedded_bitmap_sub: bitmap_sub,
             burn_in: self.prefs.burn_in,
             subtitle_style: self.prefs.subtitle_style.clone(),
+            hw_accel: self.hw_accel,
+            selected_audio_index: self.selected_audio,
             force_ffmpeg: self.prefs.force_ffmpeg,
             audio_target: self.prefs.audio_target,
             container_format: self.prefs.container_format,
+            stream_cache_mb: self.prefs.stream_cache_mb.clamp(16, 256),
             ffmpeg_bin: self.ffmpeg_bin.clone(),
             temp_dir: self.temp_dir.clone(),
         };
@@ -767,6 +997,25 @@ impl TxCasterApp {
         };
 
         server.set_session(session.clone());
+        self.telemetry.reset();
+        self.telemetry.live_audio_bps = session.effective_audio_bitrate_bps();
+        if session.embedded_bitmap_sub.is_some() {
+            self.telemetry.sub_mode = SubTelemetryMode::BurnInBitmap;
+        } else if session.burn_in && session.subtitle.is_some() {
+            self.telemetry.sub_mode = SubTelemetryMode::BurnInText;
+            if let Some((sz, bps)) = session.subtitle_size_and_bps() {
+                self.telemetry.sub_bytes = sz;
+                self.telemetry.sub_bps = bps;
+            }
+        } else if session.subtitle.is_some() {
+            self.telemetry.sub_mode = SubTelemetryMode::ExternalSrt;
+            if let Some((sz, bps)) = session.subtitle_size_and_bps() {
+                self.telemetry.sub_bytes = sz;
+                self.telemetry.sub_bps = bps;
+            }
+        } else {
+            self.telemetry.sub_mode = SubTelemetryMode::Off;
+        }
         let controller = DLNAController::new(device.clone());
         self.controller = Some(controller.clone());
         self.stream_offset_sec = if use_ff { start_sec } else { 0.0 };
@@ -781,6 +1030,12 @@ impl TxCasterApp {
             "FFmpeg Bitmap Subtitle Overlay Burn-in"
         } else if session.burn_in && session.subtitle.is_some() {
             "FFmpeg Burn-in"
+        } else if use_ff
+            && !session.selected_audio_needs_transcode()
+            && !session.force_ffmpeg
+            && (!media.embedded_subtitles.is_empty() || session.selected_audio_index > 0)
+        {
+            "FFmpeg Remux (-c:v copy -c:a copy -sn)"
         } else if use_ff {
             "FFmpeg Remux (-c:v copy)"
         } else {
@@ -803,7 +1058,8 @@ impl TxCasterApp {
             sub_url.as_deref(),
         );
 
-        self.playback_state = s.status_connecting.to_string();
+        self.playback_state = "CONNECTING".to_string();
+        self.active_cast_path = Some(media.path.clone());
 
         let tx = self.tx.clone();
         let ctx = self.ctx_ref.clone();
@@ -881,6 +1137,228 @@ impl TxCasterApp {
         });
     }
 
+    fn stop_tv_immediately_for_exit(&mut self) {
+        if self.stop_sent_on_exit || self.ephemeral {
+            return;
+        }
+        self.stop_sent_on_exit = true;
+
+        // Send UPnP Stop BEFORE killing FFmpeg / closing the HTTP server so the TV
+        // exits playback cleanly and immediately instead of stalling for ~10s and erroring.
+        if let Some(ctrl) = &self.controller
+            && self.playback_state != "STOPPED"
+            && self.playback_state != "READY"
+        {
+            let _ = ctrl.stop_fast();
+        }
+        if let Some(srv) = &self.server {
+            srv.kill_all_ffmpeg();
+        }
+    }
+
+    fn maybe_sample_telemetry(&mut self) {
+        if self.ephemeral || !self.is_playback_active() {
+            return;
+        }
+        let elapsed = self.telemetry.last_sample_at.elapsed().as_secs_f64();
+        if elapsed < 1.0 {
+            return;
+        }
+        self.telemetry.last_sample_at = Instant::now();
+
+        let Some(srv) = &self.server else {
+            return;
+        };
+        let snap = srv.stats_snapshot();
+        let delta = snap.media_bytes.saturating_sub(self.telemetry.prev_media_bytes);
+        self.telemetry.prev_media_bytes = snap.media_bytes;
+        self.telemetry.sub_served = snap.sub_served;
+        self.telemetry.buf_bytes = snap.buffer_bytes;
+        self.telemetry.buf_cap_bytes = snap.buffer_cap_bytes;
+
+        let inst_bps = (delta as f64 * 8.0) / elapsed.max(0.1);
+        if self.telemetry.window_bps.len() >= 3 {
+            self.telemetry.window_bps.pop_front();
+        }
+        self.telemetry.window_bps.push_back(inst_bps);
+
+        let avg_bps = if self.telemetry.window_bps.is_empty() {
+            0.0
+        } else {
+            self.telemetry.window_bps.iter().sum::<f64>() / self.telemetry.window_bps.len() as f64
+        };
+        let total_bps = avg_bps.round().max(0.0) as u64;
+        self.telemetry.live_total_bps = total_bps;
+
+        if let Some(sess) = srv.current_session() {
+            let audio_bps = sess.effective_audio_bitrate_bps();
+            self.telemetry.live_audio_bps = audio_bps;
+            if self.playback_state == "PAUSED_PLAYBACK" && total_bps == 0 {
+                self.telemetry.live_video_bps = 0;
+            } else if total_bps > audio_bps {
+                self.telemetry.live_video_bps = total_bps - audio_bps;
+            } else if total_bps > 0 {
+                self.telemetry.live_video_bps = total_bps;
+            } else if self.playback_state == "PLAYING" {
+                // Direct Play TV buffer idle between range reads: fall back to probed track rate
+                self.telemetry.live_video_bps = sess.media.video_bitrate_bps;
+            } else {
+                self.telemetry.live_video_bps = 0;
+            }
+        }
+    }
+
+    fn draw_stream_telemetry(&self, ui: &mut egui::Ui) {
+        if !self.ephemeral && !self.is_playback_active() {
+            return;
+        }
+        let p = self.palette;
+        let t = &self.telemetry;
+
+        let video_str = if t.live_video_bps > 0 {
+            format_bitrate(t.live_video_bps)
+        } else {
+            "—".to_string()
+        };
+        let audio_str = if t.live_audio_bps > 0 {
+            format_bitrate(t.live_audio_bps)
+        } else {
+            "—".to_string()
+        };
+        let (sub_str, sub_col) = match t.sub_mode {
+            SubTelemetryMode::Off => ("Off".to_string(), p.muted),
+            SubTelemetryMode::BurnInBitmap => ("PGS".to_string(), p.gold),
+            SubTelemetryMode::BurnInText => ("Burn".to_string(), p.accent),
+            SubTelemetryMode::ExternalSrt => {
+                let lbl = if t.sub_bps > 0 {
+                    format_bitrate(t.sub_bps)
+                } else if t.sub_bytes > 0 {
+                    format!("{:.0} KB", (t.sub_bytes as f64 / 1024.0).max(1.0))
+                } else {
+                    "SRT".to_string()
+                };
+                (lbl, if t.sub_served { p.accent } else { p.text_secondary })
+            }
+        };
+
+        let tooltip = {
+            let mut lines = vec![format!(
+                "Live stream: {} (1s refresh)",
+                if t.live_total_bps > 0 {
+                    format_bitrate(t.live_total_bps)
+                } else {
+                    "buffered / paused".to_string()
+                }
+            )];
+            if let Some(m) = &self.current_media {
+                lines.push(format!(
+                    "Video: {} ({} {}x{})",
+                    video_str,
+                    m.video_codec.to_uppercase(),
+                    m.width,
+                    m.height
+                ));
+                let (acodec, ach) = m
+                    .audio_track(self.selected_audio)
+                    .map(|tr| (tr.codec_name.to_uppercase(), tr.channels))
+                    .unwrap_or_else(|| (m.audio_codec.to_uppercase(), m.audio_channels));
+                lines.push(format!("Audio: {audio_str} ({acodec} {ach}ch)"));
+            } else {
+                lines.push(format!("Video: {video_str}"));
+                lines.push(format!("Audio: {audio_str}"));
+            }
+            let sub_detail = match t.sub_mode {
+                SubTelemetryMode::Off => "Off".to_string(),
+                SubTelemetryMode::BurnInBitmap => "PGS/DVD Bitmap (burned into video)".to_string(),
+                SubTelemetryMode::BurnInText => format!(
+                    "Burned into video ({:.1} KB UTF-8)",
+                    t.sub_bytes as f64 / 1024.0
+                ),
+                SubTelemetryMode::ExternalSrt => format!(
+                    "{} ({:.1} KB UTF-8 · {})",
+                    format_bitrate(t.sub_bps),
+                    t.sub_bytes as f64 / 1024.0,
+                    if t.sub_served { "served to TV" } else { "ready" }
+                ),
+            };
+            lines.push(format!("Subtitles: {sub_detail}"));
+            if let Some(pct) = t.buffer_pct() {
+                lines.push(format!(
+                    "RAM Cache: {:.1} / {:.0} MB ({pct}%)",
+                    t.buf_bytes as f64 / 1_048_576.0,
+                    t.buf_cap_bytes as f64 / 1_048_576.0
+                ));
+            } else {
+                lines.push(format!("RAM Cache: {} MB configured", self.prefs.stream_cache_mb));
+            }
+            lines.join("\n")
+        };
+
+        let (buf_str, buf_col) = match t.buffer_pct() {
+            Some(pct) => {
+                let col = if pct >= 45 {
+                    p.accent
+                } else if pct >= 15 {
+                    p.gold
+                } else {
+                    p.text_secondary
+                };
+                (format!("{pct}%"), col)
+            }
+            None => ("—".to_string(), p.muted),
+        };
+
+        let draw_fixed_slot = |ui: &mut egui::Ui, width: f32, text: &str, color: Color32| {
+            let (r, _) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
+            ui.painter().text(
+                pos2(r.right(), r.center().y),
+                Align2::RIGHT_CENTER,
+                text,
+                FontId::monospace(11.0),
+                color,
+            );
+        };
+
+        let resp = Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    // Video bitrate (fixed 62px slot — zero layout jump)
+                    let (vr, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                    icons::draw(ui.painter(), vr, Icon::Video, p.accent);
+                    draw_fixed_slot(ui, 62.0, &video_str, p.text);
+
+                    ui.label(RichText::new("│").size(10.5).color(p.border_strong));
+
+                    // Audio bitrate (fixed 54px slot)
+                    let (ar, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                    icons::draw(ui.painter(), ar, Icon::Audio, p.accent_secondary);
+                    draw_fixed_slot(ui, 54.0, &audio_str, p.text_secondary);
+
+                    ui.label(RichText::new("│").size(10.5).color(p.border_strong));
+
+                    // Subtitles bitrate / mode (fixed 44px slot)
+                    let (sr, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                    icons::draw(ui.painter(), sr, Icon::Subtitles, sub_col);
+                    draw_fixed_slot(ui, 44.0, &sub_str, sub_col);
+
+                    ui.label(RichText::new("│").size(10.5).color(p.border_strong));
+
+                    // RAM read-ahead cache fill % (fixed 28px slot)
+                    let (br, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                    icons::draw(ui.painter(), br, Icon::Buffer, buf_col);
+                    draw_fixed_slot(ui, 28.0, &buf_str, buf_col);
+                });
+            })
+            .response;
+        resp.on_hover_text(tooltip);
+    }
+
     fn maybe_poll_tv(&mut self) {
         if self.ephemeral {
             return;
@@ -920,21 +1398,49 @@ impl TxCasterApp {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AppEvent::Log(msg) => self.push_log(msg),
-                AppEvent::TvsDiscovered(devices) => {
+                AppEvent::TvsDiscovered {
+                    devices,
+                    replace_all,
+                } => {
                     self.discovering = false;
-                    self.devices = devices;
                     let s = i18n::strings(self.prefs.lang);
-                    if self.devices.is_empty() {
-                        self.selected_tv = None;
-                        self.push_log(s.log_none_found.to_string());
-                    } else {
-                        self.selected_tv = Some(0);
-                        let names: Vec<String> = self.devices.iter().map(|d| d.friendly_name.clone()).collect();
-                        self.push_log(format!("Found {} TV(s): {}", self.devices.len(), names.join(", ")));
-                        if self.autoplay_pending && self.current_media.is_some() {
-                            self.autoplay_pending = false;
-                            self.cast_to_tv(0.0);
+                    if replace_all {
+                        self.devices = devices;
+                        self.selected_tv = if self.devices.is_empty() { None } else { Some(0) };
+                        self.persist_tvs();
+                        if self.devices.is_empty() {
+                            self.push_log(s.log_none_found.to_string());
+                        } else {
+                            let names: Vec<String> = self.devices.iter().map(|d| d.friendly_name.clone()).collect();
+                            self.push_log(format!(
+                                "Refreshed home list — {} TV(s) saved: {}",
+                                self.devices.len(),
+                                names.join(", ")
+                            ));
                         }
+                    } else if devices.is_empty() {
+                        if self.devices.is_empty() {
+                            self.selected_tv = None;
+                            self.push_log(s.log_none_found.to_string());
+                        } else {
+                            self.push_log(format!(
+                                "No new TVs found on network ({} saved home TV(s) kept).",
+                                self.devices.len()
+                            ));
+                        }
+                    } else {
+                        let (added, updated) = self.merge_discovered_tvs(devices);
+                        self.persist_tvs();
+                        let names: Vec<String> = self.devices.iter().map(|d| d.friendly_name.clone()).collect();
+                        self.push_log(format!(
+                            "Home TVs ({}): +{added} new, {updated} updated — {}",
+                            self.devices.len(),
+                            names.join(", ")
+                        ));
+                    }
+                    if !self.devices.is_empty() && self.autoplay_pending && self.current_media.is_some() {
+                        self.autoplay_pending = false;
+                        self.cast_to_tv(0.0);
                     }
                 }
                 AppEvent::ManualTvProbed(ip, dev_opt) => {
@@ -942,17 +1448,15 @@ impl TxCasterApp {
                     if let Some(dev) = dev_opt {
                         let label = dev.display_label();
                         let loc = dev.location.clone();
-                        if let Some(idx) = self
-                            .devices
-                            .iter()
-                            .position(|d| d.av_transport_url == dev.av_transport_url)
-                        {
+                        if let Some(idx) = self.devices.iter().position(|d| d.matches_same_tv(&dev)) {
+                            self.devices[idx] = dev;
                             self.selected_tv = Some(idx);
                         } else {
                             self.devices.insert(0, dev);
                             self.selected_tv = Some(0);
                         }
-                        self.push_log(format!("Connected: {label} ({loc})"));
+                        self.persist_tvs();
+                        self.push_log(format!("Saved & connected: {label} ({loc})"));
                     } else {
                         self.push_log(format!("No DLNA MediaRenderer found at {ip}."));
                     }
@@ -970,6 +1474,19 @@ impl TxCasterApp {
                     self.pending_stream_apply = false;
                     self.pending_resume_after_extract = None;
                     self.push_log(info.summary());
+                    if info.audio_tracks.len() > 1 {
+                        let list: Vec<String> = info
+                            .audio_tracks
+                            .iter()
+                            .map(|t| t.display_label())
+                            .collect();
+                        self.push_log(format!(
+                            "Audio tracks ({}): {}",
+                            info.audio_tracks.len(),
+                            list.join(", ")
+                        ));
+                    }
+                    self.selected_audio = self.pick_best_audio_track(&info.audio_tracks);
                     if !info.embedded_subtitles.is_empty() {
                         let list: Vec<String> = info
                             .embedded_subtitles
@@ -1045,8 +1562,8 @@ impl TxCasterApp {
                     self.push_log(s.log_playback_started.to_string());
                 }
                 AppEvent::CastFailed(err) => {
-                    let s = i18n::strings(self.prefs.lang);
-                    self.playback_state = s.status_cast_error.to_string();
+                    self.playback_state = "ERROR".to_string();
+                    self.active_cast_path = None;
                     self.push_log(format!("Cast error: {err}"));
                 }
                 AppEvent::PlaybackStatus {
@@ -1056,6 +1573,10 @@ impl TxCasterApp {
                 } => {
                     self.poll_in_flight = false;
                     if state != "UNKNOWN" {
+                        if matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
+                            self.active_cast_path = None;
+                            self.telemetry.reset();
+                        }
                         self.playback_state = state;
                     }
                     let known_dur = self
@@ -1099,6 +1620,7 @@ impl TxCasterApp {
                 AppEvent::FfmpegDownloadDone(res) => match res {
                     Ok((ff, fp)) => {
                         self.push_log(format!("FFmpeg installed: {}", ff.display()));
+                        self.detect_hw_accel_async(ff.clone());
                         self.ffmpeg_bin = Some(ff);
                         self.ffprobe_bin = Some(fp);
                         self.ffmpeg_modal = FfmpegModal::None;
@@ -1120,6 +1642,10 @@ impl TxCasterApp {
                         }
                     }
                 },
+                AppEvent::HwAccelDetected(accel) => {
+                    self.hw_accel = accel;
+                    self.push_log(format!("Video encoder: {}", accel.label()));
+                }
             }
         }
 
@@ -1153,16 +1679,38 @@ impl TxCasterApp {
 
     fn draw_scrubber(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
+        let s = i18n::strings(self.prefs.lang);
         let max_val = self.total_dur_sec.max(1.0);
         let frac = (self.current_pos_sec / max_val).clamp(0.0, 1.0) as f32;
 
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format_hms(self.current_pos_sec))
-                    .monospace()
-                    .size(11.5)
-                    .color(p.text_secondary),
+            // Left time readout: remaining time by default (-HH:MM:SS), click to toggle elapsed (HH:MM:SS)
+            let left_time_str = if self.prefs.show_remaining_time && self.total_dur_sec > 0.0 {
+                let rem = (self.total_dur_sec - self.current_pos_sec).max(0.0);
+                format!("-{}", format_hms(rem))
+            } else {
+                format_hms(self.current_pos_sec)
+            };
+            let (time_rect, time_resp) = ui.allocate_exact_size(vec2(66.0, 20.0), Sense::click());
+            let time_col = if time_resp.hovered() {
+                p.accent
+            } else {
+                p.text_secondary
+            };
+            ui.painter().text(
+                pos2(time_rect.right(), time_rect.center().y),
+                Align2::RIGHT_CENTER,
+                left_time_str,
+                FontId::monospace(11.5),
+                time_col,
             );
+            if time_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if time_resp.on_hover_text(s.tip_time_toggle).clicked() {
+                self.prefs.show_remaining_time = !self.prefs.show_remaining_time;
+                self.save_prefs();
+            }
 
             let bar_w = (ui.available_width() - 74.0).max(120.0);
             let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 20.0), Sense::click_and_drag());
@@ -1598,6 +2146,7 @@ impl TxCasterApp {
                     }
                 });
 
+                let is_bitmap_active = self.active_bitmap_sub_index().is_some();
                 ui.add_space(8.0);
                 Frame::new()
                     .fill(p.surface)
@@ -1605,8 +2154,16 @@ impl TxCasterApp {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(s.sub_style_note).small().color(p.muted));
-                        if !self.prefs.burn_in {
+                        ui.label(
+                            RichText::new(if is_bitmap_active {
+                                s.sub_style_tip_bitmap
+                            } else {
+                                s.sub_style_note
+                            })
+                            .small()
+                            .color(p.muted),
+                        );
+                        if !self.prefs.burn_in && !is_bitmap_active {
                             ui.add_space(2.0);
                             if ui.checkbox(&mut self.prefs.burn_in, s.burn_in_label).changed() {
                                 changed = true;
@@ -1622,7 +2179,7 @@ impl TxCasterApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if active_playback {
-                            let primary_lbl = if self.prefs.burn_in {
+                            let primary_lbl = if self.prefs.burn_in || is_bitmap_active {
                                 format!("{} ({pos_label})", s.sub_style_apply_resume)
                             } else {
                                 format!("{} ({pos_label})", s.sub_style_enable_burn_in_resume)
@@ -1634,7 +2191,7 @@ impl TxCasterApp {
                             .stroke(Stroke::new(1.0, p.accent))
                             .corner_radius(CornerRadius::same(6));
                             if ui.add(primary_btn).clicked() {
-                                if !self.prefs.burn_in {
+                                if !self.prefs.burn_in && !is_bitmap_active {
                                     enable_burn_in_clicked = true;
                                 }
                                 apply_resume_clicked = true;
@@ -1643,7 +2200,7 @@ impl TxCasterApp {
                             if ui.button(s.sub_style_save_only).clicked() {
                                 close_clicked = true;
                             }
-                        } else if !self.prefs.burn_in {
+                        } else if !self.prefs.burn_in && !is_bitmap_active {
                             let enable_btn = egui::Button::new(
                                 RichText::new(s.sub_style_enable_burn_in_save)
                                     .strong()
@@ -1747,6 +2304,7 @@ impl TxCasterApp {
 
 impl Drop for TxCasterApp {
     fn drop(&mut self) {
+        self.stop_tv_immediately_for_exit();
         if let Some(srv) = &self.server {
             srv.shutdown();
         }
@@ -1757,8 +2315,12 @@ impl Drop for TxCasterApp {
 impl eframe::App for TxCasterApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.stop_tv_immediately_for_exit();
+        }
         self.process_events();
         self.maybe_poll_tv();
+        self.maybe_sample_telemetry();
 
         if matches!(self.playback_state.as_str(), "PLAYING" | "PAUSED_PLAYBACK" | "TRANSITIONING")
             || matches!(self.ffmpeg_modal, FfmpegModal::Downloading { .. })
@@ -1783,18 +2345,67 @@ impl eframe::App for TxCasterApp {
         let s = i18n::strings(self.prefs.lang);
 
         // =====================================================================
-        // TOP STUDIO HEADER BAR (Brand + Version + Theme + Language + Log)
+        // BORDERLESS STUDIO TITLE & HEADER BAR (Traffic Dots + Drag + Controls)
         // =====================================================================
+        let is_focused = ctx.input(|i| i.focused);
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+
         egui::Panel::top("header_bar")
             .frame(
                 Frame::new()
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(Margin::symmetric(16, 10)),
+                    .inner_margin(Margin::symmetric(14, 9)),
             )
             .show(root, |ui| {
+                let mut close_win = false;
+                let mut min_win = false;
+                let mut toggle_max = false;
+
                 ui.horizontal(|ui| {
-                    // Brand mark pill "Tx"
+                    // TxPlayer-style Traffic-Light window controls (Close / Minimize / Maximize)
+                    let dot_r = 5.6;
+                    let (dots_rect, _) = ui.allocate_exact_size(vec2(54.0, 26.0), Sense::hover());
+                    let cy = dots_rect.center().y;
+                    let start_x = dots_rect.left() + 8.0;
+                    let spacing = 18.0;
+
+                    let close_rect = Rect::from_center_size(pos2(start_x, cy), Vec2::splat(16.0));
+                    let min_rect = Rect::from_center_size(pos2(start_x + spacing, cy), Vec2::splat(16.0));
+                    let max_rect = Rect::from_center_size(pos2(start_x + spacing * 2.0, cy), Vec2::splat(16.0));
+
+                    let close_resp = ui
+                        .interact(close_rect, ui.scope_id().with("win_close"), Sense::click())
+                        .on_hover_text("Close");
+                    let min_resp = ui
+                        .interact(min_rect, ui.scope_id().with("win_min"), Sense::click())
+                        .on_hover_text("Minimize");
+                    let max_resp = ui
+                        .interact(max_rect, ui.scope_id().with("win_max"), Sense::click())
+                        .on_hover_text(if is_maximized { "Restore" } else { "Maximize" });
+
+                    let cluster_hovered = close_resp.hovered() || min_resp.hovered() || max_resp.hovered();
+                    paint_traffic_dot(ui.painter(), close_rect.center(), dot_r, p.danger, is_focused, cluster_hovered, close_resp.hovered(), 0, &p);
+                    paint_traffic_dot(ui.painter(), min_rect.center(), dot_r, p.gold, is_focused, cluster_hovered, min_resp.hovered(), 1, &p);
+                    paint_traffic_dot(ui.painter(), max_rect.center(), dot_r, p.accent, is_focused, cluster_hovered, max_resp.hovered(), 2, &p);
+
+                    if close_resp.clicked() {
+                        close_win = true;
+                    } else if min_resp.clicked() {
+                        min_win = true;
+                    } else if max_resp.clicked() {
+                        toggle_max = true;
+                    }
+
+                    // Subtle vertical hairline divider
+                    let (div_r, _) = ui.allocate_exact_size(vec2(8.0, 20.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [pos2(div_r.center().x, div_r.top() + 2.0), pos2(div_r.center().x, div_r.bottom() - 2.0)],
+                        Stroke::new(1.0, p.border_strong),
+                    );
+
+                    // Brand mark pill "Tx" + wordmark + version
+                    let brand_left = ui.cursor().left();
                     Frame::new()
                         .fill(p.accent_subtle)
                         .stroke(Stroke::new(1.0, p.accent))
@@ -1803,14 +2414,14 @@ impl eframe::App for TxCasterApp {
                         .show(ui, |ui| {
                             ui.label(RichText::new("Tx").monospace().strong().size(12.5).color(p.accent));
                         });
-                    ui.label(RichText::new("TxCaster").strong().size(16.0).color(p.text));
+                    ui.label(RichText::new("TxCaster").strong().size(15.5).color(p.text));
                     Self::pill(ui, &format!("v{APP_VERSION}"), p.accent, p.accent_subtle, p.border_strong);
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let right_area_start = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Event log toggle icon button
                         let log_bg = if self.prefs.show_log { p.selected } else { p.surface };
                         let log_fg = if self.prefs.show_log { p.accent } else { p.text_secondary };
-                        if icons::icon_button(ui, Icon::Terminal, s.tip_log, 28.0, log_fg, log_bg, p.hover, p.border).clicked() {
+                        if icons::icon_button(ui, Icon::Terminal, s.tip_log, 26.0, log_fg, log_bg, p.hover, p.border).clicked() {
                             self.prefs.show_log = !self.prefs.show_log;
                             self.save_prefs();
                         }
@@ -1830,7 +2441,7 @@ impl eframe::App for TxCasterApp {
                             .fill(if active { p.accent } else { p.surface })
                             .stroke(Stroke::new(1.0, if active { p.accent } else { p.border }))
                             .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(30.0, 26.0));
+                            .min_size(vec2(30.0, 25.0));
                             if ui.add(btn).clicked() && !active {
                                 self.prefs.lang = lang;
                                 self.save_prefs();
@@ -1859,9 +2470,35 @@ impl eframe::App for TxCasterApp {
                             self.palette = theme::apply(&ctx, chosen_theme);
                             self.save_prefs();
                         }
-                        ui.label(RichText::new(s.theme_label).small().color(p.muted));
-                    });
+                        let theme_lbl = ui.label(RichText::new(s.theme_label).small().color(p.muted));
+                        theme_lbl.rect.left()
+                    }).inner;
+
+                    // Full drag zone across the titlebar from brand mark through the empty center
+                    let drag_rect = Rect::from_min_max(
+                        pos2(brand_left, dots_rect.top() - 6.0),
+                        pos2((right_area_start - 8.0).max(brand_left + 120.0), dots_rect.bottom() + 6.0),
+                    );
+                    let drag_resp = ui.interact(
+                        drag_rect,
+                        ui.scope_id().with("studio_titlebar_drag"),
+                        Sense::click_and_drag(),
+                    );
+                    if drag_resp.double_clicked() {
+                        toggle_max = true;
+                    } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
                 });
+
+                if close_win {
+                    self.stop_tv_immediately_for_exit();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if min_win {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                } else if toggle_max {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                }
             });
 
         // =====================================================================
@@ -1879,18 +2516,22 @@ impl eframe::App for TxCasterApp {
                 ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
-                    // Primary accent Cast & Play button
+                    // Primary accent Cast & Play button — disabled & greyed out while this movie is already casting
+                    let same_media_casting = (self.is_playback_active()
+                        || self.playback_state == "CONNECTING")
+                        && self.current_media.as_ref().map(|m| &m.path) == self.active_cast_path.as_ref();
+                    let can_cast = !same_media_casting && !self.extracting_mkv_sub;
                     let cast_btn = egui::Button::new(
                         RichText::new(s.cast_and_play)
                             .strong()
                             .size(12.5)
-                            .color(p.on_accent()),
+                            .color(if can_cast { p.on_accent() } else { p.muted }),
                     )
-                    .fill(p.accent)
-                    .stroke(Stroke::new(1.0, p.accent))
+                    .fill(if can_cast { p.accent } else { p.surface })
+                    .stroke(Stroke::new(1.0, if can_cast { p.accent } else { p.border }))
                     .corner_radius(CornerRadius::same(7))
                     .min_size(vec2(138.0, 32.0));
-                    if ui.add(cast_btn).clicked() {
+                    if ui.add_enabled(can_cast, cast_btn).clicked() {
                         self.cast_to_tv(0.0);
                     }
 
@@ -1914,17 +2555,22 @@ impl eframe::App for TxCasterApp {
                             srv.kill_all_ffmpeg();
                         }
                         self.playback_state = "STOPPED".to_string();
+                        self.active_cast_path = None;
                         self.pending_stream_apply = false;
                         self.pending_resume_after_extract = None;
+                        self.telemetry.reset();
                         self.send_simple_cmd("Stop", |c| c.stop());
                     }
                     if icons::icon_button(ui, Icon::Forward, s.tip_fwd, 32.0, p.text, p.surface, p.hover, p.border).clicked() {
                         self.cmd_seek_absolute(self.current_pos_sec + 30.0);
                     }
 
+                    ui.add_space(6.0);
+                    self.draw_stream_telemetry(ui);
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let is_playing = self.playback_state == "PLAYING";
-                        let is_err = self.playback_state == s.status_cast_error;
+                        let is_err = self.playback_state == "ERROR";
                         let (fg, bg, bd) = if is_playing {
                             (p.accent, p.accent_subtle, p.selected_border)
                         } else if is_err {
@@ -1932,30 +2578,7 @@ impl eframe::App for TxCasterApp {
                         } else {
                             (p.text_secondary, p.surface, p.border)
                         };
-                        Self::pill(ui, &self.playback_state, fg, bg, bd);
-
-                        if shell::is_context_menu_supported() {
-                            ui.add_space(6.0);
-                            let lbl = if self.context_menu_registered { s.ctx_remove } else { s.ctx_add };
-                            if ui.button(RichText::new(lbl).size(11.0)).clicked() {
-                                let res = if self.context_menu_registered {
-                                    shell::unregister_context_menu()
-                                } else {
-                                    shell::register_context_menu(self.prefs.lang)
-                                };
-                                match res {
-                                    Ok(()) => {
-                                        self.context_menu_registered = shell::is_context_menu_registered();
-                                        self.push_log(if self.context_menu_registered {
-                                            "Windows context menu registered (Shift + Right-Click).".into()
-                                        } else {
-                                            "Windows context menu removed.".into()
-                                        });
-                                    }
-                                    Err(e) => self.push_log(format!("Registry error: {e}")),
-                                }
-                            }
-                        }
+                        Self::pill(ui, s.playback_state_label(&self.playback_state), fg, bg, bd);
                     });
                 });
             });
@@ -1966,7 +2589,7 @@ impl eframe::App for TxCasterApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.background).inner_margin(Margin::symmetric(16, 12)))
             .show(root, |ui| {
-                // CARD 1: Target Smart TV
+                // CARD 1: Target Smart TV (Saved Home TVs)
                 self.card_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (ic_r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
@@ -1974,6 +2597,17 @@ impl eframe::App for TxCasterApp {
                         ui.label(RichText::new(s.sec_tv).strong().color(p.text));
                         if self.discovering || self.probing_ip {
                             ui.spinner();
+                        }
+                        if !self.devices.is_empty() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                Self::pill(
+                                    ui,
+                                    &format!("{}: {} TV", s.saved_tvs_label, self.devices.len()),
+                                    p.accent,
+                                    p.accent_subtle,
+                                    p.selected_border,
+                                );
+                            });
                         }
                     });
                     ui.add_space(6.0);
@@ -1991,21 +2625,49 @@ impl eframe::App for TxCasterApp {
                                 }
                             });
 
+                        let prev_selected = self.selected_tv;
+                        let right_reserve = if self.selected_tv.is_some() { 150.0 } else { 116.0 };
                         egui::ComboBox::from_id_salt("tv_selector")
                             .selected_text(selected_label)
-                            .width((ui.available_width() - 108.0).max(200.0))
+                            .width((ui.available_width() - right_reserve).max(200.0))
                             .show_ui(ui, |ui| {
                                 for (idx, dev) in self.devices.iter().enumerate() {
                                     ui.selectable_value(&mut self.selected_tv, Some(idx), dev.display_label());
                                 }
                             });
+                        if self.selected_tv != prev_selected {
+                            self.persist_tvs();
+                        }
 
                         if ui
-                            .add_enabled(!self.discovering, egui::Button::new(s.scan_tvs).min_size(vec2(92.0, 26.0)))
+                            .add_enabled(!self.discovering, egui::Button::new(s.scan_tvs).min_size(vec2(100.0, 26.0)))
                             .on_hover_text(s.tip_scan)
                             .clicked()
                         {
-                            self.discover_tvs_async();
+                            self.discover_tvs_async(false);
+                        }
+
+                        if let Some(sel_idx) = self.selected_tv
+                            && icons::icon_button(
+                                ui,
+                                Icon::Clear,
+                                s.tip_delete_tv,
+                                26.0,
+                                p.danger,
+                                p.surface,
+                                p.hover,
+                                p.border,
+                            )
+                            .clicked()
+                        {
+                            let removed = self.devices.remove(sel_idx);
+                            self.selected_tv = if self.devices.is_empty() {
+                                None
+                            } else {
+                                Some(sel_idx.min(self.devices.len() - 1))
+                            };
+                            self.persist_tvs();
+                            self.push_log(format!("Removed saved TV: {}", removed.display_label()));
                         }
                     });
 
@@ -2026,6 +2688,24 @@ impl eframe::App for TxCasterApp {
                         {
                             self.probe_manual_ip_async();
                         }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!self.discovering, egui::Button::new(s.refresh_all_tvs))
+                                .on_hover_text(s.tip_refresh_all)
+                                .clicked()
+                            {
+                                self.discover_tvs_async(true);
+                            }
+                            if !self.devices.is_empty()
+                                && ui.add_enabled(!self.discovering, egui::Button::new(s.clear_all_tvs)).clicked()
+                            {
+                                self.devices.clear();
+                                self.selected_tv = None;
+                                self.persist_tvs();
+                                self.push_log("Cleared all saved home TVs.".to_string());
+                            }
+                        });
                     });
                 });
 
@@ -2112,8 +2792,14 @@ impl eframe::App for TxCasterApp {
                             };
                             Self::pill(ui, &m.video_codec.to_uppercase(), p.accent, p.accent_subtle, p.selected_border);
                             Self::pill(ui, &res, p.text, p.surface, p.border);
-                            let audio_txt = format!("{} {}ch", m.audio_codec.to_uppercase(), m.audio_channels);
-                            if m.audio_needs_transcode() {
+                            let (audio_codec_lbl, audio_ch, audio_transcode) = m
+                                .audio_track(self.selected_audio)
+                                .map(|tr| (tr.codec_name.to_uppercase(), tr.channels, tr.needs_transcode()))
+                                .unwrap_or_else(|| {
+                                    (m.audio_codec.to_uppercase(), m.audio_channels, m.audio_needs_transcode())
+                                });
+                            let audio_txt = format!("{audio_codec_lbl} {audio_ch}ch");
+                            if audio_transcode {
                                 Self::pill(ui, &audio_txt, p.gold, p.gold_bg, p.gold_border);
                                 Self::pill(ui, s.dts_transcode_badge, p.gold, p.gold_bg, p.gold_border);
                             } else {
@@ -2121,6 +2807,15 @@ impl eframe::App for TxCasterApp {
                             }
                             if m.duration > 0.0 {
                                 Self::pill(ui, &format_hms(m.duration), p.text_secondary, p.surface, p.border);
+                            }
+                            if m.audio_tracks.len() > 1 {
+                                Self::pill(
+                                    ui,
+                                    &format!("Audio: {}", m.audio_tracks.len()),
+                                    p.accent_secondary,
+                                    p.surface,
+                                    p.border_strong,
+                                );
                             }
                             if !m.embedded_subtitles.is_empty() {
                                 Self::pill(
@@ -2135,7 +2830,11 @@ impl eframe::App for TxCasterApp {
                                 s.subs_bitmap_badge
                             } else if self.prefs.burn_in && self.active_prepared_subtitle().is_some() {
                                 s.burn_in_badge
-                            } else if self.prefs.force_ffmpeg || m.audio_needs_transcode() {
+                            } else if self.prefs.force_ffmpeg
+                                || audio_transcode
+                                || (self.ffmpeg_bin.is_some()
+                                    && (!m.embedded_subtitles.is_empty() || self.selected_audio > 0))
+                            {
                                 s.remux_copy_badge
                             } else {
                                 s.direct_play_badge
@@ -2144,6 +2843,43 @@ impl eframe::App for TxCasterApp {
                         });
                     } else {
                         ui.label(RichText::new(s.no_file_selected).small().color(p.muted));
+                    }
+
+                    // Audio Track Selector (shown automatically when a video has 2+ audio languages/tracks)
+                    let audio_tracks_list: Vec<AudioTrack> = self
+                        .current_media
+                        .as_ref()
+                        .map(|m| m.audio_tracks.clone())
+                        .unwrap_or_default();
+                    if audio_tracks_list.len() > 1 {
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            let (ic_r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+                            icons::draw(ui.painter(), ic_r, Icon::Audio, p.accent_secondary);
+
+                            let cur_label = audio_tracks_list
+                                .get(self.selected_audio)
+                                .or_else(|| audio_tracks_list.first())
+                                .map(|tr| tr.display_label())
+                                .unwrap_or_default();
+                            let prev_audio = self.selected_audio;
+                            egui::ComboBox::from_id_salt("audio_track_selector")
+                                .selected_text(cur_label)
+                                .width((ui.available_width() - 28.0).max(200.0))
+                                .show_ui(ui, |ui| {
+                                    for (idx, tr) in audio_tracks_list.iter().enumerate() {
+                                        ui.selectable_value(&mut self.selected_audio, idx, tr.display_label());
+                                    }
+                                });
+                            if self.selected_audio != prev_audio {
+                                if let Some(tr) = audio_tracks_list.get(self.selected_audio) {
+                                    self.push_log(format!("Selected audio track: {}", tr.display_label()));
+                                }
+                                if self.is_playback_active() {
+                                    self.pending_stream_apply = true;
+                                }
+                            }
+                        });
                     }
 
                     ui.add_space(6.0);
@@ -2267,14 +3003,13 @@ impl eframe::App for TxCasterApp {
 
                         let mut trigger_resume = false;
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let style_resp = ui.add_enabled(!is_bitmap_sub, egui::Button::new(s.sub_style_btn));
+                            let style_resp = ui.button(s.sub_style_btn);
                             if style_resp
                                 .on_hover_text(if is_bitmap_sub {
                                     s.sub_style_tip_bitmap
                                 } else {
                                     s.sub_style_tip_tv_mode
                                 })
-                                .on_disabled_hover_text(s.sub_style_tip_bitmap)
                                 .clicked()
                             {
                                 self.show_sub_style_modal = true;
@@ -2312,6 +3047,9 @@ impl eframe::App for TxCasterApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if self.ffmpeg_bin.is_some() && self.ffprobe_bin.is_some() {
                                 Self::pill(ui, s.ffmpeg_ready, p.accent, p.accent_subtle, p.selected_border);
+                                if self.hw_accel.is_gpu() {
+                                    Self::pill(ui, self.hw_accel.label(), p.accent_secondary, p.surface, p.border_strong);
+                                }
                             } else if ui
                                 .add(
                                     egui::Button::new(RichText::new(s.ffmpeg_missing_btn).color(p.gold))
@@ -2327,9 +3065,31 @@ impl eframe::App for TxCasterApp {
                     ui.add_space(4.0);
 
                     let mut changed = false;
-                    if ui.checkbox(&mut self.prefs.burn_in, s.burn_in_label).changed() {
-                        changed = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut self.prefs.burn_in, s.burn_in_label).changed() {
+                            changed = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let prev_cache = self.prefs.stream_cache_mb;
+                            egui::ComboBox::from_id_salt("ram_cache_mb")
+                                .selected_text(format!("{} MB", self.prefs.stream_cache_mb))
+                                .width(76.0)
+                                .show_ui(ui, |ui| {
+                                    for &mb in &[16u32, 32, 64, 128, 256] {
+                                        ui.selectable_value(
+                                            &mut self.prefs.stream_cache_mb,
+                                            mb,
+                                            format!("{mb} MB"),
+                                        );
+                                    }
+                                });
+                            if self.prefs.stream_cache_mb != prev_cache {
+                                changed = true;
+                            }
+                            ui.label(RichText::new(s.cache_label).small().color(p.muted))
+                                .on_hover_text(s.cache_tip);
+                        });
+                    });
                     ui.horizontal(|ui| {
                         if ui.checkbox(&mut self.prefs.force_ffmpeg, s.force_remux_label).changed() {
                             changed = true;
@@ -2429,6 +3189,167 @@ impl eframe::App for TxCasterApp {
 
         self.draw_ffmpeg_modal(&ctx);
         self.draw_subtitle_style_modal(&ctx);
+        draw_borderless_chrome(&ctx, &self.palette);
         self.maybe_capture_screenshot(&ctx);
+    }
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_traffic_dot(
+    painter: &egui::Painter,
+    center: Pos2,
+    dot_r: f32,
+    base_col: Color32,
+    is_focused: bool,
+    cluster_hovered: bool,
+    hovered: bool,
+    kind: u8,
+    p: &Palette,
+) {
+    let glyph_col = if p.is_light {
+        Color32::from_rgb(24, 34, 38)
+    } else {
+        Color32::from_rgb(12, 16, 18)
+    };
+    let fill = if !is_focused && !cluster_hovered {
+        p.surface
+    } else if hovered {
+        lerp_color(base_col, Color32::WHITE, 0.20)
+    } else {
+        base_col
+    };
+    let border = if !is_focused && !cluster_hovered {
+        p.border_strong
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, if p.is_light { 45 } else { 90 })
+    };
+    painter.circle_filled(center, dot_r, fill);
+    painter.circle_stroke(center, dot_r, Stroke::new(0.8, border));
+
+    if cluster_hovered {
+        let st = Stroke::new(1.25, glyph_col);
+        match kind {
+            // Close (×)
+            0 => {
+                let d = 2.4;
+                painter.line_segment(
+                    [pos2(center.x - d, center.y - d), pos2(center.x + d, center.y + d)],
+                    st,
+                );
+                painter.line_segment(
+                    [pos2(center.x - d, center.y + d), pos2(center.x + d, center.y - d)],
+                    st,
+                );
+            }
+            // Minimize (−)
+            1 => {
+                let d = 2.9;
+                painter.line_segment([pos2(center.x - d, center.y), pos2(center.x + d, center.y)], st);
+            }
+            // Maximize / Restore (⤢)
+            _ => {
+                let d = 2.3;
+                painter.line_segment(
+                    [pos2(center.x - d, center.y + d), pos2(center.x + d, center.y - d)],
+                    st,
+                );
+                painter.line_segment(
+                    [pos2(center.x + d - 2.0, center.y - d), pos2(center.x + d, center.y - d)],
+                    st,
+                );
+                painter.line_segment(
+                    [pos2(center.x + d, center.y - d), pos2(center.x + d, center.y - d + 2.0)],
+                    st,
+                );
+                painter.line_segment(
+                    [pos2(center.x - d, center.y + d), pos2(center.x - d + 2.0, center.y + d)],
+                    st,
+                );
+                painter.line_segment(
+                    [pos2(center.x - d, center.y + d - 2.0), pos2(center.x - d, center.y + d)],
+                    st,
+                );
+            }
+        }
+    }
+}
+
+/// Draws a crisp 1px outer border, bottom-right resize grip, and enables 8-direction native
+/// OS window resizing on all edges and corners for the borderless window.
+fn draw_borderless_chrome(ctx: &egui::Context, p: &Palette) {
+    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_maximized {
+        return;
+    }
+    let rect = ctx.content_rect();
+    let fg_painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("txcaster_borderless_frame"),
+    ));
+    fg_painter.rect_stroke(rect, 0.0, Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
+
+    // Subtle bottom-right resize grip lines (TxPlayer style)
+    let grip_col = Color32::from_rgba_unmultiplied(p.muted.r(), p.muted.g(), p.muted.b(), 120);
+    for offset in [4.0_f32, 8.0, 12.0] {
+        fg_painter.line_segment(
+            [
+                pos2(rect.right() - offset, rect.bottom() - 2.0),
+                pos2(rect.right() - 2.0, rect.bottom() - offset),
+            ],
+            Stroke::new(1.1, grip_col),
+        );
+    }
+
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos())) else {
+        return;
+    };
+    let edge = 6.0;
+    let corner = 14.0;
+    let near_left = pos.x <= rect.left() + edge;
+    let near_right = pos.x >= rect.right() - edge;
+    let near_top = pos.y <= rect.top() + edge;
+    let near_bottom = pos.y >= rect.bottom() - edge;
+    let corner_left = pos.x <= rect.left() + corner;
+    let corner_right = pos.x >= rect.right() - corner;
+    let corner_top = pos.y <= rect.top() + corner;
+    let corner_bottom = pos.y >= rect.bottom() - corner;
+
+    let dir = if corner_left && corner_top {
+        Some(ResizeDirection::NorthWest)
+    } else if corner_right && corner_top {
+        Some(ResizeDirection::NorthEast)
+    } else if corner_left && corner_bottom {
+        Some(ResizeDirection::SouthWest)
+    } else if corner_right && corner_bottom {
+        Some(ResizeDirection::SouthEast)
+    } else if near_left {
+        Some(ResizeDirection::West)
+    } else if near_right {
+        Some(ResizeDirection::East)
+    } else if near_top {
+        Some(ResizeDirection::North)
+    } else if near_bottom {
+        Some(ResizeDirection::South)
+    } else {
+        None
+    };
+
+    if let Some(d) = dir {
+        let cursor = match d {
+            ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
+            ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::ResizeNeSw,
+            ResizeDirection::West | ResizeDirection::East => CursorIcon::ResizeHorizontal,
+            ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
+        };
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+        }
     }
 }

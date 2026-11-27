@@ -1,6 +1,6 @@
 [package]
 name = "txcaster"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "TxCaster — Fast, 100% free native Rust DLNA/UPnP Smart TV video & subtitle caster"
@@ -29,9 +29,6 @@ rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = { version = "0.18", default-features = false }
-
-[target.'cfg(windows)'.dependencies]
-winreg = "0.55"
 
 [profile.release]
 opt-level = 3

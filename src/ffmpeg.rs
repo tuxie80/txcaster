@@ -69,7 +69,7 @@ impl EmbeddedSubtitle {
             parts.push("[Forced]".to_string());
         }
         if self.is_default {
-            parts.push("★".to_string());
+            parts.push("[Default]".to_string());
         }
         parts.join(" ")
     }
@@ -284,6 +284,52 @@ fn parse_sfnt_family_name(data: &[u8]) -> Option<String> {
     fallback
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrack {
+    /// Audio-relative stream index (`0` for `0:a:0`, `1` for `0:a:1`, etc.)
+    pub audio_index: usize,
+    pub codec_name: String,
+    pub channels: u32,
+    pub bitrate_bps: u64,
+    pub language: String,
+    pub title: String,
+    pub is_default: bool,
+}
+
+impl AudioTrack {
+    pub fn needs_transcode(&self) -> bool {
+        let lower = self.codec_name.to_lowercase();
+        INCOMPATIBLE_AUDIO.contains(&lower.as_str())
+    }
+
+    pub fn display_label(&self) -> String {
+        let mut parts = vec![format!("[#{}]", self.audio_index + 1)];
+        if !self.language.is_empty() && self.language != "und" {
+            parts.push(self.language.to_uppercase());
+        }
+        parts.push(format!("{} {}ch", self.codec_name.to_uppercase(), self.channels));
+        if self.bitrate_bps >= 1_000 {
+            parts.push(format!("{}k", (self.bitrate_bps as f64 / 1000.0).round() as u64));
+        }
+        if !self.title.is_empty() {
+            let short_title = if self.title.chars().count() > 32 {
+                let prefix: String = self.title.chars().take(31).collect();
+                format!("{prefix}…")
+            } else {
+                self.title.clone()
+            };
+            parts.push(format!("· {short_title}"));
+        }
+        if self.needs_transcode() {
+            parts.push("[Transcode]".to_string());
+        }
+        if self.is_default {
+            parts.push("[Default]".to_string());
+        }
+        parts.join(" ")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
     pub path: PathBuf,
@@ -291,13 +337,28 @@ pub struct MediaInfo {
     pub video_codec: String,
     pub width: u32,
     pub height: u32,
+    pub video_bitrate_bps: u64,
     pub audio_codec: String,
     pub audio_channels: u32,
+    pub audio_bitrate_bps: u64,
     pub file_size: u64,
+    pub audio_tracks: Vec<AudioTrack>,
     pub embedded_subtitles: Vec<EmbeddedSubtitle>,
 }
 
 impl MediaInfo {
+    pub fn audio_track(&self, idx: usize) -> Option<&AudioTrack> {
+        self.audio_tracks.get(idx).or_else(|| self.audio_tracks.first())
+    }
+
+    pub fn audio_needs_transcode_for(&self, idx: usize) -> bool {
+        if let Some(tr) = self.audio_track(idx) {
+            tr.needs_transcode()
+        } else {
+            self.audio_needs_transcode()
+        }
+    }
+
     pub fn audio_needs_transcode(&self) -> bool {
         let lower = self.audio_codec.to_lowercase();
         INCOMPATIBLE_AUDIO.contains(&lower.as_str())
@@ -340,6 +401,75 @@ pub enum ContainerFormat {
     MpegTs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum HwAccel {
+    NvencCuda,
+    Qsv,
+    Amf,
+    VideoToolbox,
+    Cpu,
+}
+
+impl HwAccel {
+    pub fn label(self) -> &'static str {
+        match self {
+            HwAccel::NvencCuda => "NVENC GPU",
+            HwAccel::Qsv => "Intel QSV",
+            HwAccel::Amf => "AMD AMF",
+            HwAccel::VideoToolbox => "Apple GPU",
+            HwAccel::Cpu => "CPU",
+        }
+    }
+
+    pub fn is_gpu(self) -> bool {
+        !matches!(self, HwAccel::Cpu)
+    }
+}
+
+/// Probes available GPU H.264 hardware encoders in ~150 ms so 4K Burn-in and PGS overlay
+/// run at 8–11× real-time instead of stalling on CPU software encoding.
+pub fn detect_hw_accel(ffmpeg_bin: &Path) -> HwAccel {
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, HwAccel)] = &[("h264_videotoolbox", HwAccel::VideoToolbox)];
+
+    #[cfg(not(target_os = "macos"))]
+    let candidates: &[(&str, HwAccel)] = &[
+        ("h264_nvenc", HwAccel::NvencCuda),
+        ("h264_qsv", HwAccel::Qsv),
+        ("h264_amf", HwAccel::Amf),
+    ];
+
+    for &(encoder, accel) in candidates {
+        let mut cmd = Command::new(ffmpeg_bin);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=320x180:d=0.1",
+            "-c:v",
+            encoder,
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        apply_no_window(&mut cmd);
+
+        if let Ok(status) = cmd.status()
+            && status.success()
+        {
+            return accel;
+        }
+    }
+
+    HwAccel::Cpu
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamSession {
     pub token: String,
@@ -349,14 +479,42 @@ pub struct StreamSession {
     pub embedded_bitmap_sub: Option<usize>,
     pub burn_in: bool,
     pub subtitle_style: SubtitleStyle,
+    pub hw_accel: HwAccel,
+    pub selected_audio_index: usize,
     pub force_ffmpeg: bool,
     pub audio_target: AudioTarget,
     pub container_format: ContainerFormat,
+    pub stream_cache_mb: u32,
     pub ffmpeg_bin: Option<PathBuf>,
     pub temp_dir: PathBuf,
 }
 
 impl StreamSession {
+    pub fn selected_audio_needs_transcode(&self) -> bool {
+        self.media.audio_needs_transcode_for(self.selected_audio_index)
+    }
+
+    fn selected_audio_codec(&self) -> &str {
+        self.media
+            .audio_track(self.selected_audio_index)
+            .map(|t| t.codec_name.as_str())
+            .unwrap_or(self.media.audio_codec.as_str())
+    }
+
+    fn selected_audio_channels(&self) -> u32 {
+        self.media
+            .audio_track(self.selected_audio_index)
+            .map(|t| t.channels)
+            .unwrap_or(self.media.audio_channels)
+    }
+
+    fn selected_audio_bitrate_bps(&self) -> u64 {
+        self.media
+            .audio_track(self.selected_audio_index)
+            .map(|t| t.bitrate_bps)
+            .unwrap_or(self.media.audio_bitrate_bps)
+    }
+
     pub fn use_ffmpeg(&self) -> bool {
         if self.embedded_bitmap_sub.is_some() {
             return true;
@@ -364,7 +522,18 @@ impl StreamSession {
         if self.burn_in && self.subtitle.is_some() {
             return true;
         }
-        if self.force_ffmpeg || self.media.audio_needs_transcode() {
+        if self.force_ffmpeg || self.selected_audio_needs_transcode() {
+            return true;
+        }
+        // Selecting a non-first audio track requires lossless remux (-map 0:a:{idx}?) so the TV
+        // plays the exact chosen language track instead of defaulting to track #1.
+        if self.ffmpeg_bin.is_some() && self.selected_audio_index > 0 {
+            return true;
+        }
+        // Smart TVs auto-enable embedded subtitle tracks when Direct Playing raw MKV/MP4 files,
+        // even when Subtitles are Off or a different track is chosen. Losslessly remuxing
+        // (-c:v copy -c:a copy -sn) strips embedded tracks cleanly without re-encoding.
+        if self.ffmpeg_bin.is_some() && !self.media.embedded_subtitles.is_empty() {
             return true;
         }
         let ext = self
@@ -421,41 +590,271 @@ impl StreamSession {
         self.embedded_bitmap_sub.is_none() && self.subtitle.is_some() && !self.burn_in
     }
 
+    /// Expected output audio bitrate in bits/sec (exact CBR when FFmpeg transcodes audio,
+    /// otherwise probed track bitrate from `ffprobe`).
+    pub fn effective_audio_bitrate_bps(&self) -> u64 {
+        let transcode_audio = self.use_ffmpeg()
+            && (self.selected_audio_needs_transcode()
+                || self.selected_audio_codec() == "unknown"
+                || self.force_ffmpeg);
+        if transcode_audio {
+            let channels = self.selected_audio_channels().clamp(2, 6);
+            match self.audio_target {
+                AudioTarget::Ac3 => {
+                    if channels >= 6 {
+                        640_000
+                    } else {
+                        384_000
+                    }
+                }
+                AudioTarget::Aac => {
+                    if channels >= 6 {
+                        384_000
+                    } else {
+                        192_000
+                    }
+                }
+            }
+        } else {
+            self.selected_audio_bitrate_bps()
+        }
+    }
+
+    /// Average subtitle stream bitrate (bps) and file size (bytes) when a text `.srt` subtitle is active.
+    pub fn subtitle_size_and_bps(&self) -> Option<(u64, u64)> {
+        let sub = self.subtitle.as_ref()?;
+        let bytes = fs::metadata(&sub.utf8_path).ok()?.len();
+        let bps = if self.media.duration > 1.0 {
+            ((bytes as f64 * 8.0) / self.media.duration).round() as u64
+        } else {
+            0
+        };
+        Some((bytes, bps))
+    }
+
+    fn push_video_encode_args(args: &mut Vec<String>, hw_accel: HwAccel, is_cuda_surface: bool) {
+        match hw_accel {
+            HwAccel::NvencCuda => {
+                args.extend([
+                    "-c:v".to_string(),
+                    "h264_nvenc".to_string(),
+                    "-preset".to_string(),
+                    "p2".to_string(),
+                    "-rc".to_string(),
+                    "vbr".to_string(),
+                    "-cq".to_string(),
+                    "22".to_string(),
+                    "-maxrate".to_string(),
+                    "22M".to_string(),
+                    "-bufsize".to_string(),
+                    "44M".to_string(),
+                ]);
+                if !is_cuda_surface {
+                    args.extend(["-pix_fmt".to_string(), "nv12".to_string()]);
+                }
+            }
+            HwAccel::Qsv => {
+                args.extend([
+                    "-c:v".to_string(),
+                    "h264_qsv".to_string(),
+                    "-preset".to_string(),
+                    "veryfast".to_string(),
+                    "-global_quality".to_string(),
+                    "22".to_string(),
+                    "-maxrate".to_string(),
+                    "22M".to_string(),
+                    "-bufsize".to_string(),
+                    "44M".to_string(),
+                    "-pix_fmt".to_string(),
+                    "nv12".to_string(),
+                ]);
+            }
+            HwAccel::Amf => {
+                args.extend([
+                    "-c:v".to_string(),
+                    "h264_amf".to_string(),
+                    "-quality".to_string(),
+                    "speed".to_string(),
+                    "-rc".to_string(),
+                    "cqp".to_string(),
+                    "-qp_i".to_string(),
+                    "22".to_string(),
+                    "-qp_p".to_string(),
+                    "22".to_string(),
+                    "-maxrate".to_string(),
+                    "22M".to_string(),
+                    "-bufsize".to_string(),
+                    "44M".to_string(),
+                    "-pix_fmt".to_string(),
+                    "nv12".to_string(),
+                ]);
+            }
+            HwAccel::VideoToolbox => {
+                args.extend([
+                    "-c:v".to_string(),
+                    "h264_videotoolbox".to_string(),
+                    "-b:v".to_string(),
+                    "16M".to_string(),
+                    "-maxrate".to_string(),
+                    "22M".to_string(),
+                    "-bufsize".to_string(),
+                    "44M".to_string(),
+                    "-pix_fmt".to_string(),
+                    "yuv420p".to_string(),
+                ]);
+            }
+            HwAccel::Cpu => {
+                args.extend([
+                    "-c:v".to_string(),
+                    "libx264".to_string(),
+                    "-preset".to_string(),
+                    "superfast".to_string(),
+                    "-crf".to_string(),
+                    "21".to_string(),
+                    "-maxrate".to_string(),
+                    "16M".to_string(),
+                    "-bufsize".to_string(),
+                    "32M".to_string(),
+                    "-pix_fmt".to_string(),
+                    "yuv420p".to_string(),
+                ]);
+            }
+        }
+    }
+
     pub fn build_ffmpeg_args(&self, start_seconds: f64) -> Vec<String> {
         let mut args = vec![
             "-hide_banner".to_string(),
             "-loglevel".to_string(),
             "error".to_string(),
         ];
-        if start_seconds > 0.5 {
-            args.push("-ss".to_string());
-            args.push(format!("{start_seconds:.2}"));
-        }
-        args.push("-i".to_string());
-        args.push(self.media.path.to_string_lossy().into_owned());
+        let media_str = self.media.path.to_string_lossy().into_owned();
 
         if let Some(sub_idx) = self.embedded_bitmap_sub {
-            // Bitmap subtitles (Blu-ray PGS / DVD / DVB) are burned in via overlay filter_complex
+            // Bitmap subtitles (Blu-ray PGS / DVD / DVB) use TWO-INPUT ISOLATION:
+            // Input 0 (-sn) decodes video + audio without triggering sub2video heartbeats on every
+            // TrueHD/Atmos audio packet (131+ fps CPU stall). Input 1 (-vn -an) decodes ONLY the
+            // sparse bitmap subtitle packets.
+            // Uses D3D11VA on Windows (0.67s TTFB vs 6.3s CUDA PTX JIT stall!) + GPU NVENC/QSV/AMF
+            // (~158 fps / 6.5x real-time at full 4K!).
+            args.extend([
+                "-probesize".to_string(),
+                "1M".to_string(),
+                "-analyzeduration".to_string(),
+                "1M".to_string(),
+            ]);
+            if start_seconds > 0.5 {
+                args.push("-ss".to_string());
+                args.push(format!("{start_seconds:.2}"));
+            }
+            if self.hw_accel.is_gpu() {
+                #[cfg(windows)]
+                args.extend(["-hwaccel".to_string(), "d3d11va".to_string()]);
+                #[cfg(not(windows))]
+                args.extend(["-hwaccel".to_string(), "auto".to_string()]);
+            }
+            args.extend(["-sn".to_string(), "-i".to_string(), media_str.clone()]);
+
+            args.extend([
+                "-probesize".to_string(),
+                "1M".to_string(),
+                "-analyzeduration".to_string(),
+                "1M".to_string(),
+            ]);
+            if start_seconds > 0.5 {
+                args.push("-ss".to_string());
+                args.push(format!("{start_seconds:.2}"));
+            }
+            args.extend([
+                "-vn".to_string(),
+                "-an".to_string(),
+                "-canvas_size".to_string(),
+                "1920x1080".to_string(),
+                "-i".to_string(),
+                media_str,
+            ]);
+
+            let src_w = if self.media.width >= 320 { self.media.width } else { 1920 };
+            let src_h = if self.media.height >= 240 { self.media.height } else { 1080 };
+
+            let (dst_w, dst_h, vid_chain) = if self.hw_accel == HwAccel::Cpu && src_w > 1920 {
+                // CPU-only fallback: downscale 4K burn-in to 1080p so encoding stays > 1.0x real-time
+                let dw = 1920u32;
+                let dh = (((src_h as f64 * 1920.0 / src_w as f64).round() as u32) & !1).max(240);
+                (
+                    dw,
+                    dh,
+                    format!("[0:v:0]scale={dw}:{dh}:flags=fast_bilinear,format=yuv420p[vid]"),
+                )
+            } else {
+                (src_w, src_h, "[0:v:0]format=yuv420p[vid]".to_string())
+            };
+
+            // Scale PGS/DVD bitmap proportionally using the user's Size setting (default 22pt -> 72% cinema size)
+            // and compensate for Blu-ray 16:9 letterbox bars on 2.39:1 widescreen movies so subtitles sit
+            // cleanly near the bottom without ever clipping 2-line cues.
+            let scale_factor = (0.72 * (self.subtitle_style.font_size.clamp(12, 48) as f64 / 22.0))
+                .clamp(0.45, 1.05);
+            let sub_w = (((dst_w as f64 * scale_factor).round() as u32) & !1).max(320);
+            let sub_h_est = sub_w as f64 * (9.0 / 16.0);
+
+            let vid_ratio = dst_h as f64 / dst_w as f64;
+            let bar_frac = if vid_ratio < 0.55 {
+                ((1.0 - vid_ratio / (9.0 / 16.0)) * 0.5).clamp(0.0, 0.22)
+            } else {
+                0.0
+            };
+            let bar_px = (sub_h_est * bar_frac).round() as i32;
+            let margin_px = ((self.subtitle_style.margin_v.clamp(8, 90) as f64 / 1080.0)
+                * dst_h as f64
+                * 1.4)
+                .round() as i32;
+            let y_offset = bar_px - margin_px;
+            let y_expr = if y_offset >= 0 {
+                format!("H-h+{y_offset}")
+            } else {
+                format!("H-h{y_offset}")
+            };
+
+            let tail_fmt = match self.hw_accel {
+                HwAccel::NvencCuda | HwAccel::Qsv | HwAccel::Amf => ",format=nv12",
+                HwAccel::VideoToolbox | HwAccel::Cpu => "",
+            };
+            let fc = format!(
+                "{vid_chain};\
+                 [1:s:{sub_idx}]scale={sub_w}:-2:flags=lanczos[sub];\
+                 [vid][sub]overlay=x=(W-w)/2:y={y_expr}:eof_action=pass:format=yuv420{tail_fmt}[v]"
+            );
+
+            let audio_map = format!("0:a:{}?", self.selected_audio_index);
             args.extend([
                 "-filter_complex".to_string(),
-                format!("[0:v:0][0:s:{sub_idx}]overlay=eof_action=pass[v]"),
+                fc,
                 "-map".to_string(),
                 "[v]".to_string(),
                 "-map".to_string(),
-                "0:a:0?".to_string(),
-                "-c:v".to_string(),
-                "libx264".to_string(),
-                "-preset".to_string(),
-                "veryfast".to_string(),
-                "-crf".to_string(),
-                "20".to_string(),
-                "-pix_fmt".to_string(),
-                "yuv420p".to_string(),
+                audio_map,
             ]);
+            Self::push_video_encode_args(&mut args, self.hw_accel, false);
         } else {
-            args.extend(["-map", "0:v:0", "-map", "0:a:0?"].map(String::from));
+            let doing_text_burn_in = self.burn_in && self.subtitle.is_some();
 
-            if self.burn_in {
+            if start_seconds > 0.5 {
+                args.push("-ss".to_string());
+                args.push(format!("{start_seconds:.2}"));
+            }
+            if doing_text_burn_in && self.hw_accel.is_gpu() {
+                #[cfg(windows)]
+                args.extend(["-hwaccel".to_string(), "d3d11va".to_string()]);
+                #[cfg(not(windows))]
+                args.extend(["-hwaccel".to_string(), "auto".to_string()]);
+            }
+            args.push("-i".to_string());
+            args.push(media_str);
+            let audio_map = format!("0:a:{}?", self.selected_audio_index);
+            args.extend(["-map".to_string(), "0:v:0".to_string(), "-map".to_string(), audio_map]);
+
+            if doing_text_burn_in {
                 if let Some(sub) = &self.subtitle {
                     let sub_name = sub
                         .utf8_path
@@ -471,30 +870,23 @@ impl StreamSession {
                     let sub_filter = format!(
                         "subtitles={sub_name}:charenc=UTF-8{fonts_opt}:force_style='{force_style}'"
                     );
+                    let scale_prefix = if self.hw_accel == HwAccel::Cpu && self.media.width > 1920 {
+                        "scale=1920:-2:flags=fast_bilinear,"
+                    } else {
+                        ""
+                    };
                     // When input seeking with `-ss` before `-i`, video PTS resets to 0.
                     // Shift PTS by +start_seconds for the subtitles filter so burned-in cues stay in sync,
                     // then normalize back to 0 for clean muxing.
                     let vf = if start_seconds > 0.5 {
                         format!(
-                            "setpts=PTS+{start_seconds:.2}/TB,{sub_filter},setpts=PTS-STARTPTS"
+                            "{scale_prefix}setpts=PTS+{start_seconds:.2}/TB,{sub_filter},setpts=PTS-STARTPTS"
                         )
                     } else {
-                        sub_filter
+                        format!("{scale_prefix}{sub_filter}")
                     };
-                    args.extend([
-                        "-vf".to_string(),
-                        vf,
-                        "-c:v".to_string(),
-                        "libx264".to_string(),
-                        "-preset".to_string(),
-                        "veryfast".to_string(),
-                        "-crf".to_string(),
-                        "20".to_string(),
-                        "-pix_fmt".to_string(),
-                        "yuv420p".to_string(),
-                    ]);
-                } else {
-                    args.extend(["-c:v".to_string(), "copy".to_string()]);
+                    args.extend(["-vf".to_string(), vf]);
+                    Self::push_video_encode_args(&mut args, self.hw_accel, false);
                 }
             } else {
                 // 4K video untouched
@@ -502,8 +894,11 @@ impl StreamSession {
             }
         }
 
-        if self.media.audio_needs_transcode() || self.media.audio_codec == "unknown" || self.force_ffmpeg {
-            let channels = self.media.audio_channels.clamp(2, 6);
+        if self.selected_audio_needs_transcode()
+            || self.selected_audio_codec() == "unknown"
+            || self.force_ffmpeg
+        {
+            let channels = self.selected_audio_channels().clamp(2, 6);
             match self.audio_target {
                 AudioTarget::Ac3 => {
                     let br = if channels >= 6 { "640k" } else { "384k" };
@@ -532,7 +927,11 @@ impl StreamSession {
             args.extend(["-c:a".to_string(), "copy".to_string()]);
         }
 
-        args.push("-sn".to_string());
+        args.extend([
+            "-max_muxing_queue_size".to_string(),
+            "1024".to_string(),
+            "-sn".to_string(),
+        ]);
         match self.container_format {
             ContainerFormat::MpegTs => args.extend(["-f".to_string(), "mpegts".to_string(), "pipe:1".to_string()]),
             ContainerFormat::Matroska => args.extend(["-f".to_string(), "matroska".to_string(), "pipe:1".to_string()]),
@@ -1024,6 +1423,7 @@ struct FfprobeOutput {
 #[derive(Deserialize)]
 struct FfprobeFormat {
     duration: Option<String>,
+    bit_rate: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1040,8 +1440,109 @@ struct FfprobeStream {
     width: Option<u32>,
     height: Option<u32>,
     channels: Option<u32>,
+    bit_rate: Option<String>,
     tags: Option<HashMap<String, String>>,
     disposition: Option<FfprobeDisposition>,
+}
+
+fn parse_stream_bitrate(bit_rate: Option<&str>, tags: Option<&HashMap<String, String>>) -> u64 {
+    if let Some(br) = bit_rate.and_then(|s| s.trim().parse::<u64>().ok())
+        && br > 0
+    {
+        return br;
+    }
+    if let Some(map) = tags {
+        // MKVToolNix stores exact stream bitrates in `BPS` or `BPS-eng` tags
+        for (k, v) in map {
+            let kl = k.to_ascii_lowercase();
+            if (kl == "bps" || kl.starts_with("bps-"))
+                && let Ok(br) = v.trim().parse::<u64>()
+                && br > 0
+            {
+                return br;
+            }
+        }
+    }
+    0
+}
+
+fn parse_packet_bitrate_compact(output: &str) -> u64 {
+    let mut total_bytes = 0u64;
+    let mut total_dur = 0.0f64;
+    let mut min_pts: Option<f64> = None;
+    let mut max_pts: Option<f64> = None;
+
+    for line in output.lines() {
+        let mut size = 0u64;
+        let mut dur = 0.0f64;
+        let mut pts: Option<f64> = None;
+        for field in line.trim().split('|') {
+            if let Some((k, v)) = field.split_once('=') {
+                match k {
+                    "size" => size = v.parse::<u64>().unwrap_or(0),
+                    "duration_time" => dur = v.parse::<f64>().unwrap_or(0.0),
+                    "pts_time" => pts = v.parse::<f64>().ok(),
+                    _ => {}
+                }
+            }
+        }
+        if size > 0 {
+            total_bytes = total_bytes.saturating_add(size);
+            if dur > 0.0 {
+                total_dur += dur;
+            }
+            if let Some(p) = pts {
+                min_pts = Some(min_pts.map_or(p, |m| m.min(p)));
+                max_pts = Some(max_pts.map_or(p, |m| m.max(p)));
+            }
+        }
+    }
+
+    let span = if total_dur > 0.1 {
+        total_dur
+    } else if let (Some(lo), Some(hi)) = (min_pts, max_pts) {
+        (hi - lo).max(0.0)
+    } else {
+        0.0
+    };
+
+    if total_bytes > 0 && span > 0.1 {
+        ((total_bytes as f64 * 8.0) / span).round() as u64
+    } else {
+        0
+    }
+}
+
+/// Measures actual audio stream bitrate by sampling ~5 seconds of `a:{audio_index}` packets
+/// when an MKV/WebM muxer (e.g. Lavf/FFmpeg) omits `bit_rate` and `BPS` stream metadata tags.
+fn probe_audio_bitrate_from_packets(video_path: &Path, ffprobe_bin: &Path, audio_index: usize) -> u64 {
+    let stream_sel = format!("a:{audio_index}");
+    let mut cmd = Command::new(ffprobe_bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        &stream_sel,
+        "-read_intervals",
+        "%+5",
+        "-show_entries",
+        "packet=size,duration_time,pts_time",
+        "-of",
+        "compact=p=0",
+    ])
+    .arg(video_path)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    apply_no_window(&mut cmd);
+
+    let Ok(output) = cmd.output() else {
+        return 0;
+    };
+    if !output.status.success() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_packet_bitrate_compact(&text)
 }
 
 pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
@@ -1052,9 +1553,12 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         video_codec: "unknown".to_string(),
         width: 0,
         height: 0,
+        video_bitrate_bps: 0,
         audio_codec: "unknown".to_string(),
         audio_channels: 2,
+        audio_bitrate_bps: 0,
         file_size,
+        audio_tracks: Vec::new(),
         embedded_subtitles: Vec::new(),
     };
 
@@ -1088,15 +1592,18 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         return info;
     };
 
-    if let Some(dur) = parsed
-        .format
-        .and_then(|f| f.duration)
-        .and_then(|d| d.parse::<f64>().ok())
-    {
-        info.duration = dur;
+    let mut format_bitrate_bps = 0u64;
+    if let Some(fmt) = parsed.format {
+        if let Some(dur) = fmt.duration.and_then(|d| d.parse::<f64>().ok()) {
+            info.duration = dur;
+        }
+        if let Some(br) = fmt.bit_rate.and_then(|b| b.parse::<u64>().ok()) {
+            format_bitrate_bps = br;
+        }
     }
 
     if let Some(streams) = parsed.streams {
+        let mut audio_index = 0usize;
         let mut sub_index = 0usize;
         for s in streams {
             match s.codec_type.as_deref() {
@@ -1104,10 +1611,42 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                     info.video_codec = s.codec_name.unwrap_or_else(|| "unknown".into()).to_lowercase();
                     info.width = s.width.unwrap_or(0);
                     info.height = s.height.unwrap_or(0);
+                    info.video_bitrate_bps =
+                        parse_stream_bitrate(s.bit_rate.as_deref(), s.tags.as_ref());
                 }
-                Some("audio") if info.audio_codec == "unknown" => {
-                    info.audio_codec = s.codec_name.unwrap_or_else(|| "unknown".into()).to_lowercase();
-                    info.audio_channels = s.channels.unwrap_or(2);
+                Some("audio") => {
+                    let codec = s.codec_name.unwrap_or_else(|| "unknown".into()).to_lowercase();
+                    let channels = s.channels.unwrap_or(2);
+                    let bitrate_bps = parse_stream_bitrate(s.bit_rate.as_deref(), s.tags.as_ref());
+                    let tags = s.tags.unwrap_or_default();
+                    let get_tag = |k: &str| {
+                        tags.iter()
+                            .find(|(tk, _)| tk.eq_ignore_ascii_case(k))
+                            .map(|(_, v)| v.trim().to_string())
+                            .unwrap_or_default()
+                    };
+                    let language = get_tag("language");
+                    let title = get_tag("title");
+                    let is_default = s
+                        .disposition
+                        .and_then(|d| d.default)
+                        .unwrap_or(0)
+                        != 0;
+                    if audio_index == 0 {
+                        info.audio_codec = codec.clone();
+                        info.audio_channels = channels;
+                        info.audio_bitrate_bps = bitrate_bps;
+                    }
+                    info.audio_tracks.push(AudioTrack {
+                        audio_index,
+                        codec_name: codec,
+                        channels,
+                        bitrate_bps,
+                        language,
+                        title,
+                        is_default,
+                    });
+                    audio_index += 1;
                 }
                 Some("subtitle") => {
                     let codec = s.codec_name.unwrap_or_else(|| "unknown".into()).to_lowercase();
@@ -1148,6 +1687,31 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                 }
                 _ => {}
             }
+        }
+    }
+
+    // Measure packet bitrates for up to 4 audio tracks when MKV/Lavf omits stream bitrate metadata
+    for tr in info.audio_tracks.iter_mut().take(4) {
+        if tr.bitrate_bps == 0 {
+            tr.bitrate_bps = probe_audio_bitrate_from_packets(video_path, fp, tr.audio_index);
+        }
+    }
+    if let Some(first) = info.audio_tracks.first() {
+        info.audio_bitrate_bps = first.bitrate_bps;
+    } else if info.audio_codec != "unknown" && info.audio_bitrate_bps == 0 {
+        info.audio_bitrate_bps = probe_audio_bitrate_from_packets(video_path, fp, 0);
+    }
+
+    if info.video_bitrate_bps == 0 {
+        let total_bps = if format_bitrate_bps > 0 {
+            format_bitrate_bps
+        } else if info.duration > 1.0 && info.file_size > 0 {
+            ((info.file_size as f64 * 8.0) / info.duration).round() as u64
+        } else {
+            0
+        };
+        if total_bps > 0 {
+            info.video_bitrate_bps = total_bps.saturating_sub(info.audio_bitrate_bps);
         }
     }
 
@@ -1231,9 +1795,20 @@ mod tests {
                 video_codec: "hevc".into(),
                 width: 3840,
                 height: 2160,
+                video_bitrate_bps: 18_500_000,
                 audio_codec: "dts".into(),
                 audio_channels: 6,
+                audio_bitrate_bps: 1_536_000,
                 file_size: 1000,
+                audio_tracks: vec![AudioTrack {
+                    audio_index: 0,
+                    codec_name: "dts".into(),
+                    channels: 6,
+                    bitrate_bps: 1_536_000,
+                    language: "eng".into(),
+                    title: String::new(),
+                    is_default: true,
+                }],
                 embedded_subtitles: Vec::new(),
             },
             subtitle: Some(PreparedSubtitle {
@@ -1244,9 +1819,12 @@ mod tests {
             embedded_bitmap_sub: None,
             burn_in,
             subtitle_style: SubtitleStyle::default(),
+            hw_accel: HwAccel::Cpu,
+            selected_audio_index: 0,
             force_ffmpeg: false,
             audio_target: AudioTarget::Ac3,
             container_format: ContainerFormat::Matroska,
+            stream_cache_mb: 64,
             ffmpeg_bin: Some(PathBuf::from("ffmpeg")),
             temp_dir: std::env::temp_dir(),
         }
@@ -1284,7 +1862,7 @@ mod tests {
         let vf0 = args_zero.windows(2).find(|w| w[0] == "-vf").unwrap()[1].clone();
         assert_eq!(
             vf0,
-            format!("subtitles=subs_1234.srt:charenc=UTF-8:force_style='{expected_style}'")
+            format!("scale=1920:-2:flags=fast_bilinear,subtitles=subs_1234.srt:charenc=UTF-8:force_style='{expected_style}'")
         );
 
         let args_seek = s.build_ffmpeg_args(2400.0);
@@ -1292,7 +1870,7 @@ mod tests {
         assert_eq!(
             vf_seek,
             format!(
-                "setpts=PTS+2400.00/TB,subtitles=subs_1234.srt:charenc=UTF-8:force_style='{expected_style}',setpts=PTS-STARTPTS"
+                "scale=1920:-2:flags=fast_bilinear,setpts=PTS+2400.00/TB,subtitles=subs_1234.srt:charenc=UTF-8:force_style='{expected_style}',setpts=PTS-STARTPTS"
             )
         );
     }
@@ -1347,9 +1925,12 @@ mod tests {
                 video_codec: "h264".into(),
                 width: 320,
                 height: 180,
+                video_bitrate_bps: 500_000,
                 audio_codec: "unknown".into(),
                 audio_channels: 2,
+                audio_bitrate_bps: 0,
                 file_size: 1000,
+                audio_tracks: Vec::new(),
                 embedded_subtitles: Vec::new(),
             },
             subtitle: Some(PreparedSubtitle {
@@ -1369,9 +1950,12 @@ mod tests {
                 outline: 2,
                 margin_v: 24,
             },
+            hw_accel: HwAccel::Cpu,
+            selected_audio_index: 0,
             force_ffmpeg: false,
             audio_target: AudioTarget::Ac3,
             container_format: ContainerFormat::Matroska,
+            stream_cache_mb: 64,
             ffmpeg_bin: Some(ff.clone()),
             temp_dir: dir.clone(),
         };
@@ -1399,13 +1983,85 @@ mod tests {
     #[test]
     fn test_ffmpeg_args_bitmap_pgs_overlay_burn_in() {
         let mut s = sample_session(false);
+        s.hw_accel = HwAccel::NvencCuda;
+        s.media.width = 3840;
+        s.media.height = 1604;
         s.embedded_bitmap_sub = Some(2);
         assert!(s.use_ffmpeg());
         assert!(!s.send_external_subtitles());
         let args = s.build_ffmpeg_args(60.0);
         let fc = args.windows(2).find(|w| w[0] == "-filter_complex").unwrap()[1].clone();
-        assert_eq!(fc, "[0:v:0][0:s:2]overlay=eof_action=pass[v]");
-        assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(fc.contains("[1:s:2]scale=2764:-2:flags=lanczos[sub]"), "Got: {fc}");
+        assert!(fc.contains("overlay=x=(W-w)/2:y=H-h+"), "Got: {fc}");
+        assert!(fc.contains("eof_action=pass:format=yuv420,format=nv12[v]"), "Got: {fc}");
+        assert!(args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+        // Both inputs must receive -ss 60.00 and fast -probesize 1M
+        assert_eq!(args.iter().filter(|a| *a == "-ss").count(), 2);
+        assert_eq!(args.iter().filter(|a| *a == "-probesize").count(), 2);
+    }
+
+    #[test]
+    fn test_embedded_subtitles_off_triggers_lossless_sn_remux() {
+        let mut s = sample_session(false);
+        s.media.audio_codec = "aac".into();
+        s.media.audio_channels = 2;
+        s.media.audio_tracks = vec![
+            AudioTrack {
+                audio_index: 0,
+                codec_name: "aac".into(),
+                channels: 2,
+                bitrate_bps: 128_000,
+                language: "ces".into(),
+                title: String::new(),
+                is_default: true,
+            },
+            AudioTrack {
+                audio_index: 1,
+                codec_name: "aac".into(),
+                channels: 2,
+                bitrate_bps: 128_000,
+                language: "fra".into(),
+                title: String::new(),
+                is_default: false,
+            },
+        ];
+        s.subtitle = None;
+        s.media.embedded_subtitles.push(EmbeddedSubtitle {
+            sub_index: 0,
+            codec_name: "webvtt".into(),
+            language: String::new(),
+            title: String::new(),
+            is_default: false,
+            is_forced: false,
+            is_sdh: false,
+            is_text: true,
+        });
+
+        assert!(s.use_ffmpeg(), "MKV with embedded subtitles must remux with -sn when subs are Off");
+        assert!(!s.send_external_subtitles());
+        let args = s.build_ffmpeg_args(0.0);
+        assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:a:0?"]));
+        assert!(args.iter().any(|a| a == "-sn"));
+
+        // Selecting 2nd audio track (FRA) must map 0:a:1? and trigger remux even without subtitles
+        s.media.embedded_subtitles.clear();
+        s.selected_audio_index = 1;
+        assert!(s.use_ffmpeg());
+        let args2 = s.build_ffmpeg_args(0.0);
+        assert!(args2.windows(2).any(|w| w == ["-map", "0:a:1?"]));
+        assert!(args2.windows(2).any(|w| w == ["-c:a", "copy"]));
+    }
+
+    #[test]
+    fn test_parse_packet_bitrate_compact() {
+        // 100 packets * 320 bytes over 2.0s = 128,000 bps
+        let sample = "pts_time=0.000|duration_time=1.000|size=16000\npts_time=1.000|duration_time=1.000|size=16000\n";
+        assert_eq!(parse_packet_bitrate_compact(sample), 128_000);
+        // Fallback to pts_time span when duration_time is missing
+        let pts_only = "pts_time=0.000|size=16000\npts_time=1.000|size=16000\n";
+        assert_eq!(parse_packet_bitrate_compact(pts_only), 256_000);
     }
 
     #[test]

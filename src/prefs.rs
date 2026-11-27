@@ -1,11 +1,14 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::dlna::TVDevice;
 use crate::ffmpeg::{AudioTarget, ContainerFormat, SubtitleStyle};
 use crate::i18n::Lang;
 use crate::theme::ThemeId;
+
+pub const PORTABLE_PREFS_FILE: &str = "txcaster-preferences.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,7 +21,11 @@ pub struct Preferences {
     pub force_ffmpeg: bool,
     pub show_log: bool,
     pub last_manual_ip: String,
+    pub stream_cache_mb: u32,
+    pub show_remaining_time: bool,
     pub subtitle_style: SubtitleStyle,
+    pub saved_tvs: Vec<TVDevice>,
+    pub last_selected_tv_url: Option<String>,
 }
 
 impl Default for Preferences {
@@ -32,12 +39,16 @@ impl Default for Preferences {
             force_ffmpeg: false,
             show_log: true,
             last_manual_ip: String::new(),
+            stream_cache_mb: 64,
+            show_remaining_time: true,
             subtitle_style: SubtitleStyle::default(),
+            saved_tvs: Vec::new(),
+            last_selected_tv_url: None,
         }
     }
 }
 
-fn prefs_path() -> PathBuf {
+fn user_config_prefs_path() -> PathBuf {
     #[cfg(windows)]
     {
         let base = std::env::var_os("APPDATA")
@@ -67,22 +78,81 @@ fn prefs_path() -> PathBuf {
     }
 }
 
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".txcaster_write_test_{}", std::process::id()));
+    if fs::write(&probe, b"").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn resolve_save_path(exe_dir: Option<&Path>, fallback: PathBuf) -> PathBuf {
+    if let Some(dir) = exe_dir
+        && is_dir_writable(dir)
+    {
+        return dir.join(PORTABLE_PREFS_FILE);
+    }
+    fallback
+}
+
+fn portable_prefs_candidate() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    Some(dir.join(PORTABLE_PREFS_FILE))
+}
+
+fn save_prefs_path() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    resolve_save_path(exe_dir.as_deref(), user_config_prefs_path())
+}
+
 impl Preferences {
     pub fn load() -> Self {
-        let path = prefs_path();
-        fs::read_to_string(path)
+        if let Some(portable) = portable_prefs_candidate()
+            && let Ok(raw) = fs::read_to_string(&portable)
+            && let Ok(prefs) = serde_json::from_str(&raw)
+        {
+            return prefs;
+        }
+        let fallback = user_config_prefs_path();
+        fs::read_to_string(fallback)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
 
     pub fn save(&self) {
-        let path = prefs_path();
+        let path = save_prefs_path();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = fs::write(path, json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_save_path_prefers_writable_exe_dir() {
+        let dir = std::env::temp_dir().join(format!("txcaster_prefs_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let fallback = PathBuf::from("fallback/preferences.json");
+
+        let resolved = resolve_save_path(Some(&dir), fallback.clone());
+        assert_eq!(resolved, dir.join(PORTABLE_PREFS_FILE));
+
+        let missing_dir = dir.join("nonexistent_subdir");
+        let resolved_fallback = resolve_save_path(Some(&missing_dir), fallback.clone());
+        assert_eq!(resolved_fallback, fallback);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

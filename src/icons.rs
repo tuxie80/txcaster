@@ -12,6 +12,9 @@ pub enum Icon {
     Refresh,
     Folder,
     Subtitles,
+    Video,
+    Audio,
+    Buffer,
     Clear,
     Terminal,
 }
@@ -148,6 +151,50 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([pos2(r.left() + r.width() * 0.62, y1), pos2(r.right() - r.width() * 0.18, y1)], stroke);
             painter.line_segment([pos2(r.left() + r.width() * 0.18, y2), pos2(r.left() + r.width() * 0.36, y2)], stroke);
             painter.line_segment([pos2(r.left() + r.width() * 0.46, y2), pos2(r.right() - r.width() * 0.18, y2)], stroke);
+        }
+        Icon::Video => {
+            // Crisp cinema film frame with miniature play triangle inside
+            let r = snap_rect(Rect::from_center_size(c, vec2(s * 0.84, s * 0.62)), ppp);
+            painter.rect_stroke(r, 2.5, stroke, StrokeKind::Inside);
+            let tr = s * 0.16;
+            let pts = vec![
+                pos2(c.x - tr * 0.55, c.y - tr * 0.85),
+                pos2(c.x + tr * 0.95, c.y),
+                pos2(c.x - tr * 0.55, c.y + tr * 0.85),
+            ];
+            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        Icon::Audio => {
+            // Speaker cone + two soundwave arcs
+            let sx = c.x - s * 0.36;
+            let spk = vec![
+                pos2(sx, c.y - s * 0.14),
+                pos2(sx + s * 0.18, c.y - s * 0.14),
+                pos2(sx + s * 0.38, c.y - s * 0.32),
+                pos2(sx + s * 0.38, c.y + s * 0.32),
+                pos2(sx + s * 0.18, c.y + s * 0.14),
+                pos2(sx, c.y + s * 0.14),
+            ];
+            painter.add(Shape::convex_polygon(spk, color, Stroke::NONE));
+            let origin = pos2(sx + s * 0.40, c.y);
+            for rad in [s * 0.18, s * 0.32] {
+                let mut arc = Vec::with_capacity(9);
+                for i in 0..=8 {
+                    let a = -0.82 + (i as f32 / 8.0) * 1.64;
+                    arc.push(pos2(origin.x + rad * a.cos(), origin.y + rad * a.sin()));
+                }
+                painter.add(Shape::line(arc, stroke));
+            }
+        }
+        Icon::Buffer => {
+            // Three crisp stacked horizontal memory/cache bars
+            let w = s * 0.78;
+            let x0 = snap_px(c.x - w * 0.5, ppp);
+            let x1 = snap_px(c.x + w * 0.5, ppp);
+            for dy in [-s * 0.25, 0.0, s * 0.25] {
+                let y = snap_px(c.y + dy, ppp);
+                painter.line_segment([pos2(x0, y), pos2(x1, y)], stroke);
+            }
         }
         Icon::Clear => {
             let d = s * 0.26;

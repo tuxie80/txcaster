@@ -8,7 +8,6 @@ mod i18n;
 mod icons;
 mod net_utils;
 mod prefs;
-mod shell;
 mod subtitles;
 mod theme;
 
@@ -48,19 +47,6 @@ fn main() -> eframe::Result<()> {
                 println!("TxCaster v{APP_VERSION}");
                 return Ok(());
             }
-            "--register-context-menu" => {
-                if let Err(e) = shell::register_context_menu(i18n::Lang::detect_system()) {
-                    eprintln!("Error: {e}");
-                    std::process::exit(1);
-                }
-                println!("Windows context menu registered.");
-                return Ok(());
-            }
-            "--unregister-context-menu" => {
-                let _ = shell::unregister_context_menu();
-                println!("Windows context menu removed.");
-                return Ok(());
-            }
             "--theme" if i + 1 < args.len() => {
                 i += 1;
                 cfg.theme_override = theme::ThemeId::from_cli(&args[i]);
@@ -83,10 +69,24 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("TxCaster v{APP_VERSION}"))
-        .with_inner_size([860.0, 810.0])
-        .with_min_inner_size([700.0, 620.0])
+        .with_inner_size([860.0, 835.0])
+        .with_min_inner_size([720.0, 640.0])
         .with_drag_and_drop(true)
         .with_app_id("eu.tuxie.txcaster");
+
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_titlebar_buttons_shown(false);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        viewport = viewport.with_decorations(false);
+    }
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);

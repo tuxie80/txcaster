@@ -5,11 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>TxCaster — Fast Native Rust DLNA / UPnP Smart TV Caster</title>
 <link rel="icon" type="image/png" href="favicon.png">
-<meta name="description" content="TxCaster v1.0.0 — fast, 100% free native Rust DLNA/UPnP Smart TV video &amp; subtitle caster for Windows, macOS, and Linux. 4K stream copy, DTS to AC3/AAC, automatic CP1250/UTF-8 SRT subtitles, 9 studio themes, EN/CS/DE.">
+<meta name="description" content="TxCaster v1.1.0 — fast, 100% free native Rust DLNA/UPnP Smart TV video &amp; subtitle caster for Windows, macOS, and Linux. 4K stream copy, GPU-accelerated subtitle &amp; PGS burn-in, multi-audio selector, custom TTF/OTF subtitle styling, RAM read-ahead cache, live telemetry HUD, 9 studio themes, EN/CS/DE.">
 <link rel="preload" href="fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="styles.css?v=1">
+<link rel="stylesheet" href="styles.css?v=2">
 </head>
 <body>
 
@@ -20,7 +20,7 @@
     <a class="brand" href="#top">
       <span class="brand-mark">Tx</span>
       <span class="brand-name">TxCaster</span>
-      <span class="brand-ver">v1.0.0</span>
+      <span class="brand-ver">v1.1.0</span>
     </a>
     <nav class="nav-links" id="navLinks">
       <a href="#basics">Basics</a>
@@ -41,12 +41,12 @@
         <p class="kicker reveal">Native Rust DLNA / UPnP Caster · Windows · macOS · Linux</p>
         <h1 class="reveal">Drop any 4K movie.<br><span class="acc">Watch on your TV.</span></h1>
         <p class="hero-sub reveal">
-          Zero servers to configure. Auto-discovers <strong>Samsung, LG, Sony, Panasonic &amp; any DLNA Smart TV</strong>,
-          fixes <strong>Windows-1250 / UTF-8 <code>.srt</code> subtitles</strong>, keeps <strong>4K video untouched</strong>
-          while converting <strong>DTS → AC3/AAC</strong> on the fly. 100% free, native Rust (~7&nbsp;MB), zero cloud.
+          Zero servers to configure. Auto-discovers and remembers <strong>Samsung, LG, Sony, Panasonic &amp; any DLNA Smart TV</strong>,
+          switches <strong>MKV audio &amp; subtitle tracks</strong>, burns in <strong>custom-styled SRT or Blu-ray PGS subtitles on GPU</strong>,
+          and converts <strong>DTS / TrueHD → AC3 5.1</strong> while keeping <strong>4K video untouched</strong>. 100% free, native Rust, zero cloud.
         </p>
         <div class="hero-actions reveal">
-          <a class="btn btn-primary" href="#install">Download v1.0.0</a>
+          <a class="btn btn-primary" href="#install">Download v1.1.0</a>
           <a class="btn btn-ghost" href="#screenshots">Screenshots &amp; Themes</a>
           <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster" target="_blank" rel="noopener">GitHub ↗</a>
         </div>
@@ -61,15 +61,15 @@
         <div class="step-card">
           <p class="step-label"><b>1</b> Launch — Zero Dependencies</p>
           <p class="step-note" style="margin-top:0">
-            Single <strong>~7&nbsp;MB</strong> native binary. No Python, no Plex/Jellyfin server, no account.
+            Single standalone native binary. No Python, no Plex/Jellyfin server, no account.
             Missing <code>ffmpeg</code>? TxCaster detects your OS &amp; CPU and downloads it in one click.
           </p>
         </div>
         <div class="step-card">
-          <p class="step-label"><b>2</b> Drop Video or Right-Click</p>
+          <p class="step-label"><b>2</b> Drop Video, Pick Audio &amp; Subtitles</p>
           <p class="step-note" style="margin-top:0">
-            Drag &amp; drop any <code>.mkv</code> / <code>.mp4</code> — or right-click on Windows 11 → <strong>Send via TxCaster to TV</strong>.
-            Matching <code>.srt</code> subtitles are found and converted from <code>CP1250</code> to <code>UTF-8</code> automatically.
+            Drag &amp; drop any <code>.mkv</code> / <code>.mp4</code> and pick any embedded audio or subtitle track — or drop an external <code>.srt</code>
+            (auto-converted from <code>CP1250</code> to <code>UTF-8</code>). Customize Burn-in fonts &amp; colors live.
           </p>
         </div>
         <div class="step-card">
@@ -84,16 +84,16 @@
     </div>
 
     <dl class="hero-stats reveal">
-      <div><dt>~7 MB</dt><dd>native Rust binary</dd></div>
-      <div><dt>4K Copy</dt><dd>DTS → AC3 / AAC</dd></div>
-      <div><dt>3 langs</dt><dd>EN · CS · DE</dd></div>
-      <div><dt>9 themes</dt><dd>Light &amp; Dark studio</dd></div>
-      <div><dt>0 cloud</dt><dd>100% LAN &amp; free</dd></div>
+      <div><dt>GPU</dt><dd>NVENC · QSV · AMF · Apple</dd></div>
+      <div><dt>4K Copy</dt><dd>DTS / TrueHD → AC3 / AAC</dd></div>
+      <div><dt>PGS &amp; SRT</dt><dd>Custom TTF/OTF Burn-in</dd></div>
+      <div><dt>256 MB</dt><dd>Read-Ahead RAM Cache</dd></div>
+      <div><dt>9 themes</dt><dd>EN · CS · DE · 0 cloud</dd></div>
     </dl>
 
     <figure class="hero-shot reveal" data-lightbox="img/txcaster-obsidian.jpg" tabindex="0">
-      <img src="img/txcaster-obsidian.jpg" width="860" height="780" alt="TxCaster — Obsidian Studio Theme casting 4K HEVC with DTS to AC3 and Czech SRT subtitles">
-      <figcaption>TxCaster v1.0.0 — Obsidian Studio theme casting 4K HEVC with live DTS → AC3 5.1 transcoding and auto-converted Windows-1250 → UTF-8 subtitles. Click to zoom.</figcaption>
+      <img src="img/txcaster-obsidian.jpg" width="860" height="835" alt="TxCaster v1.1.0 — Obsidian Studio Theme casting 4K HEVC with NVENC GPU, multi-audio selector, subtitle style studio, 64 MB RAM cache, and live stream telemetry">
+      <figcaption>TxCaster v1.1.0 — Borderless Obsidian Studio theme casting 4K HEVC with multi-audio &amp; MKV/SRT subtitle selector, NVENC GPU burn-in, 64&nbsp;MB RAM cache, and live bitrate/buffer telemetry HUD. Click to zoom.</figcaption>
     </figure>
   </div>
 </section>
@@ -101,8 +101,8 @@
 <!-- ================= TICKER ================= -->
 <div class="ticker" aria-hidden="true">
   <div class="ticker-track">
-    <span>Samsung Tizen</span><span>LG webOS</span><span>Sony Bravia</span><span>Panasonic · Philips · Kodi</span><span>4K HEVC -c:v copy</span><span>DTS → AC3 5.1 / AAC</span><span>CP1250 → UTF-8 SRT</span><span>CaptionInfoEx &amp; Burn-In</span><span>SSDP + LAN TCP Fallback</span><span>9 Studio Themes</span><span>EN · CS · DE</span><span>Auto FFmpeg Installer</span>
-    <span>Samsung Tizen</span><span>LG webOS</span><span>Sony Bravia</span><span>Panasonic · Philips · Kodi</span><span>4K HEVC -c:v copy</span><span>DTS → AC3 5.1 / AAC</span><span>CP1250 → UTF-8 SRT</span><span>CaptionInfoEx &amp; Burn-In</span><span>SSDP + LAN TCP Fallback</span><span>9 Studio Themes</span><span>EN · CS · DE</span><span>Auto FFmpeg Installer</span>
+    <span>Samsung Tizen</span><span>LG webOS</span><span>Sony Bravia</span><span>NVENC · QSV · AMF · VideoToolbox</span><span>4K HEVC -c:v copy</span><span>Multi-Audio Track Selector</span><span>DTS / TrueHD → AC3 5.1</span><span>MKV &amp; Blu-ray PGS Subtitles</span><span>Custom TTF/OTF Subtitle Studio</span><span>16–256 MB RAM Cache</span><span>Live Stream Telemetry HUD</span><span>Saved Home TVs</span><span>9 Studio Themes · EN / CS / DE</span>
+    <span>Samsung Tizen</span><span>LG webOS</span><span>Sony Bravia</span><span>NVENC · QSV · AMF · VideoToolbox</span><span>4K HEVC -c:v copy</span><span>Multi-Audio Track Selector</span><span>DTS / TrueHD → AC3 5.1</span><span>MKV &amp; Blu-ray PGS Subtitles</span><span>Custom TTF/OTF Subtitle Studio</span><span>16–256 MB RAM Cache</span><span>Live Stream Telemetry HUD</span><span>Saved Home TVs</span><span>9 Studio Themes · EN / CS / DE</span>
   </div>
 </div>
 
@@ -110,7 +110,7 @@
 <section class="section" id="basics">
   <div class="section-inner">
     <p class="kicker reveal">Start simple</p>
-    <h2 class="reveal">Built for <span class="acc">instant movie night.</span></h2>
+    <h2 class="reveal">Built for <span class="acc">instant 4K movie night.</span></h2>
     <div class="card-grid basics-grid reveal">
       <article class="card">
         <div class="card-head">
@@ -119,8 +119,8 @@
         </div>
         <ul class="dots">
           <li>Native drag &amp; drop on Win, Mac &amp; Linux</li>
-          <li>1-click Windows 11 right-click menu</li>
-          <li>Starts playback on your TV immediately</li>
+          <li>Instant launch with saved Home TVs</li>
+          <li>Live bitrate, buffer &amp; remaining time HUD</li>
         </ul>
       </article>
       <article class="card">
@@ -131,29 +131,29 @@
         <ul class="dots">
           <li>Samsung, LG, Sony, Panasonic, Philips, Kodi</li>
           <li>Multi-interface SSDP + automatic LAN scan</li>
-          <li>Direct manual IP fallback if needed</li>
+          <li>Direct manual IP &amp; clean Stop on app exit</li>
         </ul>
       </article>
       <article class="card">
         <div class="card-head">
           <span class="ico-box"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><line x1="7" y1="13" x2="13" y2="13"/><line x1="15" y1="13" x2="17" y2="13"/><line x1="7" y1="16" x2="11" y2="16"/><line x1="13" y1="16" x2="17" y2="16"/></svg></span>
-          <h3>Perfect Subtitles</h3>
+          <h3>SRT, MKV &amp; PGS Subs</h3>
         </div>
         <ul class="dots">
-          <li>Auto-finds matching <code>.srt</code> next to movie</li>
-          <li>Auto-fixes <code>Windows-1250</code> → <code>UTF-8</code></li>
-          <li>DLNA headers + 1-click Burn-in toggle</li>
+          <li>Auto-finds <code>.srt</code> + extracts MKV tracks</li>
+          <li>Blu-ray PGS/DVD overlay with GPU burn-in</li>
+          <li>Custom <code>.ttf</code>/<code>.otf</code> fonts, color &amp; Cinema Box</li>
         </ul>
       </article>
       <article class="card">
         <div class="card-head">
           <span class="ico-box"><svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></span>
-          <h3>100% Free &amp; Local</h3>
+          <h3>100% Portable &amp; Clean</h3>
         </div>
         <ul class="dots">
-          <li>Zero accounts, zero cloud, zero media server</li>
-          <li>Native Rust (~7&nbsp;MB, instant launch)</li>
-          <li>Streams directly over your home LAN</li>
+          <li>Zero Registry entries, zero installer, zero cloud</li>
+          <li>Config &amp; FFmpeg live next to the binary</li>
+          <li>Delete one folder — zero leftovers on disk</li>
         </ul>
       </article>
     </div>
@@ -164,7 +164,7 @@
 <section class="section section-alt" id="screenshots">
   <div class="section-inner">
     <p class="kicker reveal">Real screenshots</p>
-    <h2 class="reveal">Crisp typography. <span class="acc">9 themes &amp; 3 languages.</span></h2>
+    <h2 class="reveal">Borderless studio UI. <span class="acc">9 themes &amp; 3 languages.</span></h2>
 
     <div class="tabs reveal" id="shotTabs">
       <div class="tab-bar" role="tablist" aria-label="Theme screenshots">
@@ -176,29 +176,29 @@
 
       <div class="tab-pane shot-pane" role="tabpanel" id="shpane-obsidian" aria-labelledby="sh-obsidian">
         <figure class="shot-item" data-lightbox="img/txcaster-obsidian.jpg" tabindex="0">
-          <img src="img/txcaster-obsidian.jpg" width="860" height="780" alt="TxCaster — Obsidian Studio (English)">
-          <figcaption><strong>Obsidian Studio · English</strong><span>Default velvet charcoal palette with studio teal accents, 4K codec badges &amp; transport deck.</span></figcaption>
+          <img src="img/txcaster-obsidian.jpg" width="860" height="835" alt="TxCaster — Obsidian Studio (English)">
+          <figcaption><strong>Obsidian Studio · English</strong><span>Default velvet charcoal palette with studio teal accents, multi-audio &amp; subtitle pickers, NVENC GPU badge &amp; live telemetry HUD.</span></figcaption>
         </figure>
       </div>
 
       <div class="tab-pane shot-pane" role="tabpanel" id="shpane-light" aria-labelledby="sh-light" hidden>
         <figure class="shot-item" data-lightbox="img/txcaster-solarized-light.jpg" tabindex="0">
-          <img src="img/txcaster-solarized-light.jpg" width="860" height="780" alt="TxCaster — Solarized Light (Czech)">
-          <figcaption><strong>Solarized Light · Čeština</strong><span>High-legibility daytime parchment theme with instant Czech UI localization.</span></figcaption>
+          <img src="img/txcaster-solarized-light.jpg" width="860" height="835" alt="TxCaster — Solarized Light (Czech)">
+          <figcaption><strong>Solarized Light · Čeština</strong><span>High-legibility daytime parchment theme with native Czech localization and full transport telemetry.</span></figcaption>
         </figure>
       </div>
 
       <div class="tab-pane shot-pane" role="tabpanel" id="shpane-tokyo" aria-labelledby="sh-tokyo" hidden>
         <figure class="shot-item" data-lightbox="img/txcaster-tokyo-night.jpg" tabindex="0">
-          <img src="img/txcaster-tokyo-night.jpg" width="860" height="780" alt="TxCaster — Tokyo Night (Deutsch)">
-          <figcaption><strong>Tokyo Night · Deutsch</strong><span>Deep midnight indigo &amp; sapphire accents with native German UI.</span></figcaption>
+          <img src="img/txcaster-tokyo-night.jpg" width="860" height="835" alt="TxCaster — Tokyo Night (Deutsch)">
+          <figcaption><strong>Tokyo Night · Deutsch</strong><span>Deep midnight indigo &amp; sapphire accents with native German UI and borderless traffic-light controls.</span></figcaption>
         </figure>
       </div>
 
       <div class="tab-pane shot-pane" role="tabpanel" id="shpane-nord" aria-labelledby="sh-nord" hidden>
         <figure class="shot-item" data-lightbox="img/txcaster-nord.jpg" tabindex="0">
-          <img src="img/txcaster-nord.jpg" width="860" height="780" alt="TxCaster — Nord Theme">
-          <figcaption><strong>Nord</strong><span>Arctic polar night &amp; frost across cards, pills and scrubber.</span></figcaption>
+          <img src="img/txcaster-nord.jpg" width="860" height="835" alt="TxCaster — Nord Theme">
+          <figcaption><strong>Nord</strong><span>Arctic polar night &amp; frost across cards, track selectors, scrubber, and telemetry pills.</span></figcaption>
         </figure>
       </div>
     </div>
@@ -213,51 +213,75 @@
 
     <div class="card-grid overview-grid reveal">
       <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg></span><h3>Triple-Layer Discovery</h3></div>
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg></span><h3>Saved Home TVs &amp; Discovery</h3></div>
         <ul class="dots">
-          <li>Multi-interface SSDP multicast (<code>IP_MULTICAST_IF</code>)</li>
-          <li>Auto DIAL → DMR probe (<code>9197/dmr</code>, <code>7676</code>, <code>52323</code>, <code>55000</code>)</li>
-          <li>Automatic fast <code>/24</code> LAN TCP scan + Manual IP</li>
+          <li>Remembers discovered &amp; manual TVs across restarts (instant launch)</li>
+          <li>Multi-interface SSDP multicast + DIAL → DMR probe (<code>9197</code>, <code>7676</code>, <code>52323</code>)</li>
+          <li>Automatic fast <code>/24</code> LAN TCP scan, <strong>Scan &amp; Add</strong>, <strong>Refresh All</strong> &amp; Manual IP</li>
         </ul>
       </article>
       <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg></span><h3>4K Copy &amp; Live Audio</h3></div>
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg></span><h3>4K Copy &amp; Multi-Audio</h3></div>
         <ul class="dots">
-          <li>Direct Play with full RFC 7233 HTTP <code>Range</code> seeking</li>
-          <li>4K HEVC/H.264 untouched (<code>-c:v copy</code>, ~2% CPU)</li>
-          <li>Live <strong>DTS / TrueHD / Opus</strong> → <strong>AC3 5.1 / AAC</strong></li>
+          <li>Lists all embedded audio tracks (language, codec, channels, bitrate)</li>
+          <li>4K HEVC/H.264 untouched (<code>-c:v copy</code>) + RFC 7233 <code>Range</code> Direct Play</li>
+          <li>Live <strong>DTS / TrueHD / Opus / FLAC</strong> → <strong>AC3 5.1 / AAC</strong> (Matroska / MPEG-TS)</li>
         </ul>
       </article>
       <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span><h3>Universal Subtitles</h3></div>
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg></span><h3>GPU-Accelerated Burn-in</h3></div>
         <ul class="dots">
-          <li>Firefox <code>chardetng</code> + <code>encoding_rs</code> CP1250→UTF-8</li>
-          <li>Samsung <code>CaptionInfoEx</code>, LG/Sony <code>pv:subtitleFileUri</code></li>
-          <li>1-click <strong>Burn-in</strong> mode for 100% TV compatibility</li>
+          <li>Auto-probes <strong>NVIDIA NVENC</strong>, <strong>Intel QSV</strong>, <strong>AMD AMF</strong> &amp; <strong>Apple VideoToolbox</strong></li>
+          <li>Windows D3D11VA hardware decode for fast 4K burn-in &amp; PGS overlay</li>
+          <li>Automatic CPU <code>libx264</code> fallback (1080p downscale for smooth playback)</li>
+        </ul>
+      </article>
+      <article class="card overview-card">
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span><h3>MKV, SRT &amp; Blu-ray PGS</h3></div>
+        <ul class="dots">
+          <li>Inspects embedded MKV/MP4 tracks (SDH, Forced, Default) &amp; extracts UTF-8 SRT</li>
+          <li>Two-Input PGS/DVD overlay with 2.39:1 widescreen scaling &amp; margin tuning</li>
+          <li>Auto <code>CP1250</code> → <code>UTF-8</code> + Samsung <code>CaptionInfoEx</code> / LG <code>pv:subtitleFileUri</code></li>
+        </ul>
+      </article>
+      <article class="card overview-card">
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></span><h3>Subtitle Style Studio</h3></div>
+        <ul class="dots">
+          <li>Live preview modal with system fonts or any custom <code>.ttf</code> / <code>.otf</code> font</li>
+          <li>Size, bold, sRGB color picker, <strong>Outline + Shadow</strong> or <strong>Dark Cinema Box</strong></li>
+          <li><strong>Apply &amp; Resume</strong> restarts playback seamlessly at the exact paused timestamp</li>
+        </ul>
+      </article>
+      <article class="card overview-card">
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></span><h3>RAM Read-Ahead Cache</h3></div>
+        <ul class="dots">
+          <li>Configurable <strong>16–256&nbsp;MB</strong> byte-accurate RAM buffer smooths Wi-Fi &amp; disk dips</li>
+          <li>Clean HTTP/1.1 chunked EOF prevents false network errors at end of movie</li>
+          <li>Fast UPnP <code>Stop</code> on app exit &amp; instant FFmpeg process cleanup</li>
+        </ul>
+      </article>
+      <article class="card overview-card">
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg></span><h3>Transport &amp; Live Telemetry</h3></div>
+        <ul class="dots">
+          <li>Real-time Video <code>Mb/s</code>, Audio <code>kb/s</code>, Subtitle rate/mode &amp; RAM cache <code>%</code> HUD</li>
+          <li>Play, Pause, Stop, ±30s skip, remaining/elapsed toggle &amp; hover scrubber</li>
+          <li>Server-side FFmpeg <code>-ss</code> seek fallback with PTS-synced burned subtitles</li>
         </ul>
       </article>
       <article class="card overview-card">
         <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></span><h3>Auto FFmpeg Setup</h3></div>
         <ul class="dots">
-          <li>Checks next to binary &amp; <code>PATH</code> on every startup</li>
+          <li>Checks next to binary, user data folder &amp; <code>PATH</code> on startup</li>
           <li>Detects Windows x64/ARM64, macOS Apple Silicon/Intel &amp; Linux</li>
-          <li>1-click download with progress bar &amp; fallback mirrors</li>
+          <li>1-click static FFmpeg + FFprobe download with progress bar &amp; mirrors</li>
         </ul>
       </article>
       <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span><h3>9 Themes &amp; 3 Languages</h3></div>
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span><h3>Borderless Studio &amp; i18n</h3></div>
         <ul class="dots">
-          <li>Obsidian, Studio, Tokyo Night, Solarized, Nord, Catppuccin, Gruvbox</li>
-          <li>Instant live switcher: <strong>English · Čeština · Deutsch</strong></li>
-          <li>Crisp <code>eframe 0.37</code> HarfRust/Skrifa text rendering</li>
-        </ul>
-      </article>
-      <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><h3>Smart Transport Deck</h3></div>
-        <ul class="dots">
-          <li>Play, Pause, Stop, ±30s skip &amp; hover-preview scrubber</li>
-          <li>Automatic server-side FFmpeg <code>-ss</code> seek fallback</li>
-          <li>Instant FFmpeg process cleanup on Stop or disconnect</li>
+          <li>Frameless window with TxPlayer traffic-light controls &amp; collapsible log</li>
+          <li>9 themes: Obsidian, Studio, Tokyo Night, Solarized, Nord, Catppuccin, Gruvbox</li>
+          <li>Instant live switcher: <strong>English · Čeština · Deutsch</strong> (<code>eframe 0.37</code>)</li>
         </ul>
       </article>
     </div>
@@ -267,7 +291,7 @@
 <!-- ================= DOWNLOAD ================= -->
 <section class="section section-alt" id="install">
   <div class="section-inner">
-    <p class="kicker reveal">Download · v1.0.0 Release</p>
+    <p class="kicker reveal">Download · v1.1.0</p>
     <h2 class="reveal">Standalone binaries for <span class="acc">Windows, macOS &amp; Linux.</span></h2>
     <div class="install-grid">
       <div class="card install-card reveal">
@@ -276,7 +300,7 @@
           <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/latest" target="_blank" rel="noopener">Download .exe ↗</a>
           <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/latest" target="_blank" rel="noopener">Portable .zip</a>
         </div>
-        <p>Single ~7&nbsp;MB native binary · 1-click Windows 11 right-click menu registration.</p>
+        <p>100% portable standalone binary (zero Registry, zero installer) · D3D11VA + NVENC / QSV / AMF GPU.</p>
       </div>
       <div class="card install-card reveal">
         <h3>macOS (Apple Silicon &amp; Intel)</h3>
@@ -284,7 +308,7 @@
           <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/latest" target="_blank" rel="noopener">Apple Silicon ↗</a>
           <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/latest" target="_blank" rel="noopener">Intel x64</a>
         </div>
-        <p>Native Rust binary · auto-downloads signed Apple Silicon / Intel FFmpeg on demand.</p>
+        <p>Native Rust binary · Apple VideoToolbox GPU burn-in &amp; on-demand FFmpeg setup.</p>
       </div>
       <div class="card install-card reveal">
         <h3>Linux (x86_64)</h3>
@@ -302,7 +326,7 @@
 <footer class="footer">
   <div class="footer-inner">
     <div>
-      <p class="footer-brand">TxCaster <span>v1.0.0</span></p>
+      <p class="footer-brand">TxCaster <span>v1.1.0</span></p>
       <p class="footer-note">100% free, open-source native Rust DLNA / UPnP Smart TV caster · Made with <strong>Gemini 4 Neon</strong>.<br>Sibling of <a href="https://tuxie.eu/txplayer" target="_blank" rel="noopener">TxPlayer</a> &amp; <a href="https://tuxie.eu/txui" target="_blank" rel="noopener">TxUI</a> by <a href="https://tuxie.eu" target="_blank" rel="noopener">Tuxie</a>.</p>
     </div>
     <div class="footer-meta">

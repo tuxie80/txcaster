@@ -6,6 +6,7 @@
 /ffprobe
 /txcaster.exe
 /txcaster
+/txcaster-preferences.json
 *.zip
 *.tar.xz
 *.part
