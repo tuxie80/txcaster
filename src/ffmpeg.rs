@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::time::Duration;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use url::Url;
+use uuid::Uuid;
 
 use crate::APP_VERSION;
 use crate::net_utils::format_hms;
@@ -19,6 +20,56 @@ const INCOMPATIBLE_AUDIO: &[&str] = &[
     "dts", "dca", "truehd", "mlp", "pcm_bluray", "pcm_dvd", "vorbis", "opus", "flac", "alac",
 ];
 const DIRECT_PLAY_EXTS: &[&str] = &["mp4", "mkv", "m4v", "ts", "m2ts"];
+
+const TEXT_SUBTITLE_CODECS: &[&str] = &[
+    "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "utf8",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedSubtitle {
+    /// Subtitle-relative stream index (`0` for `0:s:0`, `1` for `0:s:1`, etc.)
+    pub sub_index: usize,
+    pub codec_name: String,
+    pub language: String,
+    pub title: String,
+    pub is_default: bool,
+    pub is_forced: bool,
+    pub is_text: bool,
+}
+
+impl EmbeddedSubtitle {
+    pub fn display_label(&self) -> String {
+        let mut parts = vec![format!("[MKV #{}]", self.sub_index + 1)];
+        if !self.language.is_empty() && self.language != "und" {
+            parts.push(self.language.to_uppercase());
+        }
+        if !self.title.is_empty() {
+            parts.push(format!("· {}", self.title));
+        }
+        let codec_tag = match self.codec_name.as_str() {
+            "subrip" | "srt" => "SRT",
+            "ass" | "ssa" => "ASS",
+            "mov_text" => "TX3G",
+            "webvtt" => "VTT",
+            "hdmv_pgs_subtitle" => "PGS",
+            "dvd_subtitle" => "DVD",
+            "dvb_subtitle" => "DVB",
+            other => other,
+        };
+        if self.is_text {
+            parts.push(format!("({codec_tag})"));
+        } else {
+            parts.push(format!("({codec_tag} · Burn-in)"));
+        }
+        if self.is_forced {
+            parts.push("[Forced]".to_string());
+        }
+        if self.is_default {
+            parts.push("★".to_string());
+        }
+        parts.join(" ")
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
@@ -30,6 +81,7 @@ pub struct MediaInfo {
     pub audio_codec: String,
     pub audio_channels: u32,
     pub file_size: u64,
+    pub embedded_subtitles: Vec<EmbeddedSubtitle>,
 }
 
 impl MediaInfo {
@@ -80,6 +132,8 @@ pub struct StreamSession {
     pub token: String,
     pub media: MediaInfo,
     pub subtitle: Option<PreparedSubtitle>,
+    /// Embedded bitmap subtitle stream index (`0:s:{idx}`) for overlay burn-in (e.g. Blu-ray PGS / DVD).
+    pub embedded_bitmap_sub: Option<usize>,
     pub burn_in: bool,
     pub force_ffmpeg: bool,
     pub audio_target: AudioTarget,
@@ -90,6 +144,9 @@ pub struct StreamSession {
 
 impl StreamSession {
     pub fn use_ffmpeg(&self) -> bool {
+        if self.embedded_bitmap_sub.is_some() {
+            return true;
+        }
         if self.burn_in && self.subtitle.is_some() {
             return true;
         }
@@ -147,7 +204,7 @@ impl StreamSession {
     }
 
     pub fn send_external_subtitles(&self) -> bool {
-        self.subtitle.is_some() && !self.burn_in
+        self.embedded_bitmap_sub.is_none() && self.subtitle.is_some() && !self.burn_in
     }
 
     pub fn build_ffmpeg_args(&self, start_seconds: f64) -> Vec<String> {
@@ -162,43 +219,64 @@ impl StreamSession {
         }
         args.push("-i".to_string());
         args.push(self.media.path.to_string_lossy().into_owned());
-        args.extend(["-map", "0:v:0", "-map", "0:a:0?"].map(String::from));
 
-        if self.burn_in {
-            if let Some(sub) = &self.subtitle {
-                let sub_name = sub
-                    .utf8_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "subs.srt".to_string());
-                // When input seeking with `-ss` before `-i`, video PTS resets to 0.
-                // Shift PTS by +start_seconds for the subtitles filter so burned-in cues stay in sync,
-                // then normalize back to 0 for clean muxing.
-                let vf = if start_seconds > 0.5 {
-                    format!(
-                        "setpts=PTS+{start_seconds:.2}/TB,subtitles={sub_name}:charenc=UTF-8,setpts=PTS-STARTPTS"
-                    )
+        if let Some(sub_idx) = self.embedded_bitmap_sub {
+            // Bitmap subtitles (Blu-ray PGS / DVD / DVB) are burned in via overlay filter_complex
+            args.extend([
+                "-filter_complex".to_string(),
+                format!("[0:v:0][0:s:{sub_idx}]overlay=eof_action=pass[v]"),
+                "-map".to_string(),
+                "[v]".to_string(),
+                "-map".to_string(),
+                "0:a:0?".to_string(),
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                "veryfast".to_string(),
+                "-crf".to_string(),
+                "20".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        } else {
+            args.extend(["-map", "0:v:0", "-map", "0:a:0?"].map(String::from));
+
+            if self.burn_in {
+                if let Some(sub) = &self.subtitle {
+                    let sub_name = sub
+                        .utf8_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "subs.srt".to_string());
+                    // When input seeking with `-ss` before `-i`, video PTS resets to 0.
+                    // Shift PTS by +start_seconds for the subtitles filter so burned-in cues stay in sync,
+                    // then normalize back to 0 for clean muxing.
+                    let vf = if start_seconds > 0.5 {
+                        format!(
+                            "setpts=PTS+{start_seconds:.2}/TB,subtitles={sub_name}:charenc=UTF-8,setpts=PTS-STARTPTS"
+                        )
+                    } else {
+                        format!("subtitles={sub_name}:charenc=UTF-8")
+                    };
+                    args.extend([
+                        "-vf".to_string(),
+                        vf,
+                        "-c:v".to_string(),
+                        "libx264".to_string(),
+                        "-preset".to_string(),
+                        "veryfast".to_string(),
+                        "-crf".to_string(),
+                        "20".to_string(),
+                        "-pix_fmt".to_string(),
+                        "yuv420p".to_string(),
+                    ]);
                 } else {
-                    format!("subtitles={sub_name}:charenc=UTF-8")
-                };
-                args.extend([
-                    "-vf".to_string(),
-                    vf,
-                    "-c:v".to_string(),
-                    "libx264".to_string(),
-                    "-preset".to_string(),
-                    "veryfast".to_string(),
-                    "-crf".to_string(),
-                    "20".to_string(),
-                    "-pix_fmt".to_string(),
-                    "yuv420p".to_string(),
-                ]);
+                    args.extend(["-c:v".to_string(), "copy".to_string()]);
+                }
             } else {
+                // 4K video untouched
                 args.extend(["-c:v".to_string(), "copy".to_string()]);
             }
-        } else {
-            // 4K video untouched
-            args.extend(["-c:v".to_string(), "copy".to_string()]);
         }
 
         if self.media.audio_needs_transcode() || self.media.audio_codec == "unknown" || self.force_ffmpeg {
@@ -726,12 +804,20 @@ struct FfprobeFormat {
 }
 
 #[derive(Deserialize)]
+struct FfprobeDisposition {
+    default: Option<u8>,
+    forced: Option<u8>,
+}
+
+#[derive(Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     channels: Option<u32>,
+    tags: Option<HashMap<String, String>>,
+    disposition: Option<FfprobeDisposition>,
 }
 
 pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
@@ -745,6 +831,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         audio_codec: "unknown".to_string(),
         audio_channels: 2,
         file_size,
+        embedded_subtitles: Vec::new(),
     };
 
     let Some(fp) = ffprobe_bin else {
@@ -786,6 +873,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
     }
 
     if let Some(streams) = parsed.streams {
+        let mut sub_index = 0usize;
         for s in streams {
             match s.codec_type.as_deref() {
                 Some("video") if info.video_codec == "unknown" => {
@@ -797,12 +885,103 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                     info.audio_codec = s.codec_name.unwrap_or_else(|| "unknown".into()).to_lowercase();
                     info.audio_channels = s.channels.unwrap_or(2);
                 }
+                Some("subtitle") => {
+                    let codec = s.codec_name.unwrap_or_else(|| "unknown".into()).to_lowercase();
+                    let is_text = TEXT_SUBTITLE_CODECS.contains(&codec.as_str());
+                    let tags = s.tags.unwrap_or_default();
+                    let get_tag = |k: &str| {
+                        tags.iter()
+                            .find(|(tk, _)| tk.eq_ignore_ascii_case(k))
+                            .map(|(_, v)| v.trim().to_string())
+                            .unwrap_or_default()
+                    };
+                    let language = get_tag("language");
+                    let title = get_tag("title");
+                    let (is_default, is_forced) = match s.disposition {
+                        Some(d) => (d.default.unwrap_or(0) != 0, d.forced.unwrap_or(0) != 0),
+                        None => (false, false),
+                    };
+                    info.embedded_subtitles.push(EmbeddedSubtitle {
+                        sub_index,
+                        codec_name: codec,
+                        language,
+                        title,
+                        is_default,
+                        is_forced,
+                        is_text,
+                    });
+                    sub_index += 1;
+                }
                 _ => {}
             }
         }
     }
 
     info
+}
+
+/// Extracts an embedded text subtitle track (`0:s:{sub_index}`) from an MKV/MP4 container
+/// into a clean UTF-8 `.srt` file in `temp_dir` for DLNA `CaptionInfoEx` / `pv:subtitleFileUri` or Burn-in.
+pub fn extract_embedded_subtitle_to_srt(
+    video_path: &Path,
+    sub: &EmbeddedSubtitle,
+    ffmpeg_bin: &Path,
+    temp_dir: &Path,
+) -> Result<PreparedSubtitle, String> {
+    if !sub.is_text {
+        return Err(format!(
+            "Subtitle codec '{}' is image-based and cannot be extracted to .srt (use Burn-in).",
+            sub.codec_name
+        ));
+    }
+
+    fs::create_dir_all(temp_dir).map_err(|e| format!("Cannot create temp directory: {e}"))?;
+    let unique_name = format!(
+        "subs_mkv_{}_{}.srt",
+        sub.sub_index,
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    let out_path = temp_dir.join(unique_name);
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(video_path)
+        .args(["-map", &format!("0:s:{}", sub.sub_index), "-c:s", "srt"])
+        .arg(&out_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to run FFmpeg for subtitle extraction: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let _ = fs::remove_file(&out_path);
+        return Err(if err.is_empty() {
+            format!("FFmpeg subtitle extraction failed with {}", output.status)
+        } else {
+            err
+        });
+    }
+
+    // Normalize line endings (\r\n + trailing blank line for Smart TVs & FFmpeg libass)
+    let raw = fs::read(&out_path).map_err(|e| format!("Cannot read extracted subtitle: {e}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        let _ = fs::remove_file(&out_path);
+        return Err("Extracted subtitle track is empty.".to_string());
+    }
+    let final_srt = format!("{}\r\n\r\n", trimmed.replace('\n', "\r\n"));
+    fs::write(&out_path, final_srt.as_bytes()).map_err(|e| format!("Cannot normalize extracted subtitle: {e}"))?;
+
+    Ok(PreparedSubtitle {
+        original_path: video_path.to_path_buf(),
+        utf8_path: out_path,
+        detected_encoding: format!("MKV #{}", sub.sub_index + 1),
+    })
 }
 
 #[cfg(test)]
@@ -821,12 +1000,14 @@ mod tests {
                 audio_codec: "dts".into(),
                 audio_channels: 6,
                 file_size: 1000,
+                embedded_subtitles: Vec::new(),
             },
             subtitle: Some(PreparedSubtitle {
                 original_path: PathBuf::from("movie.srt"),
                 utf8_path: PathBuf::from("subs_1234.srt"),
                 detected_encoding: "windows-1250".into(),
             }),
+            embedded_bitmap_sub: None,
             burn_in,
             force_ffmpeg: false,
             audio_target: AudioTarget::Ac3,
@@ -862,6 +1043,18 @@ mod tests {
             vf_seek,
             "setpts=PTS+2400.00/TB,subtitles=subs_1234.srt:charenc=UTF-8,setpts=PTS-STARTPTS"
         );
+    }
+
+    #[test]
+    fn test_ffmpeg_args_bitmap_pgs_overlay_burn_in() {
+        let mut s = sample_session(false);
+        s.embedded_bitmap_sub = Some(2);
+        assert!(s.use_ffmpeg());
+        assert!(!s.send_external_subtitles());
+        let args = s.build_ffmpeg_args(60.0);
+        let fc = args.windows(2).find(|w| w[0] == "-filter_complex").unwrap()[1].clone();
+        assert_eq!(fc, "[0:v:0][0:s:2]overlay=eof_action=pass[v]");
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
     }
 
     #[test]
@@ -918,6 +1111,62 @@ mod tests {
         assert_eq!(extracted.len(), 2);
         assert_eq!(fs::read(out.join("ffmpeg.exe")).unwrap(), b"FAKE_FFMPEG");
         assert!(!out.join("README.txt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_probe_and_extract_embedded_mkv_subtitles() {
+        let (Some(ff), Some(fp)) = find_ffmpeg_binaries() else {
+            return; // Skip gracefully on CI without ffmpeg installed
+        };
+        let dir = std::env::temp_dir().join(format!("txcaster_mkv_sub_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let srt_cs = dir.join("cs.srt");
+        let srt_en = dir.join("en.srt");
+        fs::write(&srt_cs, "1\r\n00:00:00,000 --> 00:00:01,000\r\nPříliš žluťoučký kůň\r\n\r\n").unwrap();
+        fs::write(&srt_en, "1\r\n00:00:00,000 --> 00:00:01,000\r\nHello from MKV\r\n\r\n").unwrap();
+
+        let mkv = dir.join("multi_sub.mkv");
+        let status = Command::new(&ff)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10",
+                "-i",
+            ])
+            .arg(&srt_cs)
+            .arg("-i")
+            .arg(&srt_en)
+            .args([
+                "-map", "0:v", "-map", "1:s", "-map", "2:s",
+                "-c:v", "libx264", "-c:s:0", "srt", "-c:s:1", "ass",
+                "-metadata:s:s:0", "language=cze", "-metadata:s:s:0", "title=České",
+                "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English",
+            ])
+            .arg(&mkv)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let info = probe_media(&mkv, Some(&fp));
+        assert_eq!(info.embedded_subtitles.len(), 2);
+        assert_eq!(info.embedded_subtitles[0].language, "cze");
+        assert_eq!(info.embedded_subtitles[0].title, "České");
+        assert!(info.embedded_subtitles[0].is_text);
+        assert_eq!(info.embedded_subtitles[1].language, "eng");
+        assert_eq!(info.embedded_subtitles[1].codec_name, "ass");
+        assert!(info.embedded_subtitles[1].is_text);
+
+        let out_dir = dir.join("out");
+        let prep_cs = extract_embedded_subtitle_to_srt(&mkv, &info.embedded_subtitles[0], &ff, &out_dir).unwrap();
+        let text_cs = fs::read_to_string(&prep_cs.utf8_path).unwrap();
+        assert!(text_cs.contains("Příliš žluťoučký kůň"), "Got: {text_cs}");
+
+        let prep_en = extract_embedded_subtitle_to_srt(&mkv, &info.embedded_subtitles[1], &ff, &out_dir).unwrap();
+        let text_en = fs::read_to_string(&prep_en.utf8_path).unwrap();
+        assert!(text_en.contains("Hello from MKV"), "Got: {text_en}");
 
         let _ = fs::remove_dir_all(&dir);
     }

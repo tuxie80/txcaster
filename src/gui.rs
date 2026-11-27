@@ -18,9 +18,9 @@ use crate::dlna::{
     DLNAController, TVDevice, build_didl_lite, discover_dlna_tvs, probe_tv_by_ip,
 };
 use crate::ffmpeg::{
-    AudioTarget, ContainerFormat, MediaInfo, StreamSession, detect_os_and_arch,
-    download_and_install_ffmpeg, find_ffmpeg_binaries, get_ffmpeg_download_plans,
-    get_ffmpeg_install_dir, probe_media,
+    AudioTarget, ContainerFormat, EmbeddedSubtitle, MediaInfo, StreamSession, detect_os_and_arch,
+    download_and_install_ffmpeg, extract_embedded_subtitle_to_srt, find_ffmpeg_binaries,
+    get_ffmpeg_download_plans, get_ffmpeg_install_dir, probe_media,
 };
 use crate::http_server::{DEFAULT_HTTP_PORT, DLNAHTTPServer};
 use crate::i18n::{self, Lang};
@@ -43,6 +43,10 @@ enum AppEvent {
         info: MediaInfo,
         subtitle: Option<PreparedSubtitle>,
         sub_error: Option<String>,
+    },
+    EmbeddedSubExtracted {
+        sub_index: usize,
+        result: Result<PreparedSubtitle, String>,
     },
     CastStarted,
     CastFailed(String),
@@ -117,9 +121,11 @@ pub struct TxCasterApp {
 
     current_media: Option<MediaInfo>,
     analyzing_media: bool,
-    current_subtitle: Option<PreparedSubtitle>,
-    sub_custom_note: Option<String>,
-    sub_state: SubState,
+    external_subtitle: Option<PreparedSubtitle>,
+    extracted_mkv_subtitle: Option<(usize, PreparedSubtitle)>,
+    sub_selection: SubSelection,
+    extracting_mkv_sub: bool,
+    sub_error_note: Option<String>,
 
     controller: Option<DLNAController>,
     playback_state: String,
@@ -139,12 +145,10 @@ pub struct TxCasterApp {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SubState {
+enum SubSelection {
     None,
-    Disabled,
-    NotFound,
-    Loaded,
-    Error,
+    External,
+    Embedded(usize),
 }
 
 impl TxCasterApp {
@@ -201,9 +205,11 @@ impl TxCasterApp {
             probing_ip: false,
             current_media: None,
             analyzing_media: false,
-            current_subtitle: None,
-            sub_custom_note: None,
-            sub_state: SubState::None,
+            external_subtitle: None,
+            extracted_mkv_subtitle: None,
+            sub_selection: SubSelection::None,
+            extracting_mkv_sub: false,
+            sub_error_note: None,
             controller: None,
             playback_state: ready_status,
             current_pos_sec: 0.0,
@@ -298,13 +304,33 @@ impl TxCasterApp {
             audio_codec: "dts".to_string(),
             audio_channels: 6,
             file_size: 28_450_000_000,
+            embedded_subtitles: vec![
+                EmbeddedSubtitle {
+                    sub_index: 0,
+                    codec_name: "subrip".into(),
+                    language: "cze".into(),
+                    title: "České titulky".into(),
+                    is_default: true,
+                    is_forced: false,
+                    is_text: true,
+                },
+                EmbeddedSubtitle {
+                    sub_index: 1,
+                    codec_name: "subrip".into(),
+                    language: "eng".into(),
+                    title: "English SDH".into(),
+                    is_default: false,
+                    is_forced: false,
+                    is_text: true,
+                },
+            ],
         });
-        self.current_subtitle = Some(PreparedSubtitle {
+        self.external_subtitle = Some(PreparedSubtitle {
             original_path: PathBuf::from(r"D:\Movies\Dune.Part.Two.2024.2160p.4K.HDR.cs.srt"),
             utf8_path: self.temp_dir.join("subs.srt"),
             detected_encoding: "windows-1250".to_string(),
         });
-        self.sub_state = SubState::Loaded;
+        self.sub_selection = SubSelection::External;
         self.playback_state = "PLAYING".to_string();
         self.current_pos_sec = 2538.0;
         self.total_dur_sec = 9972.0;
@@ -497,18 +523,112 @@ impl TxCasterApp {
         });
     }
 
+    fn active_prepared_subtitle(&self) -> Option<PreparedSubtitle> {
+        match self.sub_selection {
+            SubSelection::None => None,
+            SubSelection::External => self.external_subtitle.clone(),
+            SubSelection::Embedded(idx) => self
+                .extracted_mkv_subtitle
+                .as_ref()
+                .filter(|(i, _)| *i == idx)
+                .map(|(_, p)| p.clone()),
+        }
+    }
+
+    fn active_bitmap_sub_index(&self) -> Option<usize> {
+        if let SubSelection::Embedded(idx) = self.sub_selection
+            && let Some(m) = &self.current_media
+            && let Some(sub) = m.embedded_subtitles.get(idx)
+            && !sub.is_text
+        {
+            return Some(sub.sub_index);
+        }
+        None
+    }
+
+    fn select_subtitle(&mut self, sel: SubSelection) {
+        self.sub_selection = sel;
+        self.sub_error_note = None;
+        if let SubSelection::Embedded(idx) = sel {
+            let Some(media) = self.current_media.clone() else {
+                return;
+            };
+            let Some(sub) = media.embedded_subtitles.get(idx).cloned() else {
+                return;
+            };
+            if !sub.is_text {
+                self.extracting_mkv_sub = false;
+                self.push_log(format!(
+                    "Selected bitmap subtitle {} — will burn in via FFmpeg overlay.",
+                    sub.display_label()
+                ));
+                return;
+            }
+            if let Some((cached_idx, _)) = &self.extracted_mkv_subtitle
+                && *cached_idx == idx
+            {
+                return;
+            }
+            let Some(ff_bin) = self.ffmpeg_bin.clone() else {
+                self.open_ffmpeg_confirm_modal();
+                return;
+            };
+            self.extracting_mkv_sub = true;
+            self.push_log(format!("Extracting embedded subtitle {}...", sub.display_label()));
+            let video_path = media.path.clone();
+            let temp_dir = self.temp_dir.clone();
+            let tx = self.tx.clone();
+            let ctx = self.ctx_ref.clone();
+            thread::spawn(move || {
+                let result = extract_embedded_subtitle_to_srt(&video_path, &sub, &ff_bin, &temp_dir);
+                Self::send_event_bg(
+                    &tx,
+                    &ctx,
+                    AppEvent::EmbeddedSubExtracted {
+                        sub_index: idx,
+                        result,
+                    },
+                );
+            });
+        }
+    }
+
+    fn pick_best_embedded_text_sub(&self, subs: &[EmbeddedSubtitle]) -> Option<usize> {
+        let preferred_langs: &[&str] = match self.prefs.lang {
+            Lang::Cs => &["cze", "ces", "cs", "slk", "slo", "sk"],
+            Lang::De => &["deu", "ger", "de"],
+            Lang::En => &["eng", "en"],
+        };
+        // 1) Text subtitle matching UI language (non-forced preferred first)
+        if let Some((i, _)) = subs.iter().enumerate().find(|(_, s)| {
+            s.is_text && !s.is_forced && preferred_langs.iter().any(|l| s.language.eq_ignore_ascii_case(l))
+        }) {
+            return Some(i);
+        }
+        if let Some((i, _)) = subs.iter().enumerate().find(|(_, s)| {
+            s.is_text && preferred_langs.iter().any(|l| s.language.eq_ignore_ascii_case(l))
+        }) {
+            return Some(i);
+        }
+        // 2) Default text subtitle
+        if let Some((i, _)) = subs.iter().enumerate().find(|(_, s)| s.is_text && s.is_default) {
+            return Some(i);
+        }
+        // 3) First text subtitle
+        subs.iter().enumerate().find(|(_, s)| s.is_text).map(|(i, _)| i)
+    }
+
     fn load_subtitle_file(&mut self, path: PathBuf) {
         match convert_srt_to_utf8(&path, &self.temp_dir) {
             Ok(prep) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 self.push_log(format!("Subtitles ready: {name} ({} -> UTF-8)", prep.detected_encoding));
-                self.current_subtitle = Some(prep);
-                self.sub_custom_note = None;
-                self.sub_state = SubState::Loaded;
+                self.external_subtitle = Some(prep);
+                self.sub_selection = SubSelection::External;
+                self.sub_error_note = None;
             }
             Err(e) => {
-                self.sub_custom_note = Some(e.clone());
-                self.sub_state = SubState::Error;
+                self.sub_error_note = Some(e.clone());
                 self.push_log(format!("Subtitle error: {e}"));
             }
         }
@@ -551,10 +671,19 @@ impl TxCasterApp {
             return;
         };
 
+        if self.extracting_mkv_sub {
+            self.push_log("Please wait — still extracting MKV subtitle track...".to_string());
+            return;
+        }
+
+        let active_sub = self.active_prepared_subtitle();
+        let bitmap_sub = self.active_bitmap_sub_index();
+
         let session = StreamSession {
             token: Uuid::new_v4().simple().to_string()[..12].to_string(),
             media: media.clone(),
-            subtitle: self.current_subtitle.clone(),
+            subtitle: active_sub,
+            embedded_bitmap_sub: bitmap_sub,
             burn_in: self.prefs.burn_in,
             force_ffmpeg: self.prefs.force_ffmpeg,
             audio_target: self.prefs.audio_target,
@@ -594,7 +723,9 @@ impl TxCasterApp {
         };
         let sub_url = server.get_subtitle_url(&lan_ip);
 
-        let mode_desc = if session.burn_in && session.subtitle.is_some() {
+        let mode_desc = if session.embedded_bitmap_sub.is_some() {
+            "FFmpeg Bitmap Subtitle Overlay Burn-in"
+        } else if session.burn_in && session.subtitle.is_some() {
             "FFmpeg Burn-in"
         } else if use_ff {
             "FFmpeg Remux (-c:v copy)"
@@ -780,7 +911,22 @@ impl TxCasterApp {
                     self.analyzing_media = false;
                     self.total_dur_sec = info.duration;
                     self.current_pos_sec = 0.0;
+                    self.extracted_mkv_subtitle = None;
+                    self.extracting_mkv_sub = false;
                     self.push_log(info.summary());
+                    if !info.embedded_subtitles.is_empty() {
+                        let list: Vec<String> = info
+                            .embedded_subtitles
+                            .iter()
+                            .map(|s| s.display_label())
+                            .collect();
+                        self.push_log(format!(
+                            "Embedded subtitles ({}): {}",
+                            info.embedded_subtitles.len(),
+                            list.join(", ")
+                        ));
+                    }
+                    let embedded_subs = info.embedded_subtitles.clone();
                     self.current_media = Some(info);
 
                     if let Some(prep) = subtitle {
@@ -790,24 +936,47 @@ impl TxCasterApp {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned();
-                        self.push_log(format!("Subtitles: {name} [{} -> UTF-8]", prep.detected_encoding));
-                        self.current_subtitle = Some(prep);
-                        self.sub_custom_note = None;
-                        self.sub_state = SubState::Loaded;
-                    } else if let Some(err) = sub_error {
-                        self.current_subtitle = None;
-                        self.sub_custom_note = Some(err.clone());
-                        self.sub_state = SubState::Error;
-                        self.push_log(format!("Subtitle error: {err}"));
+                        self.push_log(format!("External subtitles: {name} [{} -> UTF-8]", prep.detected_encoding));
+                        self.external_subtitle = Some(prep);
+                        self.sub_selection = SubSelection::External;
+                        self.sub_error_note = None;
                     } else {
-                        self.current_subtitle = None;
-                        self.sub_custom_note = None;
-                        self.sub_state = SubState::NotFound;
+                        self.external_subtitle = None;
+                        self.sub_error_note = sub_error.clone();
+                        if let Some(err) = sub_error {
+                            self.push_log(format!("Subtitle error: {err}"));
+                        }
+                        if let Some(best_idx) = self.pick_best_embedded_text_sub(&embedded_subs) {
+                            self.select_subtitle(SubSelection::Embedded(best_idx));
+                        } else {
+                            self.sub_selection = SubSelection::None;
+                        }
                     }
 
-                    if self.autoplay_pending && self.selected_tv.is_some() {
+                    if self.autoplay_pending && self.selected_tv.is_some() && !self.extracting_mkv_sub {
                         self.autoplay_pending = false;
                         self.cast_to_tv(0.0);
+                    }
+                }
+                AppEvent::EmbeddedSubExtracted { sub_index, result } => {
+                    self.extracting_mkv_sub = false;
+                    match result {
+                        Ok(prep) => {
+                            self.push_log(format!(
+                                "Extracted MKV subtitle #{} -> UTF-8 SRT ready.",
+                                sub_index + 1
+                            ));
+                            self.extracted_mkv_subtitle = Some((sub_index, prep));
+                            self.sub_error_note = None;
+                            if self.autoplay_pending && self.selected_tv.is_some() {
+                                self.autoplay_pending = false;
+                                self.cast_to_tv(0.0);
+                            }
+                        }
+                        Err(e) => {
+                            self.sub_error_note = Some(e.clone());
+                            self.push_log(format!("MKV subtitle extraction failed: {e}"));
+                        }
                     }
                 }
                 AppEvent::CastStarted => {
@@ -1529,7 +1698,18 @@ impl eframe::App for TxCasterApp {
                             if m.duration > 0.0 {
                                 Self::pill(ui, &format_hms(m.duration), p.text_secondary, p.surface, p.border);
                             }
-                            let mode_pill = if self.prefs.burn_in && self.current_subtitle.is_some() {
+                            if !m.embedded_subtitles.is_empty() {
+                                Self::pill(
+                                    ui,
+                                    &format!("MKV: {} sub(s)", m.embedded_subtitles.len()),
+                                    p.accent,
+                                    p.accent_subtle,
+                                    p.selected_border,
+                                );
+                            }
+                            let mode_pill = if self.active_bitmap_sub_index().is_some() {
+                                s.subs_bitmap_badge
+                            } else if self.prefs.burn_in && self.active_prepared_subtitle().is_some() {
                                 s.burn_in_badge
                             } else if self.prefs.force_ffmpeg || m.audio_needs_transcode() {
                                 s.remux_copy_badge
@@ -1544,40 +1724,74 @@ impl eframe::App for TxCasterApp {
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
+                        let has_active_sub = self.sub_selection != SubSelection::None;
                         let (ic_r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
                         icons::draw(
                             ui.painter(),
                             ic_r,
                             Icon::Subtitles,
-                            if self.current_subtitle.is_some() { p.accent } else { p.muted },
+                            if has_active_sub { p.accent } else { p.muted },
                         );
-                        match self.sub_state {
-                            SubState::Loaded => {
-                                if let Some(sub) = &self.current_subtitle {
-                                    let fname = sub.original_path.file_name().unwrap_or_default().to_string_lossy();
-                                    ui.label(RichText::new(fname.as_ref()).color(p.text));
-                                    Self::pill(
-                                        ui,
-                                        &format!("{} -> UTF-8", sub.detected_encoding),
-                                        p.accent,
-                                        p.accent_subtle,
-                                        p.selected_border,
-                                    );
+
+                        let embedded_list: Vec<EmbeddedSubtitle> = self
+                            .current_media
+                            .as_ref()
+                            .map(|m| m.embedded_subtitles.clone())
+                            .unwrap_or_default();
+                        let ext_label: Option<String> = self.external_subtitle.as_ref().map(|sub| {
+                            let fname = sub.original_path.file_name().unwrap_or_default().to_string_lossy();
+                            format!("[SRT] {fname}")
+                        });
+
+                        let selected_sub_text = match self.sub_selection {
+                            SubSelection::None => {
+                                if self.current_media.is_none() {
+                                    s.subs_none.to_string()
+                                } else if embedded_list.is_empty() && ext_label.is_none() {
+                                    s.subs_not_found.to_string()
+                                } else {
+                                    s.subs_off.to_string()
                                 }
                             }
-                            SubState::None => {
-                                ui.label(RichText::new(s.subs_none).small().color(p.muted));
-                            }
-                            SubState::Disabled => {
-                                ui.label(RichText::new(s.subs_off).small().color(p.muted));
-                            }
-                            SubState::NotFound => {
-                                ui.label(RichText::new(s.subs_not_found).small().color(p.muted));
-                            }
-                            SubState::Error => {
-                                let err = self.sub_custom_note.as_deref().unwrap_or("Error");
-                                ui.label(RichText::new(err).small().color(p.danger));
-                            }
+                            SubSelection::External => ext_label.clone().unwrap_or_else(|| s.subs_none.to_string()),
+                            SubSelection::Embedded(idx) => embedded_list
+                                .get(idx)
+                                .map(|sub| sub.display_label())
+                                .unwrap_or_else(|| s.subs_none.to_string()),
+                        };
+
+                        let mut new_sel = self.sub_selection;
+                        egui::ComboBox::from_id_salt("sub_selector")
+                            .selected_text(selected_sub_text)
+                            .width((ui.available_width() - 280.0).max(190.0))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut new_sel, SubSelection::None, s.subs_off);
+                                if let Some(lbl) = &ext_label {
+                                    ui.selectable_value(&mut new_sel, SubSelection::External, lbl);
+                                }
+                                for (idx, sub) in embedded_list.iter().enumerate() {
+                                    ui.selectable_value(&mut new_sel, SubSelection::Embedded(idx), sub.display_label());
+                                }
+                            });
+                        if new_sel != self.sub_selection {
+                            self.select_subtitle(new_sel);
+                        }
+
+                        if self.extracting_mkv_sub {
+                            ui.spinner();
+                            ui.label(RichText::new(s.subs_extracting).small().color(p.muted));
+                        } else if self.active_bitmap_sub_index().is_some() {
+                            Self::pill(ui, s.subs_bitmap_badge, p.gold, p.gold_bg, p.gold_border);
+                        } else if let Some(prep) = self.active_prepared_subtitle() {
+                            Self::pill(
+                                ui,
+                                &format!("{} -> UTF-8", prep.detected_encoding),
+                                p.accent,
+                                p.accent_subtle,
+                                p.selected_border,
+                            );
+                        } else if let Some(err) = &self.sub_error_note {
+                            ui.label(RichText::new(err).small().color(p.danger));
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1592,9 +1806,9 @@ impl eframe::App for TxCasterApp {
                                     self.load_subtitle_file(path);
                                 }
                             }
-                            if self.current_subtitle.is_some() && ui.button(s.clear_subs).clicked() {
-                                self.current_subtitle = None;
-                                self.sub_state = SubState::Disabled;
+                            if has_active_sub && ui.button(s.clear_subs).clicked() {
+                                self.sub_selection = SubSelection::None;
+                                self.extracting_mkv_sub = false;
                                 self.push_log(s.log_subs_removed.to_string());
                             }
                         });
