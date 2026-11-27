@@ -134,6 +134,14 @@ pub struct Strings {
     pub sub_style_reset: &'static str,
     pub sub_style_done: &'static str,
     pub pick_font_title: &'static str,
+    pub sub_style_tv_default: &'static str,
+    pub sub_style_bitmap_locked: &'static str,
+    pub sub_style_enable_burn_in_save: &'static str,
+    pub sub_style_enable_burn_in_resume: &'static str,
+    pub sub_style_apply_resume: &'static str,
+    pub sub_style_save_only: &'static str,
+    pub sub_style_tip_bitmap: &'static str,
+    pub sub_style_tip_tv_mode: &'static str,
 }
 
 pub fn strings(lang: Lang) -> &'static Strings {
@@ -229,6 +237,14 @@ static EN: Strings = Strings {
     sub_style_reset: "Reset Defaults",
     sub_style_done: "Done",
     pick_font_title: "Select TrueType / OpenType Font",
+    sub_style_tv_default: "TV Default Style",
+    sub_style_bitmap_locked: "Bitmap (fixed artwork)",
+    sub_style_enable_burn_in_save: "Enable Burn-in & Save",
+    sub_style_enable_burn_in_resume: "Enable Burn-in & Resume",
+    sub_style_apply_resume: "Apply & Resume",
+    sub_style_save_only: "Save Only",
+    sub_style_tip_bitmap: "Image-based PGS/DVD subtitles have fixed artwork and cannot change font.",
+    sub_style_tip_tv_mode: "Customize font, size, color & box for external .srt and MKV text subtitles (requires Burn-in).",
 };
 
 static CS: Strings = Strings {
@@ -316,6 +332,14 @@ static CS: Strings = Strings {
     sub_style_reset: "Výchozí",
     sub_style_done: "Hotovo",
     pick_font_title: "Vyberte písmo (.ttf / .otf)",
+    sub_style_tv_default: "Výchozí styl TV",
+    sub_style_bitmap_locked: "Obrázkové (pevné písmo)",
+    sub_style_enable_burn_in_save: "Zapnout Burn-in a uložit",
+    sub_style_enable_burn_in_resume: "Zapnout Burn-in a pokračovat",
+    sub_style_apply_resume: "Použít a pokračovat",
+    sub_style_save_only: "Jen uložit",
+    sub_style_tip_bitmap: "Obrázkové titulky PGS/DVD mají pevnou grafiku — písmo nelze měnit.",
+    sub_style_tip_tv_mode: "Nastavení písma, velikosti, barvy a boxu pro externí .srt i MKV textové titulky (vyžaduje Burn-in).",
 };
 
 static DE: Strings = Strings {
@@ -403,4 +427,12 @@ static DE: Strings = Strings {
     sub_style_reset: "Zurücksetzen",
     sub_style_done: "Fertig",
     pick_font_title: "TrueType- / OpenType-Schriftart wählen",
+    sub_style_tv_default: "TV-Standardstil",
+    sub_style_bitmap_locked: "Bitmap (festes Bild)",
+    sub_style_enable_burn_in_save: "Einbrennen & Speichern",
+    sub_style_enable_burn_in_resume: "Einbrennen & Fortsetzen",
+    sub_style_apply_resume: "Anwenden & Fortsetzen",
+    sub_style_save_only: "Nur speichern",
+    sub_style_tip_bitmap: "Bildbasierte PGS/DVD-Untertitel haben feste Grafiken — Schriftart nicht änderbar.",
+    sub_style_tip_tv_mode: "Schriftart, Größe, Farbe & Box für .srt- und MKV-Textuntertitel anpassen (erfordert Einbrennen).",
 };

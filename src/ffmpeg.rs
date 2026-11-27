@@ -1199,9 +1199,9 @@ pub fn extract_embedded_subtitle_to_srt(
         });
     }
 
-    // Normalize line endings (\r\n + trailing blank line for Smart TVs & FFmpeg libass)
+    // Normalize line endings (\r\n + trailing blank line) and strip inline <font>/{\fs} tags
     let raw = fs::read(&out_path).map_err(|e| format!("Cannot read extracted subtitle: {e}"))?;
-    let text = String::from_utf8_lossy(&raw);
+    let text = crate::subtitles::strip_inline_font_overrides(&String::from_utf8_lossy(&raw));
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim();
     if trimmed.is_empty() {

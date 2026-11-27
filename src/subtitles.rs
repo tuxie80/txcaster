@@ -84,6 +84,75 @@ fn czech_score(s: &str) -> i32 {
     score
 }
 
+/// Strips inline `<font ...>`, `</font>`, and ASS font/size/color override tags (`\fn`, `\fs`, `\c`, `\1c`)
+/// from SRT text so user-selected Burn-in `force_style` is never silently overridden by MKV/SRT inline styling.
+/// Preserves semantic tags like `<i>`, `</i>`, `<b>`, `</b>`, and ASS positioning like `{\an8}`.
+pub fn strip_inline_font_overrides(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // 1) Strip <font ...> and </font> (case-insensitive)
+        if bytes[i] == b'<' {
+            let rest = &input[i..];
+            let lower_prefix: String = rest.chars().take(7).collect::<String>().to_lowercase();
+            let is_font_tag = lower_prefix.starts_with("<font ")
+                || lower_prefix.starts_with("<font>")
+                || lower_prefix.starts_with("</font>")
+                || lower_prefix.starts_with("</font ");
+            if is_font_tag && let Some(close_rel) = rest.find('>') {
+                i += close_rel + 1;
+                continue;
+            }
+        }
+
+        // 2) Filter ASS override blocks `{...}`: remove \fn, \fs, \c, \1c, \3c, \4c, \bord, \shad tags
+        if bytes[i] == b'{'
+            && let Some(close_rel) = input[i..].find('}')
+        {
+            let inner = &input[i + 1..i + close_rel];
+            if inner.starts_with('\\') {
+                let mut kept = String::new();
+                for part in inner.split('\\') {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let lp = part.to_ascii_lowercase();
+                    let is_font_override = lp.starts_with("fn")
+                        || lp.starts_with("fs")
+                        || lp.starts_with("1c")
+                        || lp.starts_with("3c")
+                        || lp.starts_with("4c")
+                        || lp.starts_with("bord")
+                        || lp.starts_with("shad")
+                        || (lp.starts_with('c') && lp[1..].starts_with('&'));
+                    if !is_font_override {
+                        kept.push('\\');
+                        kept.push_str(part);
+                    }
+                }
+                if !kept.is_empty() {
+                    out.push('{');
+                    out.push_str(&kept);
+                    out.push('}');
+                }
+                i += close_rel + 1;
+                continue;
+            }
+        }
+
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Detects encoding (UTF-8, Windows-1250, ISO-8859-2, etc.) and writes a clean unique UTF-8 `.srt`.
 pub fn convert_srt_to_utf8(srt_path: &Path, temp_dir: &Path) -> Result<PreparedSubtitle, String> {
     let raw = fs::read(srt_path).map_err(|e| format!("Cannot read subtitles: {e}"))?;
@@ -116,7 +185,8 @@ pub fn convert_srt_to_utf8(srt_path: &Path, temp_dir: &Path) -> Result<PreparedS
     };
 
     // Normalize line endings (\r\n + trailing blank line for both Smart TVs and FFmpeg libass)
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned = strip_inline_font_overrides(&text);
+    let normalized = cleaned.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim();
     let final_srt = if trimmed.is_empty() {
         String::new()
@@ -140,6 +210,17 @@ pub fn convert_srt_to_utf8(srt_path: &Path, temp_dir: &Path) -> Result<PreparedS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_strip_inline_font_overrides() {
+        let raw = "1\n00:00:01,000 --> 00:00:03,000\n<font face=\"Tahoma\" size=\"14\" color=\"#ffff00\"><i>Příliš žluťoučký</i></font>\n{\\an8\\fs16\\fnArial\\c&H00FF00&}Top line\n{\\fs20}Clean line\n";
+        let cleaned = strip_inline_font_overrides(raw);
+        assert!(cleaned.contains("<i>Příliš žluťoučký</i>"), "Got: {cleaned}");
+        assert!(!cleaned.contains("<font"), "Got: {cleaned}");
+        assert!(!cleaned.contains("</font>"), "Got: {cleaned}");
+        assert!(cleaned.contains("{\\an8}Top line"), "Got: {cleaned}");
+        assert!(cleaned.contains("\nClean line\n"), "Got: {cleaned}");
+    }
 
     #[test]
     fn test_cp1250_and_utf8_conversion() {

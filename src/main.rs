@@ -83,8 +83,8 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("TxCaster v{APP_VERSION}"))
-        .with_inner_size([860.0, 780.0])
-        .with_min_inner_size([700.0, 600.0])
+        .with_inner_size([860.0, 810.0])
+        .with_min_inner_size([700.0, 620.0])
         .with_drag_and_drop(true)
         .with_app_id("eu.tuxie.txcaster");
 

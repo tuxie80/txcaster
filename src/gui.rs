@@ -137,6 +137,8 @@ pub struct TxCasterApp {
     slider_dragging: bool,
     last_poll: Instant,
     poll_in_flight: bool,
+    pending_stream_apply: bool,
+    pending_resume_after_extract: Option<f64>,
 
     autoplay_pending: bool,
     context_menu_registered: bool,
@@ -221,6 +223,8 @@ impl TxCasterApp {
             slider_dragging: false,
             last_poll: Instant::now(),
             poll_in_flight: false,
+            pending_stream_apply: false,
+            pending_resume_after_extract: None,
             autoplay_pending: cfg.autoplay && cfg.initial_file.is_some(),
             context_menu_registered: shell::is_context_menu_registered(),
             logs: Vec::new(),
@@ -646,6 +650,9 @@ impl TxCasterApp {
                 self.external_subtitle = Some(prep);
                 self.sub_selection = SubSelection::External;
                 self.sub_error_note = None;
+                if self.is_playback_active() {
+                    self.pending_stream_apply = true;
+                }
             }
             Err(e) => {
                 self.sub_error_note = Some(e.clone());
@@ -677,6 +684,29 @@ impl TxCasterApp {
     // Cast & UPnP playback controls
     // -------------------------------------------------------------------------
 
+    fn is_playback_active(&self) -> bool {
+        self.controller.is_some()
+            && matches!(
+                self.playback_state.as_str(),
+                "PLAYING" | "PAUSED_PLAYBACK" | "TRANSITIONING"
+            )
+    }
+
+    fn apply_and_resume(&mut self) {
+        let resume_pos = self.current_pos_sec.max(0.0);
+        if self.extracting_mkv_sub {
+            self.pending_resume_after_extract = Some(resume_pos);
+            self.push_log(format!(
+                "Waiting for MKV subtitle extraction, then resuming at {}...",
+                format_hms(resume_pos)
+            ));
+            return;
+        }
+        self.pending_stream_apply = false;
+        self.pending_resume_after_extract = None;
+        self.cast_to_tv(resume_pos);
+    }
+
     fn cast_to_tv(&mut self, start_sec: f64) {
         let s = i18n::strings(self.prefs.lang);
         let Some(dev_idx) = self.selected_tv else {
@@ -692,9 +722,12 @@ impl TxCasterApp {
         };
 
         if self.extracting_mkv_sub {
+            self.pending_resume_after_extract = Some(start_sec);
             self.push_log("Please wait — still extracting MKV subtitle track...".to_string());
             return;
         }
+        self.pending_stream_apply = false;
+        self.pending_resume_after_extract = None;
 
         let active_sub = self.active_prepared_subtitle();
         let bitmap_sub = self.active_bitmap_sub_index();
@@ -934,6 +967,8 @@ impl TxCasterApp {
                     self.current_pos_sec = 0.0;
                     self.extracted_mkv_subtitle = None;
                     self.extracting_mkv_sub = false;
+                    self.pending_stream_apply = false;
+                    self.pending_resume_after_extract = None;
                     self.push_log(info.summary());
                     if !info.embedded_subtitles.is_empty() {
                         let list: Vec<String> = info
@@ -989,12 +1024,15 @@ impl TxCasterApp {
                             ));
                             self.extracted_mkv_subtitle = Some((sub_index, prep));
                             self.sub_error_note = None;
-                            if self.autoplay_pending && self.selected_tv.is_some() {
+                            if let Some(resume_sec) = self.pending_resume_after_extract.take() {
+                                self.cast_to_tv(resume_sec);
+                            } else if self.autoplay_pending && self.selected_tv.is_some() {
                                 self.autoplay_pending = false;
                                 self.cast_to_tv(0.0);
                             }
                         }
                         Err(e) => {
+                            self.pending_resume_after_extract = None;
                             self.sub_error_note = Some(e.clone());
                             self.push_log(format!("MKV subtitle extraction failed: {e}"));
                         }
@@ -1289,7 +1327,11 @@ impl TxCasterApp {
         let p = self.palette;
         let mut open = self.show_sub_style_modal;
         let mut close_clicked = false;
+        let mut apply_resume_clicked = false;
+        let mut enable_burn_in_clicked = false;
         let mut changed = false;
+        let active_playback = self.is_playback_active();
+        let pos_label = format_hms(self.current_pos_sec.max(0.0));
 
         egui::Window::new(s.sub_style_title)
             .open(&mut open)
@@ -1579,7 +1621,45 @@ impl TxCasterApp {
                         changed = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(RichText::new(s.sub_style_done).strong()).clicked() {
+                        if active_playback {
+                            let primary_lbl = if self.prefs.burn_in {
+                                format!("{} ({pos_label})", s.sub_style_apply_resume)
+                            } else {
+                                format!("{} ({pos_label})", s.sub_style_enable_burn_in_resume)
+                            };
+                            let primary_btn = egui::Button::new(
+                                RichText::new(primary_lbl).strong().color(p.on_accent()),
+                            )
+                            .fill(p.accent)
+                            .stroke(Stroke::new(1.0, p.accent))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add(primary_btn).clicked() {
+                                if !self.prefs.burn_in {
+                                    enable_burn_in_clicked = true;
+                                }
+                                apply_resume_clicked = true;
+                                close_clicked = true;
+                            }
+                            if ui.button(s.sub_style_save_only).clicked() {
+                                close_clicked = true;
+                            }
+                        } else if !self.prefs.burn_in {
+                            let enable_btn = egui::Button::new(
+                                RichText::new(s.sub_style_enable_burn_in_save)
+                                    .strong()
+                                    .color(p.on_accent()),
+                            )
+                            .fill(p.accent)
+                            .stroke(Stroke::new(1.0, p.accent))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add(enable_btn).clicked() {
+                                enable_burn_in_clicked = true;
+                                close_clicked = true;
+                            }
+                            if ui.button(s.sub_style_done).clicked() {
+                                close_clicked = true;
+                            }
+                        } else if ui.button(RichText::new(s.sub_style_done).strong()).clicked() {
                             close_clicked = true;
                         }
                     });
@@ -1587,8 +1667,18 @@ impl TxCasterApp {
             });
 
         self.show_sub_style_modal = open && !close_clicked;
+        if enable_burn_in_clicked {
+            self.prefs.burn_in = true;
+            changed = true;
+        }
         if changed {
             self.save_prefs();
+            if active_playback && !apply_resume_clicked {
+                self.pending_stream_apply = true;
+            }
+        }
+        if apply_resume_clicked {
+            self.apply_and_resume();
         }
     }
 
@@ -1824,6 +1914,8 @@ impl eframe::App for TxCasterApp {
                             srv.kill_all_ffmpeg();
                         }
                         self.playback_state = "STOPPED".to_string();
+                        self.pending_stream_apply = false;
+                        self.pending_resume_after_extract = None;
                         self.send_simple_cmd("Stop", |c| c.stop());
                     }
                     if icons::icon_button(ui, Icon::Forward, s.tip_fwd, 32.0, p.text, p.surface, p.hover, p.border).clicked() {
@@ -2055,8 +2147,11 @@ impl eframe::App for TxCasterApp {
                     }
 
                     ui.add_space(6.0);
+                    let has_active_sub = self.sub_selection != SubSelection::None;
+                    let is_bitmap_sub = self.active_bitmap_sub_index().is_some();
+
+                    // Subtitle Row 1: Unified MKV / .srt Track Selector + Browse / Clear
                     ui.horizontal(|ui| {
-                        let has_active_sub = self.sub_selection != SubSelection::None;
                         let (ic_r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
                         icons::draw(
                             ui.painter(),
@@ -2093,9 +2188,10 @@ impl eframe::App for TxCasterApp {
                         };
 
                         let mut new_sel = self.sub_selection;
+                        let right_reserve = if has_active_sub { 166.0 } else { 104.0 };
                         egui::ComboBox::from_id_salt("sub_selector")
                             .selected_text(selected_sub_text)
-                            .width((ui.available_width() - 280.0).max(190.0))
+                            .width((ui.available_width() - right_reserve).max(200.0))
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut new_sel, SubSelection::None, s.subs_off);
                                 if let Some(lbl) = &ext_label {
@@ -2107,23 +2203,9 @@ impl eframe::App for TxCasterApp {
                             });
                         if new_sel != self.sub_selection {
                             self.select_subtitle(new_sel);
-                        }
-
-                        if self.extracting_mkv_sub {
-                            ui.spinner();
-                            ui.label(RichText::new(s.subs_extracting).small().color(p.muted));
-                        } else if self.active_bitmap_sub_index().is_some() {
-                            Self::pill(ui, s.subs_bitmap_badge, p.gold, p.gold_bg, p.gold_border);
-                        } else if let Some(prep) = self.active_prepared_subtitle() {
-                            Self::pill(
-                                ui,
-                                &format!("{} -> UTF-8", prep.detected_encoding),
-                                p.accent,
-                                p.accent_subtle,
-                                p.selected_border,
-                            );
-                        } else if let Some(err) = &self.sub_error_note {
-                            ui.label(RichText::new(err).small().color(p.danger));
+                            if self.is_playback_active() {
+                                self.pending_stream_apply = true;
+                            }
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2141,9 +2223,83 @@ impl eframe::App for TxCasterApp {
                             if has_active_sub && ui.button(s.clear_subs).clicked() {
                                 self.sub_selection = SubSelection::None;
                                 self.extracting_mkv_sub = false;
+                                if self.is_playback_active() {
+                                    self.pending_stream_apply = true;
+                                }
                                 self.push_log(s.log_subs_removed.to_string());
                             }
                         });
+                    });
+
+                    // Subtitle Row 2: Track encoding/status + Active Style pill + Style button + Apply & Resume
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(21.0);
+                        if self.extracting_mkv_sub {
+                            ui.spinner();
+                            ui.label(RichText::new(s.subs_extracting).small().color(p.muted));
+                        } else if is_bitmap_sub {
+                            Self::pill(ui, s.subs_bitmap_badge, p.gold, p.gold_bg, p.gold_border);
+                        } else if let Some(prep) = self.active_prepared_subtitle() {
+                            Self::pill(
+                                ui,
+                                &format!("{} -> UTF-8", prep.detected_encoding),
+                                p.accent,
+                                p.accent_subtle,
+                                p.selected_border,
+                            );
+                        } else if let Some(err) = &self.sub_error_note {
+                            ui.label(RichText::new(err).small().color(p.danger));
+                        }
+
+                        if is_bitmap_sub {
+                            Self::pill(ui, s.sub_style_bitmap_locked, p.muted, p.surface, p.border);
+                        } else if self.prefs.burn_in {
+                            let badge = format!(
+                                "{}: {}",
+                                s.burn_in_badge,
+                                self.prefs.subtitle_style.summary_badge()
+                            );
+                            Self::pill(ui, &badge, p.accent, p.accent_subtle, p.selected_border);
+                        } else {
+                            Self::pill(ui, s.sub_style_tv_default, p.muted, p.surface, p.border);
+                        }
+
+                        let mut trigger_resume = false;
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let style_resp = ui.add_enabled(!is_bitmap_sub, egui::Button::new(s.sub_style_btn));
+                            if style_resp
+                                .on_hover_text(if is_bitmap_sub {
+                                    s.sub_style_tip_bitmap
+                                } else {
+                                    s.sub_style_tip_tv_mode
+                                })
+                                .on_disabled_hover_text(s.sub_style_tip_bitmap)
+                                .clicked()
+                            {
+                                self.show_sub_style_modal = true;
+                            }
+
+                            if self.pending_stream_apply && self.is_playback_active() {
+                                let lbl = format!(
+                                    "{} ({})",
+                                    s.sub_style_apply_resume,
+                                    format_hms(self.current_pos_sec.max(0.0))
+                                );
+                                let resume_btn = egui::Button::new(
+                                    RichText::new(lbl).strong().size(11.5).color(p.on_accent()),
+                                )
+                                .fill(p.accent)
+                                .stroke(Stroke::new(1.0, p.accent))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui.add(resume_btn).clicked() {
+                                    trigger_resume = true;
+                                }
+                            }
+                        });
+                        if trigger_resume {
+                            self.apply_and_resume();
+                        }
                     });
                 });
 
@@ -2171,23 +2327,9 @@ impl eframe::App for TxCasterApp {
                     ui.add_space(4.0);
 
                     let mut changed = false;
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut self.prefs.burn_in, s.burn_in_label).changed() {
-                            changed = true;
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button(s.sub_style_btn).clicked() {
-                                self.show_sub_style_modal = true;
-                            }
-                            let style_badge = self.prefs.subtitle_style.summary_badge();
-                            let (fg, bg, bd) = if self.prefs.burn_in {
-                                (p.accent, p.accent_subtle, p.selected_border)
-                            } else {
-                                (p.muted, p.surface, p.border)
-                            };
-                            Self::pill(ui, &style_badge, fg, bg, bd);
-                        });
-                    });
+                    if ui.checkbox(&mut self.prefs.burn_in, s.burn_in_label).changed() {
+                        changed = true;
+                    }
                     ui.horizontal(|ui| {
                         if ui.checkbox(&mut self.prefs.force_ffmpeg, s.force_remux_label).changed() {
                             changed = true;
@@ -2228,6 +2370,9 @@ impl eframe::App for TxCasterApp {
                     });
                     if changed {
                         self.save_prefs();
+                        if self.is_playback_active() {
+                            self.pending_stream_apply = true;
+                        }
                     }
                 });
 
