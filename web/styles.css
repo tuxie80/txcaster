@@ -1,6 +1,6 @@
-/* TxPlayer site — Tuxie "spacetime" family aesthetic: near-black #0b1114 canvas,
-   studio teal (#2dd4bf) & Hi-Res gold (#e6b85c) accents, mono uppercase kickers,
-   thin 1px borders, pill tabs, numbered step cards, drifting acoustic dot field. */
+/* TxCaster site — Cinema Amber dark theme: deep OLED charcoal #0f0d0c canvas,
+   warm cinema amber (#f59e0b) & projection gold (#fbbf24) accents, mono uppercase kickers,
+   thin 1px borders, pill tabs, numbered step cards, drifting broadcast dot field. */
 
 @font-face {
   font-family: 'Space Grotesk';
@@ -25,33 +25,33 @@
 }
 
 :root {
-  --bg: #0b1114;
-  --bg-raise: #0e161a;
-  --card: #0f191f;
-  --card-2: #122129;
-  --card-3: #122530;
-  --line: #1a2731;
-  --line-soft: #142029;
-  --text: #d7d8d9;
-  --text-hi: #eef2f6;
-  --muted: #8d97a1;
-  --faint: #5d6770;
-  --accent: #2dd4bf;
-  --accent-75: #2dd4bfbf;
-  --accent-50: #2dd4bf80;
-  --accent-25: #2dd4bf40;
-  --accent-20: #2dd4bf33;
-  --accent-10: #2dd4bf1a;
-  --gold: #2dd4bf;
-  --gold-25: #2dd4bf40;
-  --gold-12: #2dd4bf1a;
-  --blue: #5eead4;
-  --purple: #99f6e4;
-  --yellow: #99f6e4;
-  --teal: #2dd4bf;
-  --pink: #5eead4;
-  --red: #ff6c6c;
-  --ok: #2dd4bf;
+  --bg: #0f0d0c;
+  --bg-raise: #151210;
+  --card: #1a1714;
+  --card-2: #221e1a;
+  --card-3: #29231e;
+  --line: #2d2722;
+  --line-soft: #221d19;
+  --text: #ddd8d1;
+  --text-hi: #f5f1eb;
+  --muted: #9e958a;
+  --faint: #6c645b;
+  --accent: #f59e0b;
+  --accent-75: #f59e0bbf;
+  --accent-50: #f59e0b80;
+  --accent-25: #f59e0b40;
+  --accent-20: #f59e0b33;
+  --accent-10: #f59e0b1a;
+  --gold: #fbbf24;
+  --gold-25: #fbbf2440;
+  --gold-12: #fbbf241a;
+  --blue: #fb923c;
+  --purple: #fcd34d;
+  --yellow: #fde68a;
+  --teal: #f59e0b;
+  --pink: #fb923c;
+  --red: #f46868;
+  --ok: #f59e0b;
   --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --disp: "Space Grotesk", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -125,7 +125,7 @@ h2 .gold, h1 .gold { color: var(--gold); }
   border-bottom: 1px solid transparent;
 }
 .nav.scrolled {
-  background: rgba(11, 17, 20, 0.84);
+  background: rgba(15, 13, 12, 0.86);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   border-bottom-color: var(--line-soft);
@@ -230,7 +230,7 @@ h2 .gold, h1 .gold { color: var(--gold); }
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 0.38rem 0.7rem;
-  background: rgba(15, 25, 31, 0.6);
+  background: rgba(26, 23, 20, 0.65);
 }
 .hero-platforms svg { width: 13px; height: 13px; fill: currentColor; opacity: 0.85; }
 
@@ -249,14 +249,14 @@ h2 .gold, h1 .gold { color: var(--gold); }
 .btn:hover { text-decoration: none; }
 .btn-primary {
   background: var(--accent);
-  color: #051614;
+  color: #140d04;
   border: 1px solid var(--accent);
   font-weight: 600;
 }
 .btn-primary:hover { filter: brightness(1.1); }
 .btn-ghost {
   border: 1px solid var(--line);
-  background: rgba(15, 25, 31, 0.55);
+  background: rgba(26, 23, 20, 0.6);
   color: var(--text);
 }
 .btn-ghost:hover { border-color: var(--accent-50); background: var(--accent-10); color: var(--accent); }
@@ -377,7 +377,7 @@ h2 .gold, h1 .gold { color: var(--gold); }
   border-top: 1px solid var(--line-soft);
   border-bottom: 1px solid var(--line-soft);
   overflow: hidden;
-  background: rgba(14, 22, 26, 0.55);
+  background: rgba(21, 18, 16, 0.62);
   padding: 0.62rem 0;
 }
 .ticker-track {
@@ -399,7 +399,7 @@ h2 .gold, h1 .gold { color: var(--gold); }
 /* ---------- sections ---------- */
 .section { padding: 4.2rem 1.5rem; }
 .section-alt {
-  background: rgba(14, 22, 26, 0.45);
+  background: rgba(21, 18, 16, 0.52);
   border-top: 1px solid var(--line-soft);
   border-bottom: 1px solid var(--line-soft);
 }
@@ -662,7 +662,7 @@ h2 .gold, h1 .gold { color: var(--gold); }
   box-shadow: 0 14px 40px rgba(0, 0, 0, 0.45);
   outline: none;
 }
-.shot-item img { display: block; width: auto; max-width: 100%; height: auto; margin: 0 auto; background: #071014; }
+.shot-item img { display: block; width: auto; max-width: 100%; height: auto; margin: 0 auto; background: #100f0e; }
 .shot-item figcaption { padding: 0.8rem 1.05rem; border-top: 1px solid var(--line-soft); }
 .shot-item figcaption strong { display: block; font-size: 0.94rem; margin-bottom: 0.12rem; color: var(--text-hi); }
 .shot-item figcaption span { font-size: 0.82rem; color: var(--muted); }
@@ -724,7 +724,7 @@ h2 .gold, h1 .gold { color: var(--gold); }
   display: flex;
   align-items: center;
   gap: 0.6rem;
-  background: #0a0f13;
+  background: #12100e;
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 0.55rem 0.55rem 0.55rem 0.85rem;
@@ -771,7 +771,7 @@ h2 .gold, h1 .gold { color: var(--gold); }
 .footer {
   border-top: 1px solid var(--line-soft);
   padding: 2.4rem 1.5rem;
-  background: rgba(14, 22, 26, 0.55);
+  background: rgba(21, 18, 16, 0.62);
 }
 .footer-inner {
   max-width: var(--maxw);

@@ -150,14 +150,14 @@
     var mouse = { x: -1e4, y: -1e4 };
 
     var GLYPH_DEFS = [
-      { kind: 'cast', fx: 0.84, fy: 0.25, size: 390, tint: '45, 212, 191', alpha: 0.30, amp: 22, period: 64000, phase: 0.0 },
-      { kind: 'play', fx: 0.10, fy: 0.54, size: 250, tint: '94, 234, 212', alpha: 0.20, amp: 26, period: 76000, phase: 2.1 },
-      { kind: 'subs', fx: 0.74, fy: 0.82, size: 310, tint: '45, 212, 191', alpha: 0.17, amp: 24, period: 72000, phase: 4.0 },
-      { kind: 'wave', fx: 0.28, fy: 0.30, size: 210, tint: '94, 234, 212', alpha: 0.15, amp: 18, period: 86000, phase: 1.4 }
+      { kind: 'cast', fx: 0.84, fy: 0.25, size: 390, tint: '245, 158, 11', alpha: 0.30, amp: 22, period: 64000, phase: 0.0 },
+      { kind: 'play', fx: 0.10, fy: 0.54, size: 250, tint: '251, 191, 36', alpha: 0.20, amp: 26, period: 76000, phase: 2.1 },
+      { kind: 'subs', fx: 0.74, fy: 0.82, size: 310, tint: '245, 158, 11', alpha: 0.17, amp: 24, period: 72000, phase: 4.0 },
+      { kind: 'wave', fx: 0.28, fy: 0.30, size: 210, tint: '251, 146, 60', alpha: 0.15, amp: 18, period: 86000, phase: 1.4 }
     ];
     var GLYPH_DEFS_SM = [
-      { kind: 'cast', fx: 0.82, fy: 0.20, size: 240, tint: '45, 212, 191', alpha: 0.26, amp: 14, period: 64000, phase: 0.0 },
-      { kind: 'play', fx: 0.14, fy: 0.74, size: 180, tint: '94, 234, 212', alpha: 0.18, amp: 16, period: 76000, phase: 2.1 }
+      { kind: 'cast', fx: 0.82, fy: 0.20, size: 240, tint: '245, 158, 11', alpha: 0.26, amp: 14, period: 64000, phase: 0.0 },
+      { kind: 'play', fx: 0.14, fy: 0.74, size: 180, tint: '251, 191, 36', alpha: 0.18, amp: 16, period: 76000, phase: 2.1 }
     ];
 
     function sampleCastGlyph(kind, size) {

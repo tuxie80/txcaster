@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeId {
     #[default]
+    CinemaAmber,
     ObsidianStudio,
     StudioReference,
     TokyoNight,
@@ -17,6 +18,7 @@ pub enum ThemeId {
 
 impl ThemeId {
     pub const ALL: &'static [ThemeId] = &[
+        ThemeId::CinemaAmber,
         ThemeId::ObsidianStudio,
         ThemeId::StudioReference,
         ThemeId::TokyoNight,
@@ -30,6 +32,7 @@ impl ThemeId {
 
     pub fn from_cli(name: &str) -> Option<Self> {
         match name.trim().to_lowercase().replace(['_', ' '], "-").as_str() {
+            "cinema" | "cinema-amber" | "amber" => Some(Self::CinemaAmber),
             "obsidian" | "obsidian-studio" => Some(Self::ObsidianStudio),
             "studio" | "studio-reference" => Some(Self::StudioReference),
             "tokyo" | "tokyo-night" => Some(Self::TokyoNight),
@@ -45,6 +48,7 @@ impl ThemeId {
 
     pub fn name(self) -> &'static str {
         match self {
+            ThemeId::CinemaAmber => "Cinema Amber",
             ThemeId::ObsidianStudio => "Obsidian Studio",
             ThemeId::StudioReference => "Studio Reference",
             ThemeId::TokyoNight => "Tokyo Night",
@@ -59,6 +63,29 @@ impl ThemeId {
 
     pub fn palette(self) -> Palette {
         match self {
+            ThemeId::CinemaAmber => Palette {
+                is_light: false,
+                background: Color32::from_rgb(16, 15, 14),
+                panel: Color32::from_rgb(24, 22, 20),
+                surface: Color32::from_rgb(33, 30, 27),
+                surface_elevated: Color32::from_rgb(43, 39, 35),
+                hover: Color32::from_rgb(41, 37, 33),
+                selected: Color32::from_rgb(56, 40, 20),
+                selected_border: Color32::from_rgb(245, 158, 11),
+                border: Color32::from_rgb(46, 42, 38),
+                border_strong: Color32::from_rgb(72, 65, 58),
+                text: Color32::from_rgb(245, 241, 235),
+                text_secondary: Color32::from_rgb(204, 196, 186),
+                muted: Color32::from_rgb(148, 139, 128),
+                accent: Color32::from_rgb(245, 158, 11),
+                accent_secondary: Color32::from_rgb(251, 146, 60),
+                accent_subtle: Color32::from_rgb(52, 36, 16),
+                gold: Color32::from_rgb(253, 212, 112),
+                gold_bg: Color32::from_rgb(54, 43, 20),
+                gold_border: Color32::from_rgb(140, 108, 42),
+                danger: Color32::from_rgb(244, 104, 104),
+                danger_bg: Color32::from_rgb(62, 27, 29),
+            },
             ThemeId::ObsidianStudio => Palette {
                 is_light: false,
                 background: Color32::from_rgb(14, 16, 17),

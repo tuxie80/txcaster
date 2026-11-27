@@ -6,7 +6,7 @@
 
 **Fast, 100% free native Rust DLNA / UPnP Smart TV video &amp; subtitle caster — drop any 4K movie and play instantly on your TV.**
 
-[![Version](https://img.shields.io/badge/version-1.1.0-2dd4bf)](https://github.com/tuxie80/txcaster/releases/latest) [![License](https://img.shields.io/badge/license-MIT-0f8c7d)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Languages](https://img.shields.io/badge/i18n-EN%20%C2%B7%20CS%20%C2%B7%20DE-2aa198)](#highlights) [![Built with Gemini 4 Neon](https://img.shields.io/badge/Built%20with-Gemini%204%20Neon-4285F4?logo=googlegemini&logoColor=white)](https://gemini.google.com/)
+[![Version](https://img.shields.io/badge/version-1.1.0-f59e0b)](https://github.com/tuxie80/txcaster/releases/latest) [![License](https://img.shields.io/badge/license-MIT-b45309)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Languages](https://img.shields.io/badge/i18n-EN%20%C2%B7%20CS%20%C2%B7%20DE-d97706)](#highlights) [![Built with Gemini 4 Neon](https://img.shields.io/badge/Built%20with-Gemini%204%20Neon-4285F4?logo=googlegemini&logoColor=white)](https://gemini.google.com/)
 
 **[Website (tuxie.eu/txcaster)](https://tuxie.eu/txcaster)** · **[Download Releases](https://github.com/tuxie80/txcaster/releases/latest)** · **[Sibling: TxPlayer](https://github.com/tuxie80/txplayer)**
 
@@ -16,12 +16,12 @@
 
 <table>
   <tr>
-    <th align="center" width="50%">Obsidian Studio (Default Dark)</th>
-    <th align="center" width="50%">Solarized Light &amp; Multi-Language (EN · CS · DE)</th>
+    <th align="center" width="50%">Cinema Amber (Default Dark)</th>
+    <th align="center" width="50%">Catppuccin Mocha &amp; Multi-Language (EN · CS · DE)</th>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="docs/screenshots/txcaster-obsidian.jpg" alt="TxCaster Obsidian Studio Theme" /></td>
-    <td align="center" valign="middle"><img src="docs/screenshots/txcaster-solarized-light.jpg" alt="TxCaster Solarized Light Theme" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/txcaster-cinema-amber.jpg" alt="TxCaster Cinema Amber Theme" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/txcaster-catppuccin-mocha.jpg" alt="TxCaster Catppuccin Mocha Theme" /></td>
   </tr>
 </table>
 
@@ -79,9 +79,9 @@ TxCaster is engineered to leave no clutter behind on your system:
 - **Configurable RAM Cache (16–256 MB):** Byte-accurate read-ahead buffer (`16` / `32` / `64` / `128` / `256 MB`, default `64 MB`) protects playback against Wi-Fi dips or disk spikes, with clean HTTP/1.1 chunked EOF (`0\r\n\r\n`) and instant FFmpeg cleanup on Stop.
 - **Full Transport Deck & Live Stream Telemetry HUD:** Play, Pause, Stop, ±30s skip, clickable remaining/elapsed time toggle, interactive hover-preview scrubber (with automatic FFmpeg `-ss` server-side seek and PTS-synced burned subtitles), plus a real-time monospace HUD showing live **Video bitrate (`Mb/s`)**, **Audio bitrate (`kb/s`)**, **Subtitle rate/mode**, and **RAM Cache fill `%`**.
 
-### Borderless Studio Design, 9 Themes & 3 Languages
+### Borderless Studio Design, 10 Themes & 3 Languages
 - **Borderless Studio Window:** Frameless window with TxPlayer-style traffic-light controls (Close / Minimize / Maximize), full titlebar drag zone, native cross-platform Drag & Drop, and a collapsible Event Log.
-- **9 Built-In Themes** (shared with [TxPlayer](https://github.com/tuxie80/txplayer)): Obsidian Studio, Studio Reference, Tokyo Night, Tokyo Night Storm, Solarized Dark, Solarized Light, Nord, Catppuccin Mocha, and Gruvbox Dark.
+- **10 Built-In Themes:** **Cinema Amber (Default Dark)**, Obsidian Studio, Studio Reference, Tokyo Night, Tokyo Night Storm, Solarized Dark, Solarized Light, Nord, Catppuccin Mocha, and Gruvbox Dark.
 - **Multilingual UI:** Instant live switcher between **English (`EN`)**, **Čeština (`CS`)**, and **Deutsch (`DE`)**.
 - **100% Free, Native & Local:** Pure Rust (`eframe`/`egui 0.37`), zero Python, zero Electron, zero cloud, zero telemetry.
 
@@ -113,6 +113,6 @@ GitHub Actions (`.github/workflows/release.yml`) **never runs on regular commits
 
 ## More Themes
 
-| Tokyo Night | Nord |
+| Tokyo Night (DE) | Solarized Light |
 | :---: | :---: |
-| ![Tokyo Night](docs/screenshots/txcaster-tokyo-night.jpg) | ![Nord](docs/screenshots/txcaster-nord.jpg) |
+| ![Tokyo Night](docs/screenshots/txcaster-tokyo-night.jpg) | ![Solarized Light](docs/screenshots/txcaster-solarized-light.jpg) |

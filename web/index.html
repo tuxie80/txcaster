@@ -5,11 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>TxCaster — Fast Native Rust DLNA / UPnP Smart TV Caster</title>
 <link rel="icon" type="image/png" href="favicon.png">
-<meta name="description" content="TxCaster v1.1.0 — fast, 100% free native Rust DLNA/UPnP Smart TV video &amp; subtitle caster for Windows, macOS, and Linux. 4K stream copy, GPU-accelerated subtitle &amp; PGS burn-in, multi-audio selector, custom TTF/OTF subtitle styling, RAM read-ahead cache, live telemetry HUD, 9 studio themes, EN/CS/DE.">
+<meta name="description" content="TxCaster v1.1.0 — fast, 100% free portable native Rust DLNA/UPnP Smart TV video &amp; subtitle caster for Windows, macOS, and Linux. 4K stream copy, GPU-accelerated subtitle &amp; PGS burn-in, multi-audio selector, custom TTF/OTF subtitle styling, RAM read-ahead cache, live telemetry HUD, Cinema Amber dark theme (10 themes), EN/CS/DE.">
 <link rel="preload" href="fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="styles.css?v=3">
+<link rel="stylesheet" href="styles.css?v=4">
 </head>
 <body>
 
@@ -88,12 +88,12 @@
       <div><dt>4K Copy</dt><dd>DTS / TrueHD → AC3 / AAC</dd></div>
       <div><dt>PGS &amp; SRT</dt><dd>Custom TTF/OTF Burn-in</dd></div>
       <div><dt>256 MB</dt><dd>Read-Ahead RAM Cache</dd></div>
-      <div><dt>9 themes</dt><dd>EN · CS · DE · 0 cloud</dd></div>
+      <div><dt>10 themes</dt><dd>Cinema Amber · EN / CS / DE</dd></div>
     </dl>
 
-    <figure class="hero-shot reveal" data-lightbox="img/txcaster-obsidian.jpg?v=111" tabindex="0">
-      <img src="img/txcaster-obsidian.jpg?v=111" width="860" height="835" alt="TxCaster v1.1.0 — Obsidian Studio Theme casting 4K UHD 60fps video with NVENC GPU, UTF-8 subtitle styling, 64 MB RAM cache, and live stream telemetry">
-      <figcaption>TxCaster v1.1.0 — Borderless Obsidian Studio theme casting 4K UHD (3840×2160) with auto-converted Windows-1250 → UTF-8 subtitles, NVENC GPU burn-in, 64&nbsp;MB RAM cache, and live bitrate/buffer telemetry HUD. Click to zoom.</figcaption>
+    <figure class="hero-shot reveal" data-lightbox="img/txcaster-cinema-amber.jpg?v=112" tabindex="0">
+      <img src="img/txcaster-cinema-amber.jpg?v=112" width="860" height="835" alt="TxCaster v1.1.0 — Cinema Amber default dark theme casting 4K UHD 60fps video with NVENC GPU, UTF-8 subtitle styling, 64 MB RAM cache, and live stream telemetry">
+      <figcaption>TxCaster v1.1.0 — Default Cinema Amber dark theme casting 4K UHD (3840×2160) with auto-converted Windows-1250 → UTF-8 subtitles, NVENC GPU burn-in, 64&nbsp;MB RAM cache, and live bitrate/buffer telemetry HUD. Click to zoom.</figcaption>
     </figure>
   </div>
 </section>
@@ -101,8 +101,8 @@
 <!-- ================= TICKER ================= -->
 <div class="ticker" aria-hidden="true">
   <div class="ticker-track">
-    <span>Samsung Tizen</span><span>LG webOS</span><span>Sony Bravia</span><span>NVENC · QSV · AMF · VideoToolbox</span><span>4K HEVC -c:v copy</span><span>Multi-Audio Track Selector</span><span>DTS / TrueHD → AC3 5.1</span><span>MKV &amp; Blu-ray PGS Subtitles</span><span>Custom TTF/OTF Subtitle Studio</span><span>16–256 MB RAM Cache</span><span>Live Stream Telemetry HUD</span><span>Saved Home TVs</span><span>9 Studio Themes · EN / CS / DE</span>
-    <span>Samsung Tizen</span><span>LG webOS</span><span>Sony Bravia</span><span>NVENC · QSV · AMF · VideoToolbox</span><span>4K HEVC -c:v copy</span><span>Multi-Audio Track Selector</span><span>DTS / TrueHD → AC3 5.1</span><span>MKV &amp; Blu-ray PGS Subtitles</span><span>Custom TTF/OTF Subtitle Studio</span><span>16–256 MB RAM Cache</span><span>Live Stream Telemetry HUD</span><span>Saved Home TVs</span><span>9 Studio Themes · EN / CS / DE</span>
+    <span>Samsung Tizen</span><span>LG webOS</span><span>Sony Bravia</span><span>NVENC · QSV · AMF · VideoToolbox</span><span>4K HEVC -c:v copy</span><span>Multi-Audio Track Selector</span><span>DTS / TrueHD → AC3 5.1</span><span>MKV &amp; Blu-ray PGS Subtitles</span><span>Custom TTF/OTF Subtitle Studio</span><span>16–256 MB RAM Cache</span><span>Live Stream Telemetry HUD</span><span>Saved Home TVs</span><span>10 Studio Themes · Cinema Amber</span>
+    <span>Samsung Tizen</span><span>LG webOS</span><span>Sony Bravia</span><span>NVENC · QSV · AMF · VideoToolbox</span><span>4K HEVC -c:v copy</span><span>Multi-Audio Track Selector</span><span>DTS / TrueHD → AC3 5.1</span><span>MKV &amp; Blu-ray PGS Subtitles</span><span>Custom TTF/OTF Subtitle Studio</span><span>16–256 MB RAM Cache</span><span>Live Stream Telemetry HUD</span><span>Saved Home TVs</span><span>10 Studio Themes · Cinema Amber</span>
   </div>
 </div>
 
@@ -164,41 +164,41 @@
 <section class="section section-alt" id="screenshots">
   <div class="section-inner">
     <p class="kicker reveal">Real screenshots</p>
-    <h2 class="reveal">Borderless studio UI. <span class="acc">9 themes &amp; 3 languages.</span></h2>
+    <h2 class="reveal">Borderless studio UI. <span class="acc">10 themes &amp; 3 languages.</span></h2>
 
     <div class="tabs reveal" id="shotTabs">
       <div class="tab-bar" role="tablist" aria-label="Theme screenshots">
-        <button class="tab-btn" type="button" role="tab" id="sh-obsidian" aria-controls="shpane-obsidian" aria-selected="true">Obsidian Studio (EN)</button>
-        <button class="tab-btn" type="button" role="tab" id="sh-light" aria-controls="shpane-light" aria-selected="false" tabindex="-1">Solarized Light (CS)</button>
+        <button class="tab-btn" type="button" role="tab" id="sh-amber" aria-controls="shpane-amber" aria-selected="true">Cinema Amber (EN)</button>
+        <button class="tab-btn" type="button" role="tab" id="sh-catppuccin" aria-controls="shpane-catppuccin" aria-selected="false" tabindex="-1">Catppuccin Mocha (CS)</button>
         <button class="tab-btn" type="button" role="tab" id="sh-tokyo" aria-controls="shpane-tokyo" aria-selected="false" tabindex="-1">Tokyo Night (DE)</button>
-        <button class="tab-btn" type="button" role="tab" id="sh-nord" aria-controls="shpane-nord" aria-selected="false" tabindex="-1">Nord</button>
+        <button class="tab-btn" type="button" role="tab" id="sh-light" aria-controls="shpane-light" aria-selected="false" tabindex="-1">Solarized Light</button>
       </div>
 
-      <div class="tab-pane shot-pane" role="tabpanel" id="shpane-obsidian" aria-labelledby="sh-obsidian">
-        <figure class="shot-item" data-lightbox="img/txcaster-obsidian.jpg?v=111" tabindex="0">
-          <img src="img/txcaster-obsidian.jpg?v=111" width="860" height="835" alt="TxCaster — Obsidian Studio (English)">
-          <figcaption><strong>Obsidian Studio · English</strong><span>Default velvet charcoal palette with studio teal accents, multi-audio &amp; subtitle pickers, NVENC GPU badge &amp; live telemetry HUD.</span></figcaption>
+      <div class="tab-pane shot-pane" role="tabpanel" id="shpane-amber" aria-labelledby="sh-amber">
+        <figure class="shot-item" data-lightbox="img/txcaster-cinema-amber.jpg?v=112" tabindex="0">
+          <img src="img/txcaster-cinema-amber.jpg?v=112" width="860" height="835" alt="TxCaster — Cinema Amber (English, Default Dark)">
+          <figcaption><strong>Cinema Amber · English (Default)</strong><span>Deep OLED cinema charcoal with warm amber accents, NVENC GPU badge, subtitle style studio &amp; live telemetry HUD.</span></figcaption>
         </figure>
       </div>
 
-      <div class="tab-pane shot-pane" role="tabpanel" id="shpane-light" aria-labelledby="sh-light" hidden>
-        <figure class="shot-item" data-lightbox="img/txcaster-solarized-light.jpg?v=111" tabindex="0">
-          <img src="img/txcaster-solarized-light.jpg?v=111" width="860" height="835" alt="TxCaster — Solarized Light (Czech)">
-          <figcaption><strong>Solarized Light · Čeština</strong><span>High-legibility daytime parchment theme with native Czech localization and full transport telemetry.</span></figcaption>
+      <div class="tab-pane shot-pane" role="tabpanel" id="shpane-catppuccin" aria-labelledby="sh-catppuccin" hidden>
+        <figure class="shot-item" data-lightbox="img/txcaster-catppuccin-mocha.jpg?v=112" tabindex="0">
+          <img src="img/txcaster-catppuccin-mocha.jpg?v=112" width="860" height="835" alt="TxCaster — Catppuccin Mocha (Czech)">
+          <figcaption><strong>Catppuccin Mocha · Čeština</strong><span>Velvet twilight slate &amp; soft mauve accents with native Czech localization and full transport telemetry.</span></figcaption>
         </figure>
       </div>
 
       <div class="tab-pane shot-pane" role="tabpanel" id="shpane-tokyo" aria-labelledby="sh-tokyo" hidden>
-        <figure class="shot-item" data-lightbox="img/txcaster-tokyo-night.jpg?v=111" tabindex="0">
-          <img src="img/txcaster-tokyo-night.jpg?v=111" width="860" height="835" alt="TxCaster — Tokyo Night (Deutsch)">
+        <figure class="shot-item" data-lightbox="img/txcaster-tokyo-night.jpg?v=112" tabindex="0">
+          <img src="img/txcaster-tokyo-night.jpg?v=112" width="860" height="835" alt="TxCaster — Tokyo Night (Deutsch)">
           <figcaption><strong>Tokyo Night · Deutsch</strong><span>Deep midnight indigo &amp; sapphire accents with native German UI and borderless traffic-light controls.</span></figcaption>
         </figure>
       </div>
 
-      <div class="tab-pane shot-pane" role="tabpanel" id="shpane-nord" aria-labelledby="sh-nord" hidden>
-        <figure class="shot-item" data-lightbox="img/txcaster-nord.jpg?v=111" tabindex="0">
-          <img src="img/txcaster-nord.jpg?v=111" width="860" height="835" alt="TxCaster — Nord Theme">
-          <figcaption><strong>Nord</strong><span>Arctic polar night &amp; frost across cards, track selectors, scrubber, and telemetry pills.</span></figcaption>
+      <div class="tab-pane shot-pane" role="tabpanel" id="shpane-light" aria-labelledby="sh-light" hidden>
+        <figure class="shot-item" data-lightbox="img/txcaster-solarized-light.jpg?v=112" tabindex="0">
+          <img src="img/txcaster-solarized-light.jpg?v=112" width="860" height="835" alt="TxCaster — Solarized Light">
+          <figcaption><strong>Solarized Light</strong><span>High-legibility daytime parchment theme for bright living rooms.</span></figcaption>
         </figure>
       </div>
     </div>
@@ -280,7 +280,7 @@
         <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span><h3>Borderless Studio &amp; i18n</h3></div>
         <ul class="dots">
           <li>Frameless window with TxPlayer traffic-light controls &amp; collapsible log</li>
-          <li>9 themes: Obsidian, Studio, Tokyo Night, Solarized, Nord, Catppuccin, Gruvbox</li>
+          <li>10 themes: Cinema Amber, Catppuccin, Tokyo Night, Nord, Gruvbox, Solarized, Obsidian</li>
           <li>Instant live switcher: <strong>English · Čeština · Deutsch</strong> (<code>eframe 0.37</code>)</li>
         </ul>
       </article>
@@ -345,6 +345,6 @@
   <button class="lb-next" id="lbNext" aria-label="Next">›</button>
 </div>
 
-<script src="app.js?v=1"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>

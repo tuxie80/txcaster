@@ -31,7 +31,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            theme: ThemeId::ObsidianStudio,
+            theme: ThemeId::CinemaAmber,
             lang: Lang::detect_system(),
             audio_target: AudioTarget::Ac3,
             container_format: ContainerFormat::Matroska,
