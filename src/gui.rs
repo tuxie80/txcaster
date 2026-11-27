@@ -18,9 +18,10 @@ use crate::dlna::{
     DLNAController, TVDevice, build_didl_lite, discover_dlna_tvs, probe_tv_by_ip,
 };
 use crate::ffmpeg::{
-    AudioTarget, ContainerFormat, EmbeddedSubtitle, MediaInfo, StreamSession, detect_os_and_arch,
-    download_and_install_ffmpeg, extract_embedded_subtitle_to_srt, find_ffmpeg_binaries,
-    get_ffmpeg_download_plans, get_ffmpeg_install_dir, probe_media,
+    AudioTarget, ContainerFormat, EmbeddedSubtitle, MediaInfo, StreamSession, SubtitleBgStyle,
+    SubtitleStyle, detect_os_and_arch, download_and_install_ffmpeg,
+    extract_embedded_subtitle_to_srt, find_ffmpeg_binaries, get_ffmpeg_download_plans,
+    get_ffmpeg_install_dir, probe_media, read_ttf_family_name,
 };
 use crate::http_server::{DEFAULT_HTTP_PORT, DLNAHTTPServer};
 use crate::i18n::{self, Lang};
@@ -112,6 +113,7 @@ pub struct TxCasterApp {
     ffmpeg_bin: Option<PathBuf>,
     ffprobe_bin: Option<PathBuf>,
     ffmpeg_modal: FfmpegModal,
+    show_sub_style_modal: bool,
 
     devices: Vec<TVDevice>,
     selected_tv: Option<usize>,
@@ -198,6 +200,7 @@ impl TxCasterApp {
             ffmpeg_bin,
             ffprobe_bin,
             ffmpeg_modal: FfmpegModal::None,
+            show_sub_style_modal: false,
             devices: Vec::new(),
             selected_tv: None,
             discovering: false,
@@ -312,6 +315,7 @@ impl TxCasterApp {
                     title: "České titulky".into(),
                     is_default: true,
                     is_forced: false,
+                    is_sdh: false,
                     is_text: true,
                 },
                 EmbeddedSubtitle {
@@ -321,6 +325,7 @@ impl TxCasterApp {
                     title: "English SDH".into(),
                     is_default: false,
                     is_forced: false,
+                    is_sdh: true,
                     is_text: true,
                 },
             ],
@@ -599,22 +604,37 @@ impl TxCasterApp {
             Lang::De => &["deu", "ger", "de"],
             Lang::En => &["eng", "en"],
         };
-        // 1) Text subtitle matching UI language (non-forced preferred first)
-        if let Some((i, _)) = subs.iter().enumerate().find(|(_, s)| {
-            s.is_text && !s.is_forced && preferred_langs.iter().any(|l| s.language.eq_ignore_ascii_case(l))
-        }) {
+        let lang_match = |s: &EmbeddedSubtitle| {
+            preferred_langs
+                .iter()
+                .any(|l| s.language.eq_ignore_ascii_case(l))
+        };
+        // 1) Text subtitle matching UI language: clean normal first, then SDH, then forced
+        if let Some((i, _)) = subs
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.is_text && !s.is_forced && !s.is_sdh && lang_match(s))
+        {
             return Some(i);
         }
-        if let Some((i, _)) = subs.iter().enumerate().find(|(_, s)| {
-            s.is_text && preferred_langs.iter().any(|l| s.language.eq_ignore_ascii_case(l))
-        }) {
+        if let Some((i, _)) = subs
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.is_text && !s.is_forced && lang_match(s))
+        {
+            return Some(i);
+        }
+        if let Some((i, _)) = subs.iter().enumerate().find(|(_, s)| s.is_text && lang_match(s)) {
             return Some(i);
         }
         // 2) Default text subtitle
         if let Some((i, _)) = subs.iter().enumerate().find(|(_, s)| s.is_text && s.is_default) {
             return Some(i);
         }
-        // 3) First text subtitle
+        // 3) First non-forced text subtitle, then any text subtitle
+        if let Some((i, _)) = subs.iter().enumerate().find(|(_, s)| s.is_text && !s.is_forced) {
+            return Some(i);
+        }
         subs.iter().enumerate().find(|(_, s)| s.is_text).map(|(i, _)| i)
     }
 
@@ -685,6 +705,7 @@ impl TxCasterApp {
             subtitle: active_sub,
             embedded_bitmap_sub: bitmap_sub,
             burn_in: self.prefs.burn_in,
+            subtitle_style: self.prefs.subtitle_style.clone(),
             force_ffmpeg: self.prefs.force_ffmpeg,
             audio_target: self.prefs.audio_target,
             container_format: self.prefs.container_format,
@@ -1257,6 +1278,317 @@ impl TxCasterApp {
                     self.push_log(s.log_ffmpeg_postponed.to_string());
                 }
             }
+        }
+    }
+
+    fn draw_subtitle_style_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_sub_style_modal {
+            return;
+        }
+        let s = i18n::strings(self.prefs.lang);
+        let p = self.palette;
+        let mut open = self.show_sub_style_modal;
+        let mut close_clicked = false;
+        let mut changed = false;
+
+        egui::Window::new(s.sub_style_title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(470.0);
+                ui.set_max_width(470.0);
+
+                // --- 16:9 Live Cinema Preview ---
+                ui.label(RichText::new(s.sub_style_preview).small().strong().color(p.muted));
+                ui.add_space(4.0);
+                let preview_w = ui.available_width();
+                let preview_h = 132.0;
+                let (rect, _) = ui.allocate_exact_size(vec2(preview_w, preview_h), Sense::hover());
+                let painter = ui.painter_at(rect);
+
+                // Dark cinema canvas with subtle letterbox bars
+                painter.rect(
+                    rect,
+                    CornerRadius::same(8),
+                    Color32::from_rgb(18, 22, 30),
+                    Stroke::new(1.0, p.border_strong),
+                    StrokeKind::Inside,
+                );
+                let bar_h = 14.0;
+                painter.rect_filled(
+                    egui::Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + bar_h)),
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(9, 11, 15),
+                );
+                painter.rect_filled(
+                    egui::Rect::from_min_max(pos2(rect.min.x, rect.max.y - bar_h), rect.max),
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(9, 11, 15),
+                );
+                // Top-left subtle font spec tag inside preview
+                painter.text(
+                    pos2(rect.left() + 10.0, rect.top() + bar_h + 10.0),
+                    Align2::LEFT_CENTER,
+                    format!(
+                        "{} · {}pt{}",
+                        self.prefs.subtitle_style.sanitized_font_name(),
+                        self.prefs.subtitle_style.font_size,
+                        if self.prefs.subtitle_style.bold { " · Bold" } else { "" }
+                    ),
+                    FontId::monospace(10.0),
+                    Color32::from_white_alpha(120),
+                );
+
+                // Styled sample subtitle text
+                let st = &self.prefs.subtitle_style;
+                let preview_pt = (st.font_size as f32 * 0.72).clamp(11.0, 28.0);
+                let [r, g, b] = st.color_rgb;
+                let text_col = Color32::from_rgb(r, g, b);
+                let margin_px = ((st.margin_v as f32 / 90.0) * 44.0).clamp(6.0, 46.0);
+                let baseline_y = rect.bottom() - bar_h - margin_px;
+
+                let font_id = FontId::proportional(preview_pt);
+                let galley = painter.layout(
+                    s.sub_style_sample.to_string(),
+                    font_id.clone(),
+                    text_col,
+                    preview_w - 32.0,
+                );
+                let text_size = galley.size();
+                let text_pos = pos2(
+                    rect.center().x - text_size.x * 0.5,
+                    (baseline_y - text_size.y).max(rect.top() + bar_h + 18.0),
+                );
+
+                match st.bg_style {
+                    SubtitleBgStyle::OpaqueBox => {
+                        let pad_x = 8.0 + st.outline as f32 * 2.0;
+                        let pad_y = 3.0 + st.outline as f32 * 1.2;
+                        let box_rect = egui::Rect::from_min_size(
+                            pos2(text_pos.x - pad_x, text_pos.y - pad_y),
+                            vec2(text_size.x + pad_x * 2.0, text_size.y + pad_y * 2.0),
+                        );
+                        painter.rect_filled(box_rect, CornerRadius::same(4), Color32::from_black_alpha(178));
+                    }
+                    SubtitleBgStyle::OutlineShadow => {
+                        let outline_px = (st.outline as f32 * 0.85).clamp(0.0, 3.5);
+                        if outline_px > 0.1 {
+                            let shadow_galley = painter.layout(
+                                s.sub_style_sample.to_string(),
+                                font_id.clone(),
+                                Color32::from_black_alpha(150),
+                                preview_w - 32.0,
+                            );
+                            painter.galley(
+                                pos2(text_pos.x + outline_px + 1.0, text_pos.y + outline_px + 1.0),
+                                shadow_galley,
+                                Color32::BLACK,
+                            );
+                            let outline_galley = painter.layout(
+                                s.sub_style_sample.to_string(),
+                                font_id.clone(),
+                                Color32::BLACK,
+                                preview_w - 32.0,
+                            );
+                            for (dx, dy) in [
+                                (-outline_px, 0.0),
+                                (outline_px, 0.0),
+                                (0.0, -outline_px),
+                                (0.0, outline_px),
+                                (-outline_px, -outline_px),
+                                (outline_px, -outline_px),
+                                (-outline_px, outline_px),
+                                (outline_px, outline_px),
+                            ] {
+                                painter.galley(
+                                    pos2(text_pos.x + dx, text_pos.y + dy),
+                                    outline_galley.clone(),
+                                    Color32::BLACK,
+                                );
+                            }
+                        }
+                    }
+                }
+                painter.galley(text_pos, galley.clone(), text_col);
+                if st.bold {
+                    painter.galley(pos2(text_pos.x + 0.7, text_pos.y), galley, text_col);
+                }
+
+                ui.add_space(10.0);
+
+                // --- Font family + custom .ttf/.otf picker ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(s.sub_style_font).color(p.text_secondary));
+                    let mut chosen_font = self.prefs.subtitle_style.font_name.clone();
+                    egui::ComboBox::from_id_salt("sub_style_font_picker")
+                        .selected_text(&chosen_font)
+                        .width(170.0)
+                        .show_ui(ui, |ui| {
+                            for &fname in SubtitleStyle::PRESET_FONTS {
+                                ui.selectable_value(&mut chosen_font, fname.to_string(), fname);
+                            }
+                        });
+                    if chosen_font != self.prefs.subtitle_style.font_name {
+                        self.prefs.subtitle_style.font_name = chosen_font;
+                        self.prefs.subtitle_style.custom_font_path = None;
+                        changed = true;
+                    }
+
+                    if ui.button(s.sub_style_load_font).clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title(s.pick_font_title)
+                            .add_filter("Font", &["ttf", "otf", "ttc"])
+                            .pick_file()
+                    {
+                        let detected = read_ttf_family_name(&path).unwrap_or_else(|| {
+                            path.file_stem()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned()
+                        });
+                        self.prefs.subtitle_style.font_name = detected.clone();
+                        self.prefs.subtitle_style.custom_font_path = Some(path.clone());
+                        self.push_log(format!("Custom subtitle font loaded: {detected} ({})", path.display()));
+                        changed = true;
+                    }
+                });
+
+                if let Some(fp) = self.prefs.subtitle_style.custom_font_path.clone() {
+                    ui.horizontal(|ui| {
+                        let fname = fp.file_name().unwrap_or_default().to_string_lossy();
+                        Self::pill(ui, &format!("TTF/OTF: {fname}"), p.accent, p.accent_subtle, p.selected_border);
+                        if ui.small_button(s.sub_style_clear_font).clicked() {
+                            self.prefs.subtitle_style.custom_font_path = None;
+                            self.prefs.subtitle_style.font_name = "Arial".to_string();
+                            changed = true;
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+
+                // --- Font size & Bold ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(s.sub_style_size).color(p.text_secondary));
+                    if ui
+                        .add(egui::Slider::new(&mut self.prefs.subtitle_style.font_size, 12..=48).suffix(" pt"))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.add_space(8.0);
+                    if ui.checkbox(&mut self.prefs.subtitle_style.bold, s.sub_style_bold).changed() {
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // --- Text color swatches + custom picker ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(s.sub_style_color).color(p.text_secondary));
+                    for &(label, rgb) in SubtitleStyle::COLOR_PRESETS {
+                        let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        let selected = self.prefs.subtitle_style.color_rgb == rgb;
+                        let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                        ui.painter().rect(
+                            r,
+                            CornerRadius::same(5),
+                            col,
+                            Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { p.accent } else { p.border_strong }),
+                            StrokeKind::Inside,
+                        );
+                        if resp.on_hover_text(label).clicked() {
+                            self.prefs.subtitle_style.color_rgb = rgb;
+                            changed = true;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    let mut srgb = self.prefs.subtitle_style.color_rgb;
+                    if ui.color_edit_button_srgb(&mut srgb).changed() {
+                        self.prefs.subtitle_style.color_rgb = srgb;
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // --- Backdrop mode (Outline vs Cinema Box) ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(s.sub_style_bg).color(p.text_secondary));
+                    let prev_bg = self.prefs.subtitle_style.bg_style;
+                    ui.selectable_value(
+                        &mut self.prefs.subtitle_style.bg_style,
+                        SubtitleBgStyle::OutlineShadow,
+                        s.sub_style_bg_outline,
+                    );
+                    ui.selectable_value(
+                        &mut self.prefs.subtitle_style.bg_style,
+                        SubtitleBgStyle::OpaqueBox,
+                        s.sub_style_bg_box,
+                    );
+                    if self.prefs.subtitle_style.bg_style != prev_bg {
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // --- Outline & Bottom Margin ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(s.sub_style_outline).color(p.text_secondary));
+                    if ui
+                        .add(egui::Slider::new(&mut self.prefs.subtitle_style.outline, 0..=4))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(s.sub_style_margin).color(p.text_secondary));
+                    if ui
+                        .add(egui::Slider::new(&mut self.prefs.subtitle_style.margin_v, 8..=90).suffix(" px"))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(s.sub_style_note).small().color(p.muted));
+                        if !self.prefs.burn_in {
+                            ui.add_space(2.0);
+                            if ui.checkbox(&mut self.prefs.burn_in, s.burn_in_label).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(s.sub_style_reset).clicked() {
+                        self.prefs.subtitle_style = SubtitleStyle::default();
+                        changed = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(RichText::new(s.sub_style_done).strong()).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        self.show_sub_style_modal = open && !close_clicked;
+        if changed {
+            self.save_prefs();
         }
     }
 
@@ -1839,9 +2171,23 @@ impl eframe::App for TxCasterApp {
                     ui.add_space(4.0);
 
                     let mut changed = false;
-                    if ui.checkbox(&mut self.prefs.burn_in, s.burn_in_label).changed() {
-                        changed = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut self.prefs.burn_in, s.burn_in_label).changed() {
+                            changed = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(s.sub_style_btn).clicked() {
+                                self.show_sub_style_modal = true;
+                            }
+                            let style_badge = self.prefs.subtitle_style.summary_badge();
+                            let (fg, bg, bd) = if self.prefs.burn_in {
+                                (p.accent, p.accent_subtle, p.selected_border)
+                            } else {
+                                (p.muted, p.surface, p.border)
+                            };
+                            Self::pill(ui, &style_badge, fg, bg, bd);
+                        });
+                    });
                     ui.horizontal(|ui| {
                         if ui.checkbox(&mut self.prefs.force_ffmpeg, s.force_remux_label).changed() {
                             changed = true;
@@ -1937,6 +2283,7 @@ impl eframe::App for TxCasterApp {
         }
 
         self.draw_ffmpeg_modal(&ctx);
+        self.draw_subtitle_style_modal(&ctx);
         self.maybe_capture_screenshot(&ctx);
     }
 }

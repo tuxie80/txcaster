@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ffmpeg::{AudioTarget, ContainerFormat};
+use crate::ffmpeg::{AudioTarget, ContainerFormat, SubtitleStyle};
 use crate::i18n::Lang;
 use crate::theme::ThemeId;
 
@@ -18,6 +18,7 @@ pub struct Preferences {
     pub force_ffmpeg: bool,
     pub show_log: bool,
     pub last_manual_ip: String,
+    pub subtitle_style: SubtitleStyle,
 }
 
 impl Default for Preferences {
@@ -31,6 +32,7 @@ impl Default for Preferences {
             force_ffmpeg: false,
             show_log: true,
             last_manual_ip: String::new(),
+            subtitle_style: SubtitleStyle::default(),
         }
     }
 }

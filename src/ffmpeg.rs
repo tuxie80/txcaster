@@ -34,6 +34,7 @@ pub struct EmbeddedSubtitle {
     pub title: String,
     pub is_default: bool,
     pub is_forced: bool,
+    pub is_sdh: bool,
     pub is_text: bool,
 }
 
@@ -61,7 +62,10 @@ impl EmbeddedSubtitle {
         } else {
             parts.push(format!("({codec_tag} · Burn-in)"));
         }
-        if self.is_forced {
+        if self.is_sdh && !self.title.to_lowercase().contains("sdh") {
+            parts.push("[SDH]".to_string());
+        }
+        if self.is_forced && !self.title.to_lowercase().contains("forced") {
             parts.push("[Forced]".to_string());
         }
         if self.is_default {
@@ -69,6 +73,215 @@ impl EmbeddedSubtitle {
         }
         parts.join(" ")
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubtitleBgStyle {
+    OutlineShadow,
+    OpaqueBox,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleStyle {
+    pub font_name: String,
+    pub custom_font_path: Option<PathBuf>,
+    pub font_size: u16,
+    pub color_rgb: [u8; 3],
+    pub bold: bool,
+    pub bg_style: SubtitleBgStyle,
+    pub outline: u8,
+    pub margin_v: u16,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            font_name: "Arial".to_string(),
+            custom_font_path: None,
+            font_size: 22,
+            color_rgb: [255, 255, 255],
+            bold: false,
+            bg_style: SubtitleBgStyle::OutlineShadow,
+            outline: 2,
+            margin_v: 28,
+        }
+    }
+}
+
+impl SubtitleStyle {
+    pub const PRESET_FONTS: &'static [&'static str] = &[
+        "Arial",
+        "Segoe UI",
+        "Verdana",
+        "Tahoma",
+        "Trebuchet MS",
+        "Calibri",
+        "Roboto",
+        "Noto Sans",
+        "Helvetica",
+        "Georgia",
+        "Consolas",
+    ];
+
+    pub const COLOR_PRESETS: &'static [(&'static str, [u8; 3])] = &[
+        ("White", [255, 255, 255]),
+        ("Yellow", [255, 230, 77]),
+        ("Cream", [255, 245, 214]),
+        ("Cyan", [140, 232, 255]),
+        ("Silver", [214, 220, 229]),
+    ];
+
+    pub fn sanitized_font_name(&self) -> String {
+        let cleaned: String = self
+            .font_name
+            .chars()
+            .filter(|c| !matches!(c, '\'' | ',' | ':' | '\\' | ';' | '[' | ']' | '=' | '\r' | '\n'))
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            "Arial".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn ass_primary_colour(&self) -> String {
+        let [r, g, b] = self.color_rgb;
+        format!("&H00{b:02X}{g:02X}{r:02X}")
+    }
+
+    /// Builds an ASS `force_style` value for FFmpeg's `subtitles` (`libass`) filter.
+    pub fn to_ass_force_style(&self) -> String {
+        let font = self.sanitized_font_name();
+        let size = self.font_size.clamp(12, 48);
+        let primary = self.ass_primary_colour();
+        let bold = if self.bold { -1 } else { 0 };
+        let margin_v = self.margin_v.clamp(8, 90);
+
+        match self.bg_style {
+            SubtitleBgStyle::OutlineShadow => {
+                let outline = self.outline.min(4);
+                format!(
+                    "FontName={font},FontSize={size},PrimaryColour={primary},OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=1,Outline={outline},Shadow=1,Bold={bold},MarginV={margin_v}"
+                )
+            }
+            SubtitleBgStyle::OpaqueBox => {
+                let pad = self.outline.clamp(1, 4) + 1;
+                format!(
+                    "FontName={font},FontSize={size},PrimaryColour={primary},OutlineColour=&H66000000,BackColour=&H66000000,BorderStyle=3,Outline={pad},Shadow=0,Bold={bold},MarginV={margin_v}"
+                )
+            }
+        }
+    }
+
+    pub fn summary_badge(&self) -> String {
+        let name = self.sanitized_font_name();
+        let short_name = if name.chars().count() > 14 {
+            let prefix: String = name.chars().take(13).collect();
+            format!("{prefix}…")
+        } else {
+            name
+        };
+        format!("{short_name} {}pt", self.font_size.clamp(12, 48))
+    }
+
+    /// If a custom `.ttf`/`.otf` file is configured and readable, copies it into `temp_dir/fonts/`
+    /// so FFmpeg (`current_dir = temp_dir`) can load it via `fontsdir=fonts` without path-escaping issues.
+    pub fn stage_custom_font(&self, temp_dir: &Path) -> bool {
+        let Some(src) = &self.custom_font_path else {
+            return false;
+        };
+        if !src.is_file() {
+            return false;
+        }
+        let fonts_dir = temp_dir.join("fonts");
+        let _ = fs::remove_dir_all(&fonts_dir);
+        if fs::create_dir_all(&fonts_dir).is_err() {
+            return false;
+        }
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
+            .unwrap_or("ttf");
+        let dst = fonts_dir.join(format!("custom_font.{ext}"));
+        fs::copy(src, dst).is_ok()
+    }
+}
+
+/// Reads the OpenType / TrueType `name` table (NameID 1: Font Family) from a `.ttf`/`.otf`/`.ttc` file.
+pub fn read_ttf_family_name(path: &Path) -> Option<String> {
+    let data = fs::read(path).ok()?;
+    parse_sfnt_family_name(&data)
+}
+
+fn parse_sfnt_family_name(data: &[u8]) -> Option<String> {
+    let read_u16 = |off: usize| -> Option<u16> {
+        let b = data.get(off..off + 2)?;
+        Some(u16::from_be_bytes([b[0], b[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let b = data.get(off..off + 4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+
+    let tag = data.get(0..4)?;
+    let font_off = if tag == b"ttcf" {
+        read_u32(12)? as usize
+    } else {
+        0usize
+    };
+
+    let num_tables = read_u16(font_off + 4)? as usize;
+    let mut name_table_off = None;
+    for i in 0..num_tables {
+        let rec = font_off + 12 + i * 16;
+        if data.get(rec..rec + 4)? == b"name" {
+            name_table_off = Some(read_u32(rec + 8)? as usize);
+            break;
+        }
+    }
+    let name_off = name_table_off?;
+    let count = read_u16(name_off + 2)? as usize;
+    let storage_off = name_off + read_u16(name_off + 4)? as usize;
+
+    let mut fallback: Option<String> = None;
+    for i in 0..count {
+        let rec = name_off + 6 + i * 12;
+        let platform_id = read_u16(rec)?;
+        let encoding_id = read_u16(rec + 2)?;
+        let name_id = read_u16(rec + 6)?;
+        let length = read_u16(rec + 8)? as usize;
+        let str_off = storage_off + read_u16(rec + 10)? as usize;
+
+        if name_id != 1 || length == 0 {
+            continue;
+        }
+        let raw = data.get(str_off..str_off + length)?;
+
+        // Prefer Windows Unicode BMP (platform 3, encoding 1) or Unicode (platform 0)
+        if (platform_id == 3 && (encoding_id == 1 || encoding_id == 10)) || platform_id == 0 {
+            let units: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            let decoded = String::from_utf16_lossy(&units).trim().to_string();
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        } else if platform_id == 1 && encoding_id == 0 && fallback.is_none() {
+            let decoded: String = raw.iter().map(|&b| b as char).collect();
+            let trimmed = decoded.trim().to_string();
+            if !trimmed.is_empty() {
+                fallback = Some(trimmed);
+            }
+        }
+    }
+
+    fallback
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +348,7 @@ pub struct StreamSession {
     /// Embedded bitmap subtitle stream index (`0:s:{idx}`) for overlay burn-in (e.g. Blu-ray PGS / DVD).
     pub embedded_bitmap_sub: Option<usize>,
     pub burn_in: bool,
+    pub subtitle_style: SubtitleStyle,
     pub force_ffmpeg: bool,
     pub audio_target: AudioTarget,
     pub container_format: ContainerFormat,
@@ -248,15 +462,24 @@ impl StreamSession {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "subs.srt".to_string());
+                    let fonts_opt = if self.subtitle_style.stage_custom_font(&self.temp_dir) {
+                        ":fontsdir=fonts"
+                    } else {
+                        ""
+                    };
+                    let force_style = self.subtitle_style.to_ass_force_style();
+                    let sub_filter = format!(
+                        "subtitles={sub_name}:charenc=UTF-8{fonts_opt}:force_style='{force_style}'"
+                    );
                     // When input seeking with `-ss` before `-i`, video PTS resets to 0.
                     // Shift PTS by +start_seconds for the subtitles filter so burned-in cues stay in sync,
                     // then normalize back to 0 for clean muxing.
                     let vf = if start_seconds > 0.5 {
                         format!(
-                            "setpts=PTS+{start_seconds:.2}/TB,subtitles={sub_name}:charenc=UTF-8,setpts=PTS-STARTPTS"
+                            "setpts=PTS+{start_seconds:.2}/TB,{sub_filter},setpts=PTS-STARTPTS"
                         )
                     } else {
-                        format!("subtitles={sub_name}:charenc=UTF-8")
+                        sub_filter
                     };
                     args.extend([
                         "-vf".to_string(),
@@ -807,6 +1030,7 @@ struct FfprobeFormat {
 struct FfprobeDisposition {
     default: Option<u8>,
     forced: Option<u8>,
+    hearing_impaired: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -897,10 +1121,19 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                     };
                     let language = get_tag("language");
                     let title = get_tag("title");
-                    let (is_default, is_forced) = match s.disposition {
-                        Some(d) => (d.default.unwrap_or(0) != 0, d.forced.unwrap_or(0) != 0),
-                        None => (false, false),
+                    let (is_default, is_forced, disp_sdh) = match s.disposition {
+                        Some(d) => (
+                            d.default.unwrap_or(0) != 0,
+                            d.forced.unwrap_or(0) != 0,
+                            d.hearing_impaired.unwrap_or(0) != 0,
+                        ),
+                        None => (false, false, false),
                     };
+                    let title_lower = title.to_lowercase();
+                    let is_sdh = disp_sdh
+                        || title_lower.contains("sdh")
+                        || title_lower.contains("hearing impaired")
+                        || title_lower.contains("cc");
                     info.embedded_subtitles.push(EmbeddedSubtitle {
                         sub_index,
                         codec_name: codec,
@@ -908,6 +1141,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                         title,
                         is_default,
                         is_forced,
+                        is_sdh,
                         is_text,
                     });
                     sub_index += 1;
@@ -1009,6 +1243,7 @@ mod tests {
             }),
             embedded_bitmap_sub: None,
             burn_in,
+            subtitle_style: SubtitleStyle::default(),
             force_ffmpeg: false,
             audio_target: AudioTarget::Ac3,
             container_format: ContainerFormat::Matroska,
@@ -1030,19 +1265,135 @@ mod tests {
 
     #[test]
     fn test_ffmpeg_args_burn_in_seek_preserves_subtitle_sync() {
-        let s = sample_session(true);
+        let mut s = sample_session(true);
+        s.subtitle_style = SubtitleStyle {
+            font_name: "Segoe UI".into(),
+            custom_font_path: None,
+            font_size: 26,
+            color_rgb: [255, 230, 77], // Yellow -> BGR 4DE6FF
+            bold: true,
+            bg_style: SubtitleBgStyle::OpaqueBox,
+            outline: 2,
+            margin_v: 36,
+        };
         assert!(!s.send_external_subtitles());
+
+        let expected_style = "FontName=Segoe UI,FontSize=26,PrimaryColour=&H004DE6FF,OutlineColour=&H66000000,BackColour=&H66000000,BorderStyle=3,Outline=3,Shadow=0,Bold=-1,MarginV=36";
 
         let args_zero = s.build_ffmpeg_args(0.0);
         let vf0 = args_zero.windows(2).find(|w| w[0] == "-vf").unwrap()[1].clone();
-        assert_eq!(vf0, "subtitles=subs_1234.srt:charenc=UTF-8");
+        assert_eq!(
+            vf0,
+            format!("subtitles=subs_1234.srt:charenc=UTF-8:force_style='{expected_style}'")
+        );
 
         let args_seek = s.build_ffmpeg_args(2400.0);
         let vf_seek = args_seek.windows(2).find(|w| w[0] == "-vf").unwrap()[1].clone();
         assert_eq!(
             vf_seek,
-            "setpts=PTS+2400.00/TB,subtitles=subs_1234.srt:charenc=UTF-8,setpts=PTS-STARTPTS"
+            format!(
+                "setpts=PTS+2400.00/TB,subtitles=subs_1234.srt:charenc=UTF-8:force_style='{expected_style}',setpts=PTS-STARTPTS"
+            )
         );
+    }
+
+    #[test]
+    fn test_subtitle_style_sanitization_and_ttf_parser() {
+        let style = SubtitleStyle {
+            font_name: "Bad'Font:Name,Here\\;=".into(),
+            ..SubtitleStyle::default()
+        };
+        assert_eq!(style.sanitized_font_name(), "BadFontNameHere");
+        assert_eq!(style.ass_primary_colour(), "&H00FFFFFF");
+
+        #[cfg(windows)]
+        {
+            let arial = PathBuf::from(r"C:\Windows\Fonts\arial.ttf");
+            if arial.is_file() {
+                let fam = read_ttf_family_name(&arial);
+                assert_eq!(fam.as_deref(), Some("Arial"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_live_styled_burn_in_ffmpeg() {
+        let (Some(ff), _) = find_ffmpeg_binaries() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("txcaster_burn_style_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let srt = dir.join("subs_styled.srt");
+        fs::write(&srt, "1\r\n00:00:00,000 --> 00:00:01,000\r\nPříliš žluťoučký kůň\r\n\r\n").unwrap();
+        let src = dir.join("in.mkv");
+        let gen_status = Command::new(&ff)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=320x180:d=1:r=10",
+                "-c:v", "libx264",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(gen_status.success());
+
+        let sess = StreamSession {
+            token: "tok".into(),
+            media: MediaInfo {
+                path: src,
+                duration: 1.0,
+                video_codec: "h264".into(),
+                width: 320,
+                height: 180,
+                audio_codec: "unknown".into(),
+                audio_channels: 2,
+                file_size: 1000,
+                embedded_subtitles: Vec::new(),
+            },
+            subtitle: Some(PreparedSubtitle {
+                original_path: srt.clone(),
+                utf8_path: srt,
+                detected_encoding: "UTF-8".into(),
+            }),
+            embedded_bitmap_sub: None,
+            burn_in: true,
+            subtitle_style: SubtitleStyle {
+                font_name: "Arial".into(),
+                custom_font_path: None,
+                font_size: 24,
+                color_rgb: [255, 230, 77],
+                bold: true,
+                bg_style: SubtitleBgStyle::OpaqueBox,
+                outline: 2,
+                margin_v: 24,
+            },
+            force_ffmpeg: false,
+            audio_target: AudioTarget::Ac3,
+            container_format: ContainerFormat::Matroska,
+            ffmpeg_bin: Some(ff.clone()),
+            temp_dir: dir.clone(),
+        };
+
+        let mut args = sess.build_ffmpeg_args(0.0);
+        // Replace pipe:1 with a real output file
+        assert_eq!(args.pop().as_deref(), Some("pipe:1"));
+        let out_mkv = dir.join("burned.mkv");
+        args.push(out_mkv.to_string_lossy().into_owned());
+
+        let out = Command::new(&ff)
+            .args(&args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "Styled burn-in failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(fs::metadata(&out_mkv).map(|m| m.len() > 100).unwrap_or(false));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
