@@ -98,7 +98,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let mut cfg_opt = Some(cfg);
-    eframe::run_native(
+    let res = eframe::run_native(
         "TxCaster",
         options,
         Box::new(move |cc| {
@@ -107,5 +107,11 @@ fn main() -> eframe::Result<()> {
                 cfg_opt.take().unwrap(),
             )))
         }),
-    )
+    );
+    // Ensure detached HTTP / reqwest / OpenGL driver threads can never keep a zombie process alive
+    // after TxCasterApp::drop has finished stopping the TV and cleaning up temp files.
+    if res.is_ok() {
+        std::process::exit(0);
+    }
+    res
 }

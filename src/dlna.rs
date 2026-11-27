@@ -78,10 +78,44 @@ impl TVDevice {
 
 fn http_client(timeout_secs: u64) -> Client {
     Client::builder()
+        .http1_only()
+        .pool_max_idle_per_host(0)
+        .no_proxy()
         .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(timeout_secs.min(3)))
+        .connect_timeout(Duration::from_secs(timeout_secs.min(4)))
+        .user_agent(format!("TxCaster/{APP_VERSION}"))
         .build()
         .unwrap_or_else(|_| Client::new())
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let kind = if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connect failed"
+    } else {
+        "request failed"
+    };
+    let mut parts = vec![kind.to_string()];
+    let mut src = err.source();
+    let mut depth = 0;
+    while let Some(s) = src {
+        let msg = s.to_string();
+        if !msg.is_empty() && !parts.iter().any(|p| p == &msg) {
+            parts.push(msg);
+        }
+        src = s.source();
+        depth += 1;
+        if depth >= 4 {
+            break;
+        }
+    }
+    if parts.len() == 1 {
+        format!("{err}")
+    } else {
+        parts.join(": ")
+    }
 }
 
 fn parse_ssdp_headers(raw: &[u8]) -> HashMap<String, String> {
@@ -549,6 +583,7 @@ pub fn build_didl_lite(
 pub struct DLNAController {
     pub device: TVDevice,
     client: Client,
+    poll_client: Client,
 }
 
 impl DLNAController {
@@ -557,11 +592,28 @@ impl DLNAController {
     pub fn new(device: TVDevice) -> Self {
         Self {
             device,
-            client: http_client(5),
+            // SetAVTransportURI on Samsung Tizen / LG webOS can take 5-12s while tearing down a
+            // previous paused decoder and probing non-faststart MP4 moov atoms over LAN.
+            client: http_client(15),
+            poll_client: http_client(4),
         }
     }
 
     fn soap_call(&self, action: &str, body_inner: &str) -> Result<String, String> {
+        self.soap_call_with_client(&self.client, action, body_inner, 1)
+    }
+
+    fn soap_call_poll(&self, action: &str, body_inner: &str) -> Result<String, String> {
+        self.soap_call_with_client(&self.poll_client, action, body_inner, 0)
+    }
+
+    fn soap_call_with_client(
+        &self,
+        client: &Client,
+        action: &str,
+        body_inner: &str,
+        retries: u32,
+    ) -> Result<String, String> {
         let envelope = format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
              <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
@@ -573,23 +625,38 @@ impl DLNAController {
             svc = Self::SERVICE_TYPE
         );
 
-        let resp = self
-            .client
-            .post(&self.device.av_transport_url)
-            .header("Content-Type", "text/xml; charset=\"utf-8\"")
-            .header("SOAPACTION", format!("\"{}#{action}\"", Self::SERVICE_TYPE))
-            .header("Connection", "close")
-            .body(envelope)
-            .send()
-            .map_err(|e| format!("UPnP SOAP {action} connection error: {e}"))?;
-
-        let status = resp.status();
-        let text = resp.text().unwrap_or_default();
-        if !status.is_success() {
-            let preview: String = text.chars().take(250).collect();
-            return Err(format!("UPnP SOAP {action} HTTP {status}: {preview}"));
+        let mut last_err = String::new();
+        for attempt in 0..=retries {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(350));
+            }
+            match client
+                .post(&self.device.av_transport_url)
+                .header("Content-Type", "text/xml; charset=\"utf-8\"")
+                .header("SOAPACTION", format!("\"{}#{action}\"", Self::SERVICE_TYPE))
+                .header("Connection", "close")
+                .body(envelope.clone())
+                .send()
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = resp.text().unwrap_or_default();
+                    if !status.is_success() {
+                        let preview: String = text.chars().take(250).collect();
+                        return Err(format!("UPnP SOAP {action} HTTP {status}: {preview}"));
+                    }
+                    return Ok(text);
+                }
+                Err(e) => {
+                    last_err = format!(
+                        "UPnP SOAP {action} connection error ({}): {}",
+                        self.device.av_transport_url,
+                        format_reqwest_error(&e)
+                    );
+                }
+            }
         }
-        Ok(text)
+        Err(last_err)
     }
 
     pub fn set_av_transport_uri(&self, uri: &str, didl_metadata: &str) -> Result<(), String> {
@@ -620,8 +687,11 @@ impl DLNAController {
     /// instead of playing from buffer for ~10s and displaying a network error.
     pub fn stop_fast(&self) -> Result<(), String> {
         let fast_client = Client::builder()
-            .connect_timeout(Duration::from_millis(800))
-            .timeout(Duration::from_millis(1500))
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(500))
+            .timeout(Duration::from_millis(900))
             .user_agent(format!("TxCaster/{APP_VERSION}"))
             .build()
             .map_err(|e| format!("HTTP client error: {e}"))?;
@@ -644,7 +714,7 @@ impl DLNAController {
             .header("Connection", "close")
             .body(envelope)
             .send()
-            .map_err(|e| format!("UPnP SOAP Stop connection error: {e}"))?;
+            .map_err(|e| format!("UPnP SOAP Stop connection error: {}", format_reqwest_error(&e)))?;
 
         if !resp.status().is_success() {
             return Err(format!("UPnP SOAP Stop HTTP {}", resp.status()));
@@ -661,7 +731,7 @@ impl DLNAController {
     }
 
     pub fn get_position_info(&self) -> Result<(f64, f64), String> {
-        let xml = self.soap_call("GetPositionInfo", "<InstanceID>0</InstanceID>")?;
+        let xml = self.soap_call_poll("GetPositionInfo", "<InstanceID>0</InstanceID>")?;
         let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("Invalid XML: {e}"))?;
         let mut rel_time = 0.0;
         let mut duration = 0.0;
@@ -687,7 +757,7 @@ impl DLNAController {
     }
 
     pub fn get_transport_state(&self) -> Result<String, String> {
-        let xml = self.soap_call("GetTransportInfo", "<InstanceID>0</InstanceID>")?;
+        let xml = self.soap_call_poll("GetTransportInfo", "<InstanceID>0</InstanceID>")?;
         let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("Invalid XML: {e}"))?;
         for node in doc.descendants() {
             if node.is_element()

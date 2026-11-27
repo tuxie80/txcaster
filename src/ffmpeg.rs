@@ -482,6 +482,10 @@ pub struct StreamSession {
     pub hw_accel: HwAccel,
     pub selected_audio_index: usize,
     pub force_ffmpeg: bool,
+    /// Set when resuming a Direct Play file from `start_sec > 0.5` via server-side FFmpeg `-ss`:
+    /// ensures MIME type, container extension, and DLNA flags match the remuxed stream without
+    /// forcing unnecessary audio transcoding.
+    pub server_side_seek: bool,
     pub audio_target: AudioTarget,
     pub container_format: ContainerFormat,
     pub stream_cache_mb: u32,
@@ -522,7 +526,7 @@ impl StreamSession {
         if self.burn_in && self.subtitle.is_some() {
             return true;
         }
-        if self.force_ffmpeg || self.selected_audio_needs_transcode() {
+        if self.force_ffmpeg || self.server_side_seek || self.selected_audio_needs_transcode() {
             return true;
         }
         // Selecting a non-first audio track requires lossless remux (-map 0:a:{idx}?) so the TV
@@ -1822,6 +1826,7 @@ mod tests {
             hw_accel: HwAccel::Cpu,
             selected_audio_index: 0,
             force_ffmpeg: false,
+            server_side_seek: false,
             audio_target: AudioTarget::Ac3,
             container_format: ContainerFormat::Matroska,
             stream_cache_mb: 64,
@@ -1953,6 +1958,7 @@ mod tests {
             hw_accel: HwAccel::Cpu,
             selected_audio_index: 0,
             force_ffmpeg: false,
+            server_side_seek: false,
             audio_target: AudioTarget::Ac3,
             container_format: ContainerFormat::Matroska,
             stream_cache_mb: 64,
@@ -2052,6 +2058,41 @@ mod tests {
         let args2 = s.build_ffmpeg_args(0.0);
         assert!(args2.windows(2).any(|w| w == ["-map", "0:a:1?"]));
         assert!(args2.windows(2).any(|w| w == ["-c:a", "copy"]));
+    }
+
+    #[test]
+    fn test_direct_play_mp4_server_side_seek_uses_remux_container() {
+        let mut s = sample_session(false);
+        s.media.path = PathBuf::from("episode.mp4");
+        s.media.video_codec = "hevc".into();
+        s.media.audio_codec = "aac".into();
+        s.media.audio_channels = 2;
+        s.media.audio_tracks = vec![AudioTrack {
+            audio_index: 0,
+            codec_name: "aac".into(),
+            channels: 2,
+            bitrate_bps: 128_000,
+            language: "und".into(),
+            title: String::new(),
+            is_default: true,
+        }];
+        s.subtitle = None;
+        s.media.embedded_subtitles.clear();
+
+        // Starting at 0s -> Direct Play MP4
+        assert!(!s.use_ffmpeg());
+        assert_eq!(s.mime_type(), "video/mp4");
+        assert_eq!(s.url_extension(), ".mp4");
+
+        // Resuming from > 0.5s via server-side seek -> Matroska stream with -c:v copy -c:a copy
+        s.server_side_seek = true;
+        assert!(s.use_ffmpeg());
+        assert_eq!(s.mime_type(), "video/x-matroska");
+        assert_eq!(s.url_extension(), ".mkv");
+        let args = s.build_ffmpeg_args(120.0);
+        assert!(args.windows(2).any(|w| w == ["-ss", "120.00"]));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "copy"]));
     }
 
     #[test]

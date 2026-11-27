@@ -40,9 +40,18 @@ impl BufferTracker {
     }
 }
 
+struct ActiveCacheEntry {
+    id: u64,
+    cache: Arc<ByteRamCache>,
+    tracker: Arc<BufferTracker>,
+}
+
 struct ServerState {
     session: RwLock<Option<StreamSession>>,
     active_procs: Mutex<Vec<Child>>,
+    active_streams: Mutex<Vec<(u64, TcpStream)>>,
+    active_caches: Mutex<Vec<ActiveCacheEntry>>,
+    next_conn_id: AtomicU64,
     active_buffer: RwLock<Option<Arc<BufferTracker>>>,
     running: AtomicBool,
     bytes_sent_media: AtomicU64,
@@ -78,6 +87,52 @@ impl ServerState {
                 let _ = child.wait();
             }
         }
+    }
+
+    fn register_stream(&self, stream: &TcpStream) -> Option<u64> {
+        let cloned = stream.try_clone().ok()?;
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut list) = self.active_streams.lock() {
+            list.push((id, cloned));
+        }
+        Some(id)
+    }
+
+    fn unregister_stream(&self, id: u64) {
+        if let Ok(mut list) = self.active_streams.lock() {
+            list.retain(|(cid, _)| *cid != id);
+        }
+    }
+
+    fn register_cache(&self, cache: Arc<ByteRamCache>, tracker: Arc<BufferTracker>) -> u64 {
+        let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut list) = self.active_caches.lock() {
+            list.push(ActiveCacheEntry { id, cache, tracker });
+        }
+        id
+    }
+
+    fn unregister_cache(&self, id: u64) {
+        if let Ok(mut list) = self.active_caches.lock() {
+            list.retain(|entry| entry.id != id);
+        }
+    }
+
+    /// Immediately aborts all active streaming connections, wakes/frees RAM read-ahead buffers,
+    /// and reaps any FFmpeg child processes so Stop/Cast/Exit never stall waiting on socket timeouts.
+    fn abort_active_streams(&self) {
+        if let Ok(mut caches) = self.active_caches.lock() {
+            for entry in caches.drain(..) {
+                entry.cache.close_and_drain(&entry.tracker);
+            }
+        }
+        if let Ok(mut streams) = self.active_streams.lock() {
+            for (_, sock) in streams.drain(..) {
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        }
+        self.kill_all_ffmpeg();
+        self.clear_active_buffer();
     }
 
     fn is_session_active(&self, token: &str) -> bool {
@@ -121,6 +176,20 @@ impl Drop for ProcGuard {
     }
 }
 
+/// RAII guard ensuring active client socket clones are unregistered when the connection ends.
+struct StreamGuard {
+    state: Arc<ServerState>,
+    id: Option<u64>,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.state.unregister_stream(id);
+        }
+    }
+}
+
 pub struct DLNAHTTPServer {
     state: Arc<ServerState>,
 }
@@ -140,6 +209,9 @@ impl DLNAHTTPServer {
         let state = Arc::new(ServerState {
             session: RwLock::new(None),
             active_procs: Mutex::new(Vec::new()),
+            active_streams: Mutex::new(Vec::new()),
+            active_caches: Mutex::new(Vec::new()),
+            next_conn_id: AtomicU64::new(1),
             active_buffer: RwLock::new(None),
             running: AtomicBool::new(true),
             bytes_sent_media: AtomicU64::new(0),
@@ -177,14 +249,13 @@ impl DLNAHTTPServer {
     }
 
     pub fn set_session(&self, session: StreamSession) {
-        self.state.kill_all_ffmpeg();
-        self.state.clear_active_buffer();
-        self.state.bytes_sent_media.store(0, Ordering::Relaxed);
-        self.state.bytes_sent_sub.store(0, Ordering::Relaxed);
-        self.state.sub_served.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = self.state.session.write() {
             *guard = Some(session);
         }
+        self.state.abort_active_streams();
+        self.state.bytes_sent_media.store(0, Ordering::Relaxed);
+        self.state.bytes_sent_sub.store(0, Ordering::Relaxed);
+        self.state.sub_served.store(false, Ordering::Relaxed);
     }
 
     pub fn stats_snapshot(&self) -> StreamStats {
@@ -208,11 +279,10 @@ impl DLNAHTTPServer {
     }
 
     pub fn kill_all_ffmpeg(&self) {
-        self.state.kill_all_ffmpeg();
-        self.state.clear_active_buffer();
         if let Ok(mut guard) = self.state.session.write() {
             *guard = None;
         }
+        self.state.abort_active_streams();
     }
 
     pub fn get_video_url(&self, lan_ip: &str, start_sec: f64) -> Option<String> {
@@ -237,7 +307,10 @@ impl DLNAHTTPServer {
 
     pub fn shutdown(&self) {
         self.state.running.store(false, Ordering::Relaxed);
-        self.state.kill_all_ffmpeg();
+        if let Ok(mut guard) = self.state.session.write() {
+            *guard = None;
+        }
+        self.state.abort_active_streams();
     }
 }
 
@@ -579,7 +652,12 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
         *g = Some(Arc::clone(&tracker));
     }
 
+    let _stream_guard = StreamGuard {
+        state: Arc::clone(state),
+        id: state.register_stream(stream),
+    };
     let cache = Arc::new(ByteRamCache::new(cap_bytes));
+    let cache_id = state.register_cache(Arc::clone(&cache), Arc::clone(&tracker));
     let prod_cache = Arc::clone(&cache);
     let prod_tracker = Arc::clone(&tracker);
 
@@ -626,6 +704,7 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
     }
 
     // Close and free all queued RAM chunks immediately, then stop FFmpeg so producer joins cleanly
+    state.unregister_cache(cache_id);
     cache.close_and_drain(&tracker);
     if let Some(pid) = kill_pid_on_finish {
         state.terminate_proc(pid);

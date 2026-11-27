@@ -937,6 +937,7 @@ impl TxCasterApp {
             hw_accel: self.hw_accel,
             selected_audio_index: self.selected_audio,
             force_ffmpeg: self.prefs.force_ffmpeg,
+            server_side_seek: start_sec > 0.5,
             audio_target: self.prefs.audio_target,
             container_format: self.prefs.container_format,
             stream_cache_mb: self.prefs.stream_cache_mb.clamp(16, 256),
@@ -1032,7 +1033,11 @@ impl TxCasterApp {
         let tx = self.tx.clone();
         let ctx = self.ctx_ref.clone();
         thread::spawn(move || {
-            let _ = controller.stop();
+            if controller.stop().is_ok() {
+                // Give Samsung Tizen / LG webOS DMR a brief settle window after Stop so the
+                // previous decoder pipeline finishes tearing down before SetAVTransportURI.
+                thread::sleep(Duration::from_millis(250));
+            }
             if let Err(e) = controller.set_av_transport_uri(&video_url, &didl) {
                 Self::send_event_bg(&tx, &ctx, AppEvent::CastFailed(e));
                 return;
@@ -1111,16 +1116,21 @@ impl TxCasterApp {
         }
         self.stop_sent_on_exit = true;
 
-        // Send UPnP Stop BEFORE killing FFmpeg / closing the HTTP server so the TV
-        // exits playback cleanly and immediately instead of stalling for ~10s and erroring.
-        if let Some(ctrl) = &self.controller
+        // Send UPnP Stop on a helper thread with a strict 750 ms cap BEFORE tearing down the
+        // HTTP server so the TV exits playback cleanly while closing the window can never hang.
+        if let Some(ctrl) = self.controller.clone()
             && self.playback_state != "STOPPED"
             && self.playback_state != "READY"
         {
-            let _ = ctrl.stop_fast();
+            let (done_tx, done_rx) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = ctrl.stop_fast();
+                let _ = done_tx.send(());
+            });
+            let _ = done_rx.recv_timeout(Duration::from_millis(750));
         }
         if let Some(srv) = &self.server {
-            srv.kill_all_ffmpeg();
+            srv.shutdown();
         }
     }
 
@@ -1556,7 +1566,11 @@ impl TxCasterApp {
                     if known_dur > 0.0 {
                         self.total_dur_sec = known_dur;
                     }
-                    if !self.slider_dragging {
+                    let state_is_active = matches!(
+                        self.playback_state.as_str(),
+                        "PLAYING" | "PAUSED_PLAYBACK" | "TRANSITIONING"
+                    );
+                    if !self.slider_dragging && (state_is_active || rel_time > 0.0) {
                         let pos = rel_time + self.stream_offset_sec;
                         self.current_pos_sec = if self.total_dur_sec > 0.0 {
                             pos.min(self.total_dur_sec)
@@ -2509,10 +2523,33 @@ impl eframe::App for TxCasterApp {
                         self.cmd_seek_absolute((self.current_pos_sec - 30.0).max(0.0));
                     }
                     if icons::icon_button(ui, Icon::Play, s.tip_play, 32.0, p.accent, p.surface, p.hover, p.border).clicked() {
-                        if self.controller.is_some() {
-                            self.send_simple_cmd("Play", |c| c.play());
+                        if self.is_playback_active()
+                            && let Some(ctrl) = self.controller.clone()
+                        {
+                            let resume_pos = self.current_pos_sec.max(0.0);
+                            let tx = self.tx.clone();
+                            let ctx = self.ctx_ref.clone();
+                            thread::spawn(move || match ctrl.play() {
+                                Ok(()) => Self::send_event_bg(&tx, &ctx, AppEvent::Log("Play OK".to_string())),
+                                Err(e) => {
+                                    Self::send_event_bg(
+                                        &tx,
+                                        &ctx,
+                                        AppEvent::Log(format!(
+                                            "Play resume failed ({e}), re-casting from {}...",
+                                            format_hms(resume_pos)
+                                        )),
+                                    );
+                                    Self::send_event_bg(&tx, &ctx, AppEvent::RequestSeekRestart(resume_pos));
+                                }
+                            });
                         } else {
-                            self.cast_to_tv(0.0);
+                            let resume_pos = if self.current_pos_sec > 1.0 && self.current_pos_sec + 2.0 < self.total_dur_sec {
+                                self.current_pos_sec
+                            } else {
+                                0.0
+                            };
+                            self.cast_to_tv(resume_pos);
                         }
                     }
                     if icons::icon_button(ui, Icon::Pause, s.tip_pause, 32.0, p.text, p.surface, p.hover, p.border).clicked() {
@@ -2523,6 +2560,8 @@ impl eframe::App for TxCasterApp {
                             srv.kill_all_ffmpeg();
                         }
                         self.playback_state = "STOPPED".to_string();
+                        self.current_pos_sec = 0.0;
+                        self.stream_offset_sec = 0.0;
                         self.active_cast_path = None;
                         self.pending_stream_apply = false;
                         self.pending_resume_after_extract = None;
