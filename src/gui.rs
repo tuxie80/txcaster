@@ -422,6 +422,8 @@ impl TxCasterApp {
             path: PathBuf::from(r"D:\Videos\19150364-uhd_3840_2160_60fps.mp4"),
             duration: 12.9,
             video_codec: "h264".to_string(),
+            video_codec_tag: "avc1".to_string(),
+            mp4_moov_at_end: false,
             width: 3840,
             height: 2160,
             video_bitrate_bps: 25_096_386,
@@ -996,19 +998,25 @@ impl TxCasterApp {
         let sub_url = server.get_subtitle_url(&lan_ip);
 
         let mode_desc = if session.embedded_bitmap_sub.is_some() {
-            "FFmpeg Bitmap Subtitle Overlay Burn-in"
+            "FFmpeg Bitmap Subtitle Overlay Burn-in".to_string()
         } else if session.burn_in && session.subtitle.is_some() {
-            "FFmpeg Burn-in"
+            "FFmpeg Burn-in".to_string()
         } else if use_ff
             && !session.selected_audio_needs_transcode()
             && !session.force_ffmpeg
-            && (!media.embedded_subtitles.is_empty() || session.selected_audio_index > 0)
+            && (!media.embedded_subtitles.is_empty()
+                || session.selected_audio_index > 0
+                || media.mp4_needs_safe_remux().is_some())
         {
-            "FFmpeg Remux (-c:v copy -c:a copy -sn)"
+            if let Some(reason) = media.mp4_needs_safe_remux() {
+                format!("FFmpeg Auto-Remux (-c:v copy -c:a copy, {reason})")
+            } else {
+                "FFmpeg Remux (-c:v copy -c:a copy -sn)".to_string()
+            }
         } else if use_ff {
-            "FFmpeg Remux (-c:v copy)"
+            "FFmpeg Remux (-c:v copy)".to_string()
         } else {
-            "Direct Play (HTTP Range)"
+            "Direct Play (HTTP Range)".to_string()
         };
 
         self.push_log(format!("Casting -> {} | {mode_desc}", device.friendly_name));
@@ -1452,6 +1460,11 @@ impl TxCasterApp {
                     self.pending_stream_apply = false;
                     self.pending_resume_after_extract = None;
                     self.push_log(info.summary());
+                    if let Some(reason) = info.mp4_needs_safe_remux() {
+                        self.push_log(format!(
+                            "TV A/V sync guard: {reason} detected -> lossless FFmpeg remux (-c:v copy -c:a copy)."
+                        ));
+                    }
                     if info.audio_tracks.len() > 1 {
                         let list: Vec<String> = info
                             .audio_tracks
@@ -2840,7 +2853,9 @@ impl eframe::App for TxCasterApp {
                             } else if self.prefs.force_ffmpeg
                                 || audio_transcode
                                 || (self.ffmpeg_bin.is_some()
-                                    && (!m.embedded_subtitles.is_empty() || self.selected_audio > 0))
+                                    && (!m.embedded_subtitles.is_empty()
+                                        || self.selected_audio > 0
+                                        || m.mp4_needs_safe_remux().is_some()))
                             {
                                 s.remux_copy_badge
                             } else {

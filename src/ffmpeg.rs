@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -335,6 +335,8 @@ pub struct MediaInfo {
     pub path: PathBuf,
     pub duration: f64,
     pub video_codec: String,
+    pub video_codec_tag: String,
+    pub mp4_moov_at_end: bool,
     pub width: u32,
     pub height: u32,
     pub video_bitrate_bps: u64,
@@ -347,6 +349,33 @@ pub struct MediaInfo {
 }
 
 impl MediaInfo {
+    /// Detects MP4/MOV/M4V files that trigger A/V drift or Range-probe stalls on Samsung Tizen /
+    /// Smart TV native HTTP MP4 demuxers:
+    /// - `hev1`-tagged HEVC-in-MP4 (instead of standard `hvc1`)
+    /// - Non-faststart MP4 where the `moov` atom sits after `mdat` (at EOF)
+    ///
+    /// Losslessly remuxing these via FFmpeg (`-c:v copy -c:a copy` into Matroska) keeps 100%
+    /// video/audio quality while eliminating TV A/V sync drift.
+    pub fn mp4_needs_safe_remux(&self) -> Option<&'static str> {
+        let ext = self
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+            return None;
+        }
+        let is_hev1 = self.video_codec.eq_ignore_ascii_case("hevc")
+            && self.video_codec_tag.eq_ignore_ascii_case("hev1");
+        match (is_hev1, self.mp4_moov_at_end) {
+            (true, true) => Some("HEV1 + non-faststart MP4"),
+            (true, false) => Some("HEV1 MP4"),
+            (false, true) => Some("non-faststart MP4 (moov at end)"),
+            (false, false) => None,
+        }
+    }
+
     pub fn audio_track(&self, idx: usize) -> Option<&AudioTrack> {
         self.audio_tracks.get(idx).or_else(|| self.audio_tracks.first())
     }
@@ -538,6 +567,11 @@ impl StreamSession {
         // even when Subtitles are Off or a different track is chosen. Losslessly remuxing
         // (-c:v copy -c:a copy -sn) strips embedded tracks cleanly without re-encoding.
         if self.ffmpeg_bin.is_some() && !self.media.embedded_subtitles.is_empty() {
+            return true;
+        }
+        // HEV1-tagged or non-faststart (moov at EOF) MP4s cause A/V drift & slow Range probes on
+        // Samsung Tizen and other Smart TV HTTP MP4 demuxers; lossless remux fixes sync cleanly.
+        if self.ffmpeg_bin.is_some() && self.media.mp4_needs_safe_remux().is_some() {
             return true;
         }
         let ext = self
@@ -844,6 +878,11 @@ impl StreamSession {
             let doing_text_burn_in = self.burn_in && self.subtitle.is_some();
 
             if start_seconds > 0.5 {
+                if !doing_text_burn_in {
+                    // For -c:v copy seeks, snap video & audio together to the exact same keyframe
+                    // so audio never lags behind video across GOP boundaries.
+                    args.push("-noaccurate_seek".to_string());
+                }
                 args.push("-ss".to_string());
                 args.push(format!("{start_seconds:.2}"));
             }
@@ -932,6 +971,8 @@ impl StreamSession {
         }
 
         args.extend([
+            "-avoid_negative_ts".to_string(),
+            "make_zero".to_string(),
             "-max_muxing_queue_size".to_string(),
             "1024".to_string(),
             "-sn".to_string(),
@@ -1441,12 +1482,71 @@ struct FfprobeDisposition {
 struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
+    codec_tag_string: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     channels: Option<u32>,
     bit_rate: Option<String>,
     tags: Option<HashMap<String, String>>,
     disposition: Option<FfprobeDisposition>,
+}
+
+/// Walks top-level ISO BMFF boxes in `< 0.1 ms` (8–16 bytes per box) to detect non-faststart
+/// MP4/M4V/MOV files where `moov` appears after `mdat` (at EOF).
+pub fn detect_mp4_moov_at_end(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let mut pos: u64 = 0;
+    let mut saw_mdat = false;
+    let mut hdr = [0u8; 8];
+    let mut ext_sz = [0u8; 8];
+
+    for _ in 0..64 {
+        if pos + 8 > file_len {
+            break;
+        }
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let sz32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let box_type = &hdr[4..8];
+        let box_size = if sz32 == 1 {
+            if pos + 16 > file_len || file.read_exact(&mut ext_sz).is_err() {
+                break;
+            }
+            u64::from_be_bytes(ext_sz)
+        } else if sz32 == 0 {
+            file_len.saturating_sub(pos)
+        } else {
+            sz32
+        };
+        if box_size < 8 {
+            break;
+        }
+        if box_type == b"moov" {
+            return saw_mdat;
+        }
+        if box_type == b"mdat" {
+            saw_mdat = true;
+        }
+        let Some(next) = pos.checked_add(box_size) else {
+            break;
+        };
+        pos = next;
+    }
+    false
 }
 
 fn parse_stream_bitrate(bit_rate: Option<&str>, tags: Option<&HashMap<String, String>>) -> u64 {
@@ -1555,6 +1655,8 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         path: video_path.to_path_buf(),
         duration: 0.0,
         video_codec: "unknown".to_string(),
+        video_codec_tag: String::new(),
+        mp4_moov_at_end: detect_mp4_moov_at_end(video_path),
         width: 0,
         height: 0,
         video_bitrate_bps: 0,
@@ -1613,6 +1715,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
             match s.codec_type.as_deref() {
                 Some("video") if info.video_codec == "unknown" => {
                     info.video_codec = s.codec_name.unwrap_or_else(|| "unknown".into()).to_lowercase();
+                    info.video_codec_tag = s.codec_tag_string.unwrap_or_default().to_lowercase();
                     info.width = s.width.unwrap_or(0);
                     info.height = s.height.unwrap_or(0);
                     info.video_bitrate_bps =
@@ -1797,6 +1900,8 @@ mod tests {
                 path: PathBuf::from("movie.mkv"),
                 duration: 5400.0,
                 video_codec: "hevc".into(),
+                video_codec_tag: String::new(),
+                mp4_moov_at_end: false,
                 width: 3840,
                 height: 2160,
                 video_bitrate_bps: 18_500_000,
@@ -1928,6 +2033,8 @@ mod tests {
                 path: src,
                 duration: 1.0,
                 video_codec: "h264".into(),
+                video_codec_tag: String::new(),
+                mp4_moov_at_end: false,
                 width: 320,
                 height: 180,
                 video_bitrate_bps: 500_000,
@@ -2090,9 +2197,84 @@ mod tests {
         assert_eq!(s.mime_type(), "video/x-matroska");
         assert_eq!(s.url_extension(), ".mkv");
         let args = s.build_ffmpeg_args(120.0);
+        assert!(args.iter().any(|a| a == "-noaccurate_seek"));
         assert!(args.windows(2).any(|w| w == ["-ss", "120.00"]));
         assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(args.windows(2).any(|w| w == ["-c:a", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-avoid_negative_ts", "make_zero"]));
+    }
+
+    #[test]
+    fn test_detect_mp4_moov_at_end_and_hev1_auto_remux() {
+        let dir = std::env::temp_dir().join(format!("txcaster_mp4_moov_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_box = |tag: &[u8; 4], payload_len: usize| -> Vec<u8> {
+            let total = (8 + payload_len) as u32;
+            let mut v = Vec::with_capacity(8 + payload_len);
+            v.extend_from_slice(&total.to_be_bytes());
+            v.extend_from_slice(tag);
+            v.resize(8 + payload_len, 0);
+            v
+        };
+
+        // Faststart MP4: ftyp -> moov -> mdat
+        let fast = dir.join("faststart.mp4");
+        let mut fast_bytes = Vec::new();
+        fast_bytes.extend(make_box(b"ftyp", 20));
+        fast_bytes.extend(make_box(b"moov", 32));
+        fast_bytes.extend(make_box(b"mdat", 64));
+        fs::write(&fast, &fast_bytes).unwrap();
+        assert!(!detect_mp4_moov_at_end(&fast));
+
+        // Non-faststart MP4: ftyp -> free -> mdat (64-bit largesize) -> moov
+        let eof = dir.join("moov_at_end.mp4");
+        let mut eof_bytes = Vec::new();
+        eof_bytes.extend(make_box(b"ftyp", 20));
+        eof_bytes.extend(make_box(b"free", 0));
+        // 64-bit extended size box for mdat (header=16, payload=48 -> total=64)
+        eof_bytes.extend_from_slice(&1u32.to_be_bytes());
+        eof_bytes.extend_from_slice(b"mdat");
+        eof_bytes.extend_from_slice(&64u64.to_be_bytes());
+        eof_bytes.resize(eof_bytes.len() + 48, 0);
+        eof_bytes.extend(make_box(b"moov", 32));
+        fs::write(&eof, &eof_bytes).unwrap();
+        assert!(detect_mp4_moov_at_end(&eof));
+
+        // Non-MP4 is ignored
+        let mkv = dir.join("clip.mkv");
+        fs::write(&mkv, &eof_bytes).unwrap();
+        assert!(!detect_mp4_moov_at_end(&mkv));
+
+        // Verify HEV1 + moov_at_end triggers lossless auto-remux
+        let mut s = sample_session(false);
+        s.media.path = eof;
+        s.media.video_codec = "hevc".into();
+        s.media.video_codec_tag = "hev1".into();
+        s.media.mp4_moov_at_end = true;
+        s.media.audio_codec = "aac".into();
+        s.media.audio_channels = 2;
+        s.media.audio_tracks = vec![AudioTrack {
+            audio_index: 0,
+            codec_name: "aac".into(),
+            channels: 2,
+            bitrate_bps: 128_000,
+            language: "und".into(),
+            title: String::new(),
+            is_default: true,
+        }];
+        s.subtitle = None;
+        s.media.embedded_subtitles.clear();
+
+        assert_eq!(s.media.mp4_needs_safe_remux(), Some("HEV1 + non-faststart MP4"));
+        assert!(s.use_ffmpeg());
+        assert_eq!(s.mime_type(), "video/x-matroska");
+        let args = s.build_ffmpeg_args(0.0);
+        assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "copy"]));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
