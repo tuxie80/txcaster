@@ -1,14 +1,15 @@
 <div align="center">
 
-<img src="assets/AppIcon.png" alt="TxCaster Icon" width="104" height="104" />
+<img src="assets/AppIcon.png" alt="TxCaster Icon" width="96" height="96" />
 
 # TxCaster
 
-**Fast, 100% free native Rust DLNA / UPnP Smart TV video &amp; subtitle caster — drop any 4K movie and play instantly on your TV.**
+**Native Rust 4K Local Desktop Theater Player &amp; Smart TV (DLNA / UPnP) Video Caster.**  
+Drop any video, play tear-free in 4K HDR on your monitor, or cast to any Smart TV — with 1-click bidirectional handoff at the exact timestamp.
 
-[![Version](https://img.shields.io/badge/version-1.1.1-f59e0b)](https://github.com/tuxie80/txcaster/releases/latest) [![License](https://img.shields.io/badge/license-MIT-b45309)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Languages](https://img.shields.io/badge/i18n-EN%20%C2%B7%20CS%20%C2%B7%20DE-d97706)](#highlights) [![Built with Gemini 4 Neon](https://img.shields.io/badge/Built%20with-Gemini%204%20Neon-4285F4?logo=googlegemini&logoColor=white)](https://gemini.google.com/)
+[![Version](https://img.shields.io/badge/version-1.2.0-f59e0b)](https://github.com/tuxie80/txcaster/releases/latest) [![License](https://img.shields.io/badge/license-MIT-b45309)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Languages](https://img.shields.io/badge/UI-EN%20%C2%B7%20CS%20%C2%B7%20DE-d97706)](#interface--footprint)
 
-**[Website (tuxie.eu/txcaster)](https://tuxie.eu/txcaster)** · **[Download Releases](https://github.com/tuxie80/txcaster/releases/latest)** · **[Sibling: TxPlayer](https://github.com/tuxie80/txplayer)**
+**[Website (tuxie.eu/txcaster)](https://tuxie.eu/txcaster)** · **[GitHub Releases](https://github.com/tuxie80/txcaster/releases/latest)** · **[Sibling: TxPlayer](https://github.com/tuxie80/txplayer)**
 
 </div>
 
@@ -16,103 +17,131 @@
 
 <table>
   <tr>
-    <th align="center" width="50%">Cinema Amber (Default Dark)</th>
-    <th align="center" width="50%">Catppuccin Mocha &amp; Multi-Language (EN · CS · DE)</th>
+    <th align="center" width="50%">Smart TV / DLNA Caster Mode</th>
+    <th align="center" width="50%">Local Desktop Theater Player (4K 60 fps GPU)</th>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="docs/screenshots/txcaster-cinema-amber.jpg" alt="TxCaster Cinema Amber Theme" /></td>
-    <td align="center" valign="middle"><img src="docs/screenshots/txcaster-catppuccin-mocha.jpg" alt="TxCaster Catppuccin Mocha Theme" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/txcaster-smart-tv.jpg" alt="TxCaster Smart TV DLNA Caster Mode" /></td>
+    <td align="center" valign="middle"><img src="docs/screenshots/txcaster-local-theater.jpg" alt="TxCaster Local Desktop Theater Player Mode" /></td>
   </tr>
 </table>
 
 ---
 
+## Technical Overview
+
+| Component | Details |
+| :--- | :--- |
+| **Stack** | Pure native Rust (`eframe` / `egui 0.37` + `glow` OpenGL) — zero Electron, zero Python, zero runtime bloat |
+| **Local Playback Engine** | Dynamic `libmpv` v2 C ABI via `libloading` — zero-copy OpenGL FBO blit, GPU hardware decode (`NVDEC` / `D3D11VA` / `VAAPI` / `VideoToolbox`), BT.2446a HDR→SDR tone-mapping |
+| **Smart TV Cast Engine** | Embedded HTTP/1.1 Range (`206`) & chunked stream server + generic UPnP `AVTransport:1` SOAP controller + FFmpeg real-time remux/transcode |
+| **Footprint** | ~12 MB standalone portable binary; **zero installer, zero Windows Registry writes, zero background services, zero cloud/telemetry** |
+| **Platforms** | Windows (`x86_64`), macOS (`arm64` & `x86_64`), Linux (`x86_64` — X11 & Wayland) |
+
+---
+
+## Core Features
+
+### Dual-Mode Workflow & Bidirectional Handoff
+- **Header Mode Switcher (`Smart TV` ↔ `Local`):** Instant switch between Smart TV DLNA casting and the built-in local 4K desktop player.
+- **`Throw to TV` (Local → Smart TV):** Pauses local playback, exits fullscreen, and casts straight to your selected Smart TV at the **exact playback second** with the same audio track, subtitle track, and subtitle style.
+- **`Pull to PC` (Smart TV → Local):** Stops the TV cleanly and resumes playback locally on your monitor at the **exact timestamp**.
+
+### Local Desktop Theater Player
+- **Zero-Copy OpenGL GPU Pipeline:** Renders decoded frames directly into an offscreen OpenGL FBO (`mpv_render_context`) and blits atomically to the swapchain — no CPU frame readback.
+- **4-Layer Tear-Free Presentation (Linux X11/Wayland, Windows, macOS):**
+  - OpenGL VSync (`SwapInterval = 1`) via `eframe`/`glutin`.
+  - Linux X11 driver VBlank enforcement (`__GL_SYNC_TO_VBLANK=1` for NVIDIA, `vblank_mode=3` for Mesa) set before GL context creation so unredirected fullscreen windows never tear (Wayland is tear-free by protocol).
+  - Non-blocking `MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 0` so `libmpv` never contends with the host VSync loop.
+  - Anti-judder frame pacing (`video-sync=display-resample`, `interpolation=yes`, `tscale=oversample`) eliminating 24 fps-on-60 Hz stutter.
+- **True Fullscreen & Auto-Hiding HUD:** `F` or double-click toggles borderless fullscreen; HUD overlay and mouse cursor auto-hide after 2.6 s of idle playback.
+- **Full Right-Click Context Menu:** Switch audio tracks, speaker downmix (`5.1 → 2.0`), subtitle tracks, load `.srt`, open live Subtitle Style editor, adjust audio/subtitle sync (`±ms`), change aspect ratio (`Auto` / `16:9` / `21:9` / `4:3`), toggle GPU decoding (`hwdec`) & deinterlacing, playback speed (`0.5×–2.5×`), screenshots, Prev/Next video in folder, fullscreen, always-on-top, and `Throw to TV`.
+- **Series & Everyday Ergonomics:**
+  - **Previous / Next Episode (`PgUp` / `PgDn`):** Natural alphanumeric folder sorting (`S01E2` before `S01E10`) with automatic `.srt` matching.
+  - **Mouse Wheel Controls:** Scroll over video for Volume `±5%`; `Ctrl`/`Shift` + Scroll to seek `±5 s`.
+  - **Portable Auto-Resume:** Remembers last timestamp per file in `txcaster-preferences.json` and clears automatically upon completion.
+  - **Display Sleep Guard:** Inhibits display sleep/screensaver (`SetThreadExecutionState` on Windows, `stop-screensaver=yes` on Linux/macOS) while playing; releases immediately on pause/stop.
+  - **Live Local Telemetry Pill:** Displays active hardware decoder (`NVDEC`/`D3D11VA`/`VAAPI`/`VIDEOTOOLBOX`), live FPS, HDR tag, channel downmix (`5.1→2.0+`), and dropped frame counter.
+- **Zero-Footprint `libmpv` Setup:** Automatically detects `libmpv-2.dll` / `libmpv.so.2` / `libmpv.2.dylib`. On Windows, a 1-click portable downloader fetches the latest release (`.7z`) and extracts `libmpv-2.dll` right next to `txcaster.exe`.
+
+### Audio Intelligence (5.1 / 7.1 → 2.0 Dialogue+ & Night Mode)
+- **Dialogue-Boosted 5.1 / 7.1 → 2.0 Stereo Downmix:** Uses FFmpeg's clip-safe swresample matrix (`aresample=ochl=stereo:clev=1.414:slev=0.5:lfe_mix_level=0.35:rematrix_maxval=1.0`):
+  - **+3 dB Center boost (`clev=1.414`)** keeps voices crisp instead of buried under music/effects.
+  - **-6 dB Surrounds (`slev=0.5`)** preserves ambience cleanly.
+  - **LFE preservation (`lfe_mix_level=0.35`)** retains `.1` subwoofer punch instead of discarding it.
+  - **Peak normalization (`rematrix_maxval=1.0`)** prevents clipping on loud transients.
+- **Local Player Speaker Mix:** Automatically detects your OS speaker layout (`audio-channels=auto-safe`, `audio-normalize-downmix=yes`) with live right-click toggle between **Auto**, **Stereo 2.0 · Dialogue Boost (+3 dB)**, and **Stereo 2.0 · Standard**.
+- **Smart TV `Stereo 2.0+` Output:** Converts 5.1 / 7.1 audio on the fly to Dialogue-Boosted `AAC 2.0 (256k)` while keeping 4K video untouched (`-c:v copy`). Automatically skips re-encoding and stays **Direct Play** when the source is already 2.0 stereo.
+- **Night Mode (`N`):** Dynamic range audio normalization (`dynaudnorm`) tames late-night explosions and composes cleanly with `Stereo 2.0+`.
+
+### Smart TV / DLNA Casting Engine
+- **Universal UPnP `AVTransport:1` Compatibility:** Works with **Samsung Tizen**, **LG webOS**, **Sony Bravia / Android TV**, **Panasonic**, **Philips**, **Hisense**, **Kodi**, and any DLNA MediaRenderer.
+- **Triple-Layer TV Discovery & Home List:** Multi-interface SSDP multicast (`IP_MULTICAST_IF`), DIAL → DMR endpoint probing (`9197/dmr`, `7676`, `52323`, `55000`, `1400`), automatic `/24` LAN scan fallback when routers drop multicast, plus direct **Manual TV IP**. Persists discovered/manual TVs for instant startup without rescanning.
+- **Smart Direct Play & TV A/V Sync Guard:**
+  - Streams compatible `.mp4`/`.mkv` files directly with RFC 7233 HTTP `Range` (`206 Partial Content`) instant seeking.
+  - Automatically detects `HEV1`-tagged HEVC MP4s and non-faststart (`moov`-at-EOF) MP4s and switches to lossless FFmpeg remux (`-c:v copy -c:a copy`, `-noaccurate_seek`, `-avoid_negative_ts make_zero`) to prevent Smart TV A/V sync drift.
+  - Live audio transcoding for TV-incompatible codecs (**DTS**, **TrueHD**, **Opus**, **FLAC**, **PCM**) to **AC3 5.1 (640k)**, **AAC**, or **Stereo 2.0+** in **Matroska** or **MPEG-TS**.
+- **Multi-Audio & Subtitle Pipeline:**
+  - Full embedded audio track selector (`-map 0:a:{idx}?`) showing language, codec, channels, bitrate, and `[Transcode]` / `[Default]` tags.
+  - Automatic `.srt` matching & encoding detection (`chardetng` + `encoding_rs`: Windows-1250, UTF-8, ISO-8859-2 → clean UTF-8).
+  - Embedded MKV/MP4 subtitle inspection (`[SDH]`, `[Forced]`, `[Default]`), UTF-8 extraction for text tracks (`SRT`, `ASS`, `VTT`, `mov_text`), and lossless `-sn` stripping when subtitles are off.
+  - **Blu-ray PGS / DVD Bitmap Burn-in:** Two-Input Isolation eliminates TrueHD/Atmos `sub2video` stalls, with automatic 2.39:1 widescreen letterbox positioning.
+  - **GPU-Accelerated Burn-in:** Auto-probes **NVIDIA NVENC + D3D11VA**, **Intel QSV**, **AMD AMF**, and **Apple VideoToolbox** (~150 ms startup check) with automatic CPU `libx264` fallback.
+  - **Subtitle Style Studio:** Pick system fonts or load custom **`.ttf` / `.otf`** fonts, tune size, bold, color, outline/dark box, and bottom margin — applies **live in real time** in Local mode or via **Apply & Resume** for TV burn-in.
+- **RAM Read-Ahead Cache & Telemetry:** Byte-accurate `16–256 MB` RAM buffer (default `64 MB`) protects against Wi-Fi/disk dips; live HUD displays video bitrate (`Mb/s`), audio bitrate (`kb/s`), subtitle rate/mode, and cache fill `%`. Sends fast UPnP `Stop` on exit.
+
+### Interface & Footprint
+- **Portable-First Storage:** Zero Windows Registry reads/writes. When run from any writable directory, `txcaster-preferences.json`, `ffmpeg`/`ffprobe`, and `libmpv-2.dll` live directly next to the executable (falls back to OS user config dirs only if installed in a read-only system path). Temp files (`%TEMP%\txcaster_*`) are deleted automatically on exit.
+- **Borderless Native UI:** Frameless window with drag titlebar, cross-platform Drag & Drop, collapsible Event Log, 10 built-in themes (default: **Cinema Amber**), and instant **EN / CS / DE** localization.
+
+---
+
+## Local Player Shortcuts
+
+| Shortcut / Input | Action |
+| :--- | :--- |
+| `Space` / Left-Click Video | Play / Pause |
+| `F` / Double-Click Video | Toggle Fullscreen (`Esc` to exit) |
+| Right-Click Video | Context Menu (Audio, Speaker Mix, Subtitles, Video/Aspect, Speed, Throw to TV) |
+| `←` / `→` (`Shift` + `←`/`→`) | Seek `±10 s` (`±30 s` with `Shift`) |
+| `↑` / `↓` / Mouse Wheel | Volume `±5%` (0–150%) |
+| `Ctrl` or `Shift` + Mouse Wheel | Seek `±5 s` |
+| `,` / `.` | Frame-step back / forward |
+| `[` / `]` | Playback speed `0.5×–2.5×` |
+| `M` / `N` | Mute / Night Mode (`dynaudnorm`) |
+| `T` / `S` | Always-on-Top Mini-Player / Lossless PNG Screenshot (with subs) |
+| `PageUp` / `PageDown` | Previous / Next video in folder (natural sort) |
+
+---
+
 ## Download
 
-Grab standalone zero-dependency native binaries from **[GitHub Releases (`v1.1.1`)](https://github.com/tuxie80/txcaster/releases/latest)**:
+Grab standalone portable binaries from **[GitHub Releases (`v1.2.0`)](https://github.com/tuxie80/txcaster/releases/latest)**:
 
-| Platform | Download | Notes |
+| Platform | Binary | Notes |
 | :--- | :--- | :--- |
-| **Windows (x64)** | [`txcaster-v1.1.1-windows-x86_64.exe`](https://github.com/tuxie80/txcaster/releases/download/v1.1.1/txcaster-v1.1.1-windows-x86_64.exe) / [`.zip`](https://github.com/tuxie80/txcaster/releases/download/v1.1.1/txcaster-v1.1.1-windows-x86_64.zip) | Single standalone `.exe`, D3D11VA + NVENC / QSV / AMF GPU burn-in |
-| **macOS (Apple Silicon)** | [`txcaster-v1.1.1-macos-arm64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.1.1/txcaster-v1.1.1-macos-arm64.tar.gz) | Native `arm64` binary with Apple VideoToolbox GPU burn-in |
-| **macOS (Intel)** | [`txcaster-v1.1.1-macos-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.1.1/txcaster-v1.1.1-macos-x86_64.tar.gz) | Native `x86_64` binary |
-| **Linux (x86_64)** | [`txcaster-v1.1.1-linux-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.1.1/txcaster-v1.1.1-linux-x86_64.tar.gz) | Native ELF binary (X11 / Wayland) |
-
-> **Zero setup & 100% portable:** TxCaster is distributed strictly as a standalone portable binary — **no installer, zero Windows Registry entries, no background services, and no shortcuts**. Both `txcaster-preferences.json` and auto-downloaded `ffmpeg` / `ffprobe` are stored directly next to the executable when its folder is writable, so deleting that folder removes TxCaster completely with zero leftovers.
+| **Windows (x64)** | [`txcaster-v1.2.0-windows-x86_64.exe`](https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-windows-x86_64.exe) · [`.zip`](https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-windows-x86_64.zip) | Standalone `.exe`; 1-click portable FFmpeg & `libmpv-2.dll` setup |
+| **macOS (Apple Silicon)** | [`txcaster-v1.2.0-macos-arm64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-macos-arm64.tar.gz) | Native `arm64`, VideoToolbox GPU burn-in; `brew install mpv` for local player |
+| **macOS (Intel)** | [`txcaster-v1.2.0-macos-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-macos-x86_64.tar.gz) | Native `x86_64`; `brew install mpv` for local player |
+| **Linux (x86_64)** | [`txcaster-v1.2.0-linux-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-linux-x86_64.tar.gz) | Native ELF (X11/Wayland); `libmpv2` / `mpv-libs` for local player |
 
 ---
 
-## Portable & Zero-Footprint Storage
-
-TxCaster is engineered to leave no clutter behind on your system:
-
-- **Windows Registry:** Zero reads or writes (no context-menu keys, no startup keys, no uninstall entries).
-- **Portable-First Storage (Default):** When run from any writable folder (e.g. `D:\Apps\TxCaster\`), **all persistent files stay inside that folder**:
-  - `txcaster-preferences.json` — saved theme, language, subtitle style, RAM cache size, and Home TV list.
-  - `ffmpeg` / `ffprobe` — only created if you click **Download Now** in the FFmpeg setup modal.
-- **Read-Only Folder Fallback:** Only if the executable sits in a read-only system directory (such as `Program Files` or `/usr/local/bin`) does TxCaster fall back to standard per-user directories:
-  - **Windows:** `%APPDATA%\TxCaster\preferences.json` and `%LOCALAPPDATA%\TxCaster\bin\`
-  - **macOS:** `~/Library/Application Support/TxCaster/`
-  - **Linux:** `~/.config/txcaster/` and `~/.local/share/txcaster/bin/`
-- **Temporary Files (Auto-Cleaned):** Runtime subtitle conversions and FFmpeg download archives use OS temp folders (`%TEMP%\txcaster_*`) and are automatically deleted on exit / after extraction.
-
----
-
-## Highlights
-
-### Works With Any DLNA / UPnP Smart TV
-- **Generic UPnP MediaRenderer (`AVTransport:1`):** Works with **Samsung Tizen**, **LG webOS**, **Sony Bravia / Android TV**, **Panasonic**, **Philips**, **Hisense**, **Kodi**, and any DLNA renderer.
-- **Triple-Layer Discovery & Saved Home TVs:** Multi-interface SSDP multicast (`IP_MULTICAST_IF`), automatic DIAL → DMR endpoint probing (`9197/dmr`, `7676`, `52323`, `55000`, `1400`), automatic fast `/24` LAN TCP scan fallback when routers block multicast, plus direct **Manual TV IP** connection. Discovered and manual TVs are persisted across restarts (**Home TVs** list with **Scan & Add**, **Refresh All**, **Clear All**, and per-TV delete) for instant startup without rescanning.
-- **Clean Exit:** Sends a fast short-timeout UPnP `Stop` when closing the app so your TV stops cleanly instead of playing stale buffer or showing a network error.
-
-### 4K Stream Copy, Multi-Audio & GPU-Accelerated Burn-in
-- **Smart Direct Play, TV A/V Sync Guard & Real-Time FFmpeg Engine:** Serves compatible `.mp4`/`.mkv` files directly with full RFC 7233 HTTP `Range` (`206 Partial Content`) instant seeking. Automatically detects `HEV1`-tagged or non-faststart (`moov` at EOF) MP4s and switches to lossless FFmpeg remux (`-c:v copy -c:a copy`) for locked TV A/V sync, while converting incompatible audio (**DTS**, **TrueHD**, **Opus**, **FLAC**) live to **AC3 5.1 (640k)** or **AAC** in **Matroska** or **MPEG-TS**.
-- **Multi-Audio Track Selector:** Lists every embedded audio track with language, codec, channels, bitrate, title, and `[Transcode]` / `[Default]` tags, mapping the exact selected track (`-map 0:a:{idx}?`).
-- **GPU Hardware-Accelerated Burn-in & PGS Overlay:** Auto-probes available H.264 hardware encoders at startup (~150 ms) — **NVIDIA NVENC (`h264_nvenc` + D3D11VA)**, **Intel QSV (`h264_qsv`)**, **AMD AMF (`h264_amf`)**, and **Apple VideoToolbox (`h264_videotoolbox`)** — for smooth real-time 4K subtitle burn-in, with automatic **CPU (`libx264`)** fallback (downscaling 4K to 1080p on CPU-only hardware).
-
-### External SRT, Embedded MKV / PGS & Subtitle Style Studio
-- **Automatic `.srt` Detection & Encoding Fix:** Finds matching `.srt` subtitles next to your movie, detects **Windows-1250**, **UTF-8**, **ISO-8859-2**, etc. via Firefox's `chardetng` + `encoding_rs` engine with Central-European heuristics, and serves clean UTF-8 (stripping inline `<font>` overrides).
-- **Embedded MKV / MP4 Subtitles & Blu-ray PGS / DVD Overlay:** Inspects embedded tracks with `[SDH]`, `[Forced]`, and `[Default]` badges, extracts embedded text tracks (`SRT`, `ASS/SSA`, `WebVTT`, `mov_text`) to clean UTF-8 SRT, and losslessly strips unwanted embedded tracks (`-sn`) so Smart TVs never force-show the wrong track. For image-based **Blu-ray PGS / DVD** subtitles, Two-Input Isolation avoids TrueHD/Atmos `sub2video` stalls and scales bitmaps with 2.39:1 widescreen letterbox compensation.
-- **Universal Delivery + Subtitle Style Studio:** Sends Samsung `CaptionInfoEx` + `CaptionInfo.sec`, LG/Sony `pv:subtitleFileUri`, and standard DLNA `text/srt` headers simultaneously — or switch to **Burn-in** with the built-in **Subtitle Style…** live-preview studio: pick system fonts or load any **`.ttf` / `.otf`** font, tune size, bold, sRGB color, **Outline + Shadow** or **Dark Cinema Box** backdrop, outline width, and bottom margin (also adjusts PGS scale & height), then click **Apply & Resume** to restart seamlessly at the exact paused timestamp.
-
-### RAM Read-Ahead Cache, Transport Deck & Live Telemetry
-- **Configurable RAM Cache (16–256 MB):** Byte-accurate read-ahead buffer (`16` / `32` / `64` / `128` / `256 MB`, default `64 MB`) protects playback against Wi-Fi dips or disk spikes, with clean HTTP/1.1 chunked EOF (`0\r\n\r\n`) and instant FFmpeg cleanup on Stop.
-- **Full Transport Deck & Live Stream Telemetry HUD:** Play, Pause, Stop, ±30s skip, clickable remaining/elapsed time toggle, interactive hover-preview scrubber (with automatic FFmpeg `-ss` server-side seek and PTS-synced burned subtitles), plus a real-time monospace HUD showing live **Video bitrate (`Mb/s`)**, **Audio bitrate (`kb/s`)**, **Subtitle rate/mode**, and **RAM Cache fill `%`**.
-
-### Borderless Studio Design, 10 Themes & 3 Languages
-- **Borderless Studio Window:** Frameless window with TxPlayer-style traffic-light controls (Close / Minimize / Maximize), full titlebar drag zone, native cross-platform Drag & Drop, and a collapsible Event Log.
-- **10 Built-In Themes:** **Cinema Amber (Default Dark)**, Obsidian Studio, Studio Reference, Tokyo Night, Tokyo Night Storm, Solarized Dark, Solarized Light, Nord, Catppuccin Mocha, and Gruvbox Dark.
-- **Multilingual UI:** Instant live switcher between **English (`EN`)**, **Čeština (`CS`)**, and **Deutsch (`DE`)**.
-- **100% Free, Native & Local:** Pure Rust (`eframe`/`egui 0.37`), zero Python, zero Electron, zero cloud, zero telemetry.
-
----
-
-## Build from Source & Release Versioning
+## Build from Source & CLI
 
 ```bash
 # Run unit tests & launch release build (Rust 1.95+)
 cargo test && cargo run --release
 ```
 
-### CLI Options
 ```bash
-txcaster [video_file] [--autoplay] [--theme <name>] [--lang en|cs|de] [--version]
+# CLI usage
+txcaster [video_file] [--local] [--autoplay] [--theme <name>] [--lang en|cs|de] [--version]
 ```
 
-> **Linux dev deps (Debian/Ubuntu):** `libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev pkg-config`
-
-**Versioning & Manual-Only Releases:**  
-GitHub Actions (`.github/workflows/release.yml`) **never runs on regular commits**. Releases are triggered exclusively when an explicit semantic version tag (`vX.Y.Z`, matching `Cargo.toml`) is pushed or via manual workflow dispatch:
-
-```powershell
-# Bump version across Cargo.toml, README.md, and web/index.html + force tag & release:
-.\scripts\bump-version.ps1 -Version 1.1.1 -Release
-```
-
----
-
-## More Themes
-
-| Tokyo Night (DE) | Solarized Light |
-| :---: | :---: |
-| ![Tokyo Night](docs/screenshots/txcaster-tokyo-night.jpg) | ![Solarized Light](docs/screenshots/txcaster-solarized-light.jpg) |
+- **Linux build deps (Debian/Ubuntu):** `libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev pkg-config`
+- **Linux local player runtime:** `sudo apt install libmpv2` (or `sudo dnf install mpv-libs` / `sudo pacman -S mpv`) — dynamically loaded at runtime, not required to compile.
+- **Releases:** GitHub Actions (`.github/workflows/release.yml`) runs only on explicit version tags (`vX.Y.Z`) or manual dispatch:
+  ```powershell
+  .\scripts\bump-version.ps1 -Version 1.2.0 -Release
+  ```

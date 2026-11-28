@@ -17,6 +17,13 @@ pub enum Icon {
     Buffer,
     Clear,
     Terminal,
+    Monitor,
+    Fullscreen,
+    ExitFullscreen,
+    VolumeMute,
+    Pin,
+    Moon,
+    Camera,
 }
 
 fn snap_px(v: f32, ppp: f32) -> f32 {
@@ -218,6 +225,95 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 [
                     pos2(r.center().x, mid_y + r.height() * 0.16),
                     pos2(r.right() - r.width() * 0.20, mid_y + r.height() * 0.16),
+                ],
+                stroke,
+            );
+        }
+        Icon::Monitor => {
+            // Crisp desktop display monitor with stand
+            let scr = snap_rect(
+                Rect::from_center_size(pos2(c.x, c.y - s * 0.08), vec2(s * 0.82, s * 0.56)),
+                ppp,
+            );
+            painter.rect_stroke(scr, 2.0, stroke, StrokeKind::Inside);
+            painter.line_segment(
+                [pos2(c.x, scr.bottom()), pos2(c.x, scr.bottom() + s * 0.15)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.22, scr.bottom() + s * 0.16),
+                    pos2(c.x + s * 0.22, scr.bottom() + s * 0.16),
+                ],
+                stroke,
+            );
+        }
+        Icon::Fullscreen => {
+            let d = s * 0.36;
+            let k = s * 0.20;
+            // 4 outward corner brackets
+            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = pos2(c.x + sx * d, c.y + sy * d);
+                painter.line_segment([corner, pos2(corner.x - sx * k, corner.y)], stroke);
+                painter.line_segment([corner, pos2(corner.x, corner.y - sy * k)], stroke);
+            }
+        }
+        Icon::ExitFullscreen => {
+            let d = s * 0.16;
+            let k = s * 0.20;
+            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = pos2(c.x + sx * d, c.y + sy * d);
+                painter.line_segment([corner, pos2(corner.x + sx * k, corner.y)], stroke);
+                painter.line_segment([corner, pos2(corner.x, corner.y + sy * k)], stroke);
+            }
+        }
+        Icon::VolumeMute => {
+            let sx = c.x - s * 0.36;
+            let spk = vec![
+                pos2(sx, c.y - s * 0.14),
+                pos2(sx + s * 0.18, c.y - s * 0.14),
+                pos2(sx + s * 0.38, c.y - s * 0.32),
+                pos2(sx + s * 0.38, c.y + s * 0.32),
+                pos2(sx + s * 0.18, c.y + s * 0.14),
+                pos2(sx, c.y + s * 0.14),
+            ];
+            painter.add(Shape::convex_polygon(spk, color, Stroke::NONE));
+            let x0 = c.x + s * 0.12;
+            let d = s * 0.16;
+            painter.line_segment([pos2(x0, c.y - d), pos2(x0 + d * 2.0, c.y + d)], stroke);
+            painter.line_segment([pos2(x0 + d * 2.0, c.y - d), pos2(x0, c.y + d)], stroke);
+        }
+        Icon::Pin => {
+            // Minimal thumbtack / always-on-top pin
+            let top = pos2(c.x, c.y - s * 0.32);
+            painter.line_segment([pos2(c.x - s * 0.22, top.y), pos2(c.x + s * 0.22, top.y)], stroke);
+            painter.line_segment([pos2(c.x - s * 0.14, top.y), pos2(c.x - s * 0.24, c.y + s * 0.06)], stroke);
+            painter.line_segment([pos2(c.x + s * 0.14, top.y), pos2(c.x + s * 0.24, c.y + s * 0.06)], stroke);
+            painter.line_segment([pos2(c.x - s * 0.28, c.y + s * 0.06), pos2(c.x + s * 0.28, c.y + s * 0.06)], stroke);
+            painter.line_segment([pos2(c.x, c.y + s * 0.06), pos2(c.x, c.y + s * 0.38)], stroke);
+        }
+        Icon::Moon => {
+            // Crescent moon for Night Mode audio normalization
+            let r = s * 0.32;
+            let mut pts = Vec::with_capacity(14);
+            for i in 0..=12 {
+                let a = 0.55 + (i as f32 / 12.0) * 4.5;
+                pts.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+            }
+            painter.add(Shape::line(pts, stroke));
+        }
+        Icon::Camera => {
+            // Snapshot camera icon
+            let r = snap_rect(
+                Rect::from_center_size(pos2(c.x, c.y + s * 0.04), vec2(s * 0.80, s * 0.54)),
+                ppp,
+            );
+            painter.rect_stroke(r, 2.5, stroke, StrokeKind::Inside);
+            painter.circle_stroke(r.center(), s * 0.15, stroke);
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.14, r.top() - s * 0.08),
+                    pos2(c.x + s * 0.14, r.top() - s * 0.08),
                 ],
                 stroke,
             );

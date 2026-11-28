@@ -6,6 +6,7 @@ mod gui;
 mod http_server;
 mod i18n;
 mod icons;
+mod mpv_player;
 mod net_utils;
 mod prefs;
 mod subtitles;
@@ -34,6 +35,7 @@ fn main() -> eframe::Result<()> {
     let mut cfg = gui::LaunchConfig {
         initial_file: None,
         autoplay: false,
+        start_local: false,
         theme_override: None,
         lang_override: None,
         screenshot_out: None,
@@ -43,6 +45,7 @@ fn main() -> eframe::Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--autoplay" => cfg.autoplay = true,
+            "--local" => cfg.start_local = true,
             "--version" | "-V" => {
                 println!("TxCaster v{APP_VERSION}");
                 return Ok(());
@@ -90,6 +93,20 @@ fn main() -> eframe::Result<()> {
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
+    }
+
+    // On Linux X11, enforce VBlank synchronization at the Mesa / NVIDIA OpenGL driver level
+    // BEFORE eframe creates the GL context so fullscreen local playback is tear-free even
+    // when a compositor unredirects fullscreen windows. (Wayland is tear-free by protocol.)
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("__GL_SYNC_TO_VBLANK").is_none() {
+            // Safety: single-threaded startup before spawning any worker threads.
+            unsafe { std::env::set_var("__GL_SYNC_TO_VBLANK", "1") };
+        }
+        if std::env::var_os("vblank_mode").is_none() {
+            unsafe { std::env::set_var("vblank_mode", "3") };
+        }
     }
 
     let options = eframe::NativeOptions {

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::dlna::TVDevice;
 use crate::ffmpeg::{AudioTarget, ContainerFormat, SubtitleStyle};
 use crate::i18n::Lang;
+use crate::mpv_player::AudioMixMode;
 use crate::theme::ThemeId;
 
 pub const PORTABLE_PREFS_FILE: &str = "txcaster-preferences.json";
@@ -26,6 +28,10 @@ pub struct Preferences {
     pub subtitle_style: SubtitleStyle,
     pub saved_tvs: Vec<TVDevice>,
     pub last_selected_tv_url: Option<String>,
+    pub local_volume: f64,
+    pub local_audio_mix: AudioMixMode,
+    pub local_night_mode: bool,
+    pub resume_positions: HashMap<String, f64>,
 }
 
 impl Default for Preferences {
@@ -44,7 +50,36 @@ impl Default for Preferences {
             subtitle_style: SubtitleStyle::default(),
             saved_tvs: Vec::new(),
             last_selected_tv_url: None,
+            local_volume: 100.0,
+            local_audio_mix: AudioMixMode::Auto,
+            local_night_mode: false,
+            resume_positions: HashMap::new(),
         }
+    }
+}
+
+impl Preferences {
+    pub fn record_resume_position(&mut self, path: &Path, pos_sec: f64, duration_sec: f64) {
+        let key = path.to_string_lossy().into_owned();
+        if duration_sec > 30.0 && pos_sec > 10.0 && (duration_sec - pos_sec) > 15.0 {
+            self.resume_positions.insert(key, pos_sec);
+            if self.resume_positions.len() > 50 {
+                // Keep preferences compact
+                let excess = self.resume_positions.len() - 50;
+                let keys: Vec<String> = self.resume_positions.keys().take(excess).cloned().collect();
+                for k in keys {
+                    self.resume_positions.remove(&k);
+                }
+            }
+        } else if duration_sec > 30.0 && (duration_sec - pos_sec) <= 15.0 {
+            // Finished watching — clear saved resume point
+            self.resume_positions.remove(&key);
+        }
+    }
+
+    pub fn get_resume_position(&self, path: &Path) -> Option<f64> {
+        let key = path.to_string_lossy();
+        self.resume_positions.get(key.as_ref()).copied().filter(|&t| t > 10.0)
     }
 }
 
@@ -154,5 +189,19 @@ mod tests {
         assert_eq!(resolved_fallback, fallback);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resume_position_records_and_clears_near_end() {
+        let mut prefs = Preferences::default();
+        let p = PathBuf::from(r"D:\Videos\sample.mkv");
+        prefs.record_resume_position(&p, 5.0, 3600.0);
+        assert_eq!(prefs.get_resume_position(&p), None);
+
+        prefs.record_resume_position(&p, 420.5, 3600.0);
+        assert_eq!(prefs.get_resume_position(&p), Some(420.5));
+
+        prefs.record_resume_position(&p, 3592.0, 3600.0);
+        assert_eq!(prefs.get_resume_position(&p), None);
     }
 }

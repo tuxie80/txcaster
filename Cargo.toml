@@ -1,6 +1,6 @@
 [package]
 name = "txcaster"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "TxCaster — Fast, 100% free native Rust DLNA/UPnP Smart TV video & subtitle caster"
@@ -21,6 +21,8 @@ url = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tar = "0.4"
 lzma-rs = "0.3"
+sevenz-rust = { version = "0.6", default-features = false }
+libloading = "0.8"
 chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
 

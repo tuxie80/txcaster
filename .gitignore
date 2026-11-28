@@ -7,8 +7,13 @@
 /txcaster.exe
 /txcaster
 /txcaster-preferences.json
+/libmpv-2.dll
+/mpv-2.dll
+/libmpv.so*
+/libmpv*.dylib
 *.zip
 *.tar.xz
+*.7z
 *.part
 __pycache__/
 .DS_Store

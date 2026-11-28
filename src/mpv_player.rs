@@ -1,0 +1,1480 @@
+use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use eframe::egui;
+use eframe::glow::{self, HasContext as _};
+use libloading::Library;
+use reqwest::blocking::Client;
+
+use crate::APP_VERSION;
+use crate::ffmpeg::{
+    DIALOGUE_DOWNMIX_AF, SubtitleBgStyle, SubtitleStyle, clean_abs_path, detect_os_and_arch,
+    get_ffmpeg_install_dir, get_ffmpeg_user_fallback_dir,
+};
+use serde::{Deserialize, Serialize};
+
+// =============================================================================
+// libmpv v2 C ABI definitions (loaded dynamically at runtime via `libloading`)
+// =============================================================================
+
+const MPV_FORMAT_FLAG: c_int = 3;
+const MPV_FORMAT_INT64: c_int = 4;
+const MPV_FORMAT_DOUBLE: c_int = 5;
+
+const MPV_RENDER_PARAM_INVALID: c_int = 0;
+const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
+const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
+const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
+const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
+const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
+
+const MPV_RENDER_UPDATE_FRAME: u64 = 1;
+
+#[repr(C)]
+struct MpvRenderParam {
+    param_type: c_int,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct MpvOpenglInitParams {
+    get_proc_address: unsafe extern "C" fn(ctx: *mut c_void, name: *const c_char) -> *mut c_void,
+    get_proc_address_ctx: *mut c_void,
+}
+
+#[repr(C)]
+struct MpvOpenglFbo {
+    fbo: c_int,
+    w: c_int,
+    h: c_int,
+    internal_format: c_int,
+}
+
+type FnMpvCreate = unsafe extern "C" fn() -> *mut c_void;
+type FnMpvInitialize = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnMpvTerminateDestroy = unsafe extern "C" fn(*mut c_void);
+type FnMpvSetOptionString = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+type FnMpvSetPropertyString = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+type FnMpvSetProperty = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
+type FnMpvGetProperty = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int;
+type FnMpvGetPropertyString = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
+type FnMpvFree = unsafe extern "C" fn(*mut c_void);
+type FnMpvCommand = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
+type FnMpvCommandAsync = unsafe extern "C" fn(*mut c_void, u64, *const *const c_char) -> c_int;
+type FnMpvWaitEvent = unsafe extern "C" fn(*mut c_void, c_double) -> *const c_void;
+type FnMpvRenderContextCreate =
+    unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const MpvRenderParam) -> c_int;
+type FnMpvRenderContextSetUpdateCb =
+    unsafe extern "C" fn(*mut c_void, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void);
+type FnMpvRenderContextUpdate = unsafe extern "C" fn(*mut c_void) -> u64;
+type FnMpvRenderContextRender = unsafe extern "C" fn(*mut c_void, *const MpvRenderParam) -> c_int;
+type FnMpvRenderContextReportSwap = unsafe extern "C" fn(*mut c_void);
+type FnMpvRenderContextFree = unsafe extern "C" fn(*mut c_void);
+
+struct MpvApi {
+    _lib: Library,
+    create: FnMpvCreate,
+    initialize: FnMpvInitialize,
+    terminate_destroy: FnMpvTerminateDestroy,
+    set_option_string: FnMpvSetOptionString,
+    set_property_string: FnMpvSetPropertyString,
+    set_property: FnMpvSetProperty,
+    get_property: FnMpvGetProperty,
+    get_property_string: FnMpvGetPropertyString,
+    free: FnMpvFree,
+    command: FnMpvCommand,
+    command_async: FnMpvCommandAsync,
+    wait_event: FnMpvWaitEvent,
+    render_context_create: FnMpvRenderContextCreate,
+    render_context_set_update_callback: FnMpvRenderContextSetUpdateCb,
+    render_context_update: FnMpvRenderContextUpdate,
+    render_context_render: FnMpvRenderContextRender,
+    render_context_report_swap: FnMpvRenderContextReportSwap,
+    render_context_free: FnMpvRenderContextFree,
+}
+
+impl MpvApi {
+    fn load(path: &Path) -> Result<Self, String> {
+        unsafe {
+            let lib = Library::new(path)
+                .map_err(|e| format!("Failed to load libmpv ({}): {e}", path.display()))?;
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {
+                    *lib.get::<$ty>($name)
+                        .map_err(|e| format!("Missing libmpv symbol {}: {e}", String::from_utf8_lossy($name)))?
+                };
+            }
+            Ok(Self {
+                create: sym!(b"mpv_create\0", FnMpvCreate),
+                initialize: sym!(b"mpv_initialize\0", FnMpvInitialize),
+                terminate_destroy: sym!(b"mpv_terminate_destroy\0", FnMpvTerminateDestroy),
+                set_option_string: sym!(b"mpv_set_option_string\0", FnMpvSetOptionString),
+                set_property_string: sym!(b"mpv_set_property_string\0", FnMpvSetPropertyString),
+                set_property: sym!(b"mpv_set_property\0", FnMpvSetProperty),
+                get_property: sym!(b"mpv_get_property\0", FnMpvGetProperty),
+                get_property_string: sym!(b"mpv_get_property_string\0", FnMpvGetPropertyString),
+                free: sym!(b"mpv_free\0", FnMpvFree),
+                command: sym!(b"mpv_command\0", FnMpvCommand),
+                command_async: sym!(b"mpv_command_async\0", FnMpvCommandAsync),
+                wait_event: sym!(b"mpv_wait_event\0", FnMpvWaitEvent),
+                render_context_create: sym!(b"mpv_render_context_create\0", FnMpvRenderContextCreate),
+                render_context_set_update_callback: sym!(
+                    b"mpv_render_context_set_update_callback\0",
+                    FnMpvRenderContextSetUpdateCb
+                ),
+                render_context_update: sym!(b"mpv_render_context_update\0", FnMpvRenderContextUpdate),
+                render_context_render: sym!(b"mpv_render_context_render\0", FnMpvRenderContextRender),
+                render_context_report_swap: sym!(
+                    b"mpv_render_context_report_swap\0",
+                    FnMpvRenderContextReportSwap
+                ),
+                render_context_free: sym!(b"mpv_render_context_free\0", FnMpvRenderContextFree),
+                _lib: lib,
+            })
+        }
+    }
+}
+
+// =============================================================================
+// Cross-platform OpenGL GetProcAddress bridge for libmpv
+// =============================================================================
+
+#[cfg(windows)]
+struct GlProcLoader {
+    _opengl32: Library,
+    _kernel32: Library,
+    wgl_get_proc: unsafe extern "system" fn(*const c_char) -> *mut c_void,
+    get_proc_addr: unsafe extern "system" fn(*mut c_void, *const c_char) -> *mut c_void,
+    opengl32_handle: *mut c_void,
+}
+
+#[cfg(windows)]
+impl GlProcLoader {
+    fn new() -> Option<Self> {
+        unsafe {
+            let opengl32 = Library::new("opengl32.dll").ok()?;
+            let kernel32 = Library::new("kernel32.dll").ok()?;
+            let wgl_get_proc = *opengl32
+                .get::<unsafe extern "system" fn(*const c_char) -> *mut c_void>(b"wglGetProcAddress\0")
+                .ok()?;
+            let get_proc_addr = *kernel32
+                .get::<unsafe extern "system" fn(*mut c_void, *const c_char) -> *mut c_void>(b"GetProcAddress\0")
+                .ok()?;
+            let get_mod = *kernel32
+                .get::<unsafe extern "system" fn(*const c_char) -> *mut c_void>(b"GetModuleHandleA\0")
+                .ok()?;
+            let opengl32_handle = get_mod(c"opengl32.dll".as_ptr());
+            if opengl32_handle.is_null() {
+                return None;
+            }
+            Some(Self {
+                _opengl32: opengl32,
+                _kernel32: kernel32,
+                wgl_get_proc,
+                get_proc_addr,
+                opengl32_handle,
+            })
+        }
+    }
+
+    unsafe fn get(&self, name: *const c_char) -> *mut c_void {
+        unsafe {
+            let p = (self.wgl_get_proc)(name);
+            let addr = p as usize;
+            if addr != 0 && addr != 1 && addr != 2 && addr != 3 && addr != usize::MAX {
+                return p;
+            }
+            (self.get_proc_addr)(self.opengl32_handle, name)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct GlProcLoader {
+    _egl: Option<Library>,
+    _gl: Option<Library>,
+    egl_get_proc: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    glx_get_proc: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+}
+
+#[cfg(target_os = "linux")]
+impl GlProcLoader {
+    fn new() -> Option<Self> {
+        unsafe {
+            let egl = Library::new("libEGL.so.1").or_else(|_| Library::new("libEGL.so")).ok();
+            let egl_get_proc = egl
+                .as_ref()
+                .and_then(|l| l.get::<unsafe extern "C" fn(*const c_char) -> *mut c_void>(b"eglGetProcAddress\0").ok())
+                .map(|s| *s);
+            let gl = Library::new("libGL.so.1").or_else(|_| Library::new("libGL.so")).ok();
+            let glx_get_proc = gl.as_ref().and_then(|l| {
+                l.get::<unsafe extern "C" fn(*const c_char) -> *mut c_void>(b"glXGetProcAddressARB\0")
+                    .or_else(|_| l.get(b"glXGetProcAddress\0"))
+                    .ok()
+                    .map(|s| *s)
+            });
+            if egl_get_proc.is_none() && glx_get_proc.is_none() {
+                return None;
+            }
+            Some(Self {
+                _egl: egl,
+                _gl: gl,
+                egl_get_proc,
+                glx_get_proc,
+            })
+        }
+    }
+
+    unsafe fn get(&self, name: *const c_char) -> *mut c_void {
+        unsafe {
+            if let Some(f) = self.egl_get_proc {
+                let p = f(name);
+                if !p.is_null() {
+                    return p;
+                }
+            }
+            if let Some(f) = self.glx_get_proc {
+                let p = f(name);
+                if !p.is_null() {
+                    return p;
+                }
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct GlProcLoader {
+    gl: Library,
+}
+
+#[cfg(target_os = "macos")]
+impl GlProcLoader {
+    fn new() -> Option<Self> {
+        unsafe {
+            let gl = Library::new("/System/Library/Frameworks/OpenGL.framework/OpenGL").ok()?;
+            Some(Self { gl })
+        }
+    }
+
+    unsafe fn get(&self, name: *const c_char) -> *mut c_void {
+        unsafe {
+            let Ok(name_str) = CStr::from_ptr(name).to_str() else {
+                return std::ptr::null_mut();
+            };
+            let mut bytes = name_str.as_bytes().to_vec();
+            bytes.push(0);
+            self.gl
+                .get::<unsafe extern "C" fn()>(&bytes)
+                .map(|sym| (*sym) as *mut c_void)
+                .unwrap_or(std::ptr::null_mut())
+        }
+    }
+}
+
+unsafe extern "C" fn gl_get_proc_address_trampoline(
+    ctx: *mut c_void,
+    name: *const c_char,
+) -> *mut c_void {
+    if ctx.is_null() || name.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let loader = &*(ctx as *const GlProcLoader);
+        loader.get(name)
+    }
+}
+
+// =============================================================================
+// Render Update Callback Context
+// =============================================================================
+
+struct WakeCtx {
+    needs_frame: AtomicBool,
+    egui_ctx: egui::Context,
+}
+
+unsafe extern "C" fn mpv_update_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    unsafe {
+        let wake = &*(ctx as *const WakeCtx);
+        wake.needs_frame.store(true, Ordering::Release);
+        wake.egui_ctx.request_repaint();
+    }
+}
+
+// =============================================================================
+// Local Playback State & Engine
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioMixMode {
+    /// Automatically matches OS speaker layout (2.0 / 5.1 / 7.1) with clip-safe downmixing.
+    #[default]
+    Auto,
+    /// Forces 2.0 stereo downmix with +3 dB Center dialogue boost & LFE bass preservation.
+    StereoDialogue,
+    /// Forces flat standard 2.0 stereo downmix.
+    StereoFlat,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LocalPlaybackSnapshot {
+    pub time_pos: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub eof_reached: bool,
+    pub fps: f64,
+    pub dropped_frames: i64,
+    pub hwdec_current: String,
+    pub video_bitrate: f64,
+    pub audio_bitrate: f64,
+    pub primaries: String,
+    pub audio_src_channels: i64,
+    pub audio_out_channels: i64,
+    pub volume: f64,
+    pub muted: bool,
+}
+
+struct GlRenderState {
+    render_ctx: *mut c_void,
+    _proc_loader: Option<Box<GlProcLoader>>,
+    fbo: Option<glow::NativeFramebuffer>,
+    tex: Option<glow::NativeTexture>,
+    fbo_w: i32,
+    fbo_h: i32,
+    init_failed: bool,
+}
+
+// Safety: `GlRenderState` is ONLY accessed inside the single OpenGL paint thread via `Arc<Mutex<...>>`.
+unsafe impl Send for GlRenderState {}
+
+pub struct MpvShared {
+    api: MpvApi,
+    handle: *mut c_void,
+    wake: Box<WakeCtx>,
+    gl_state: Mutex<GlRenderState>,
+    render_ready: AtomicBool,
+    destroyed: AtomicBool,
+}
+
+// Safety: libmpv `mpv_handle` is explicitly documented thread-safe for all property/command calls,
+// and `gl_state` is guarded by a `Mutex` and only accessed on the GL thread.
+unsafe impl Send for MpvShared {}
+unsafe impl Sync for MpvShared {}
+
+impl MpvShared {
+    fn set_opt(&self, name: &str, val: &str) {
+        if let (Ok(n), Ok(v)) = (CString::new(name), CString::new(val)) {
+            unsafe {
+                (self.api.set_option_string)(self.handle, n.as_ptr(), v.as_ptr());
+            }
+        }
+    }
+
+    pub fn set_prop_str(&self, name: &str, val: &str) {
+        if self.destroyed.load(Ordering::Acquire) {
+            return;
+        }
+        if let (Ok(n), Ok(v)) = (CString::new(name), CString::new(val)) {
+            unsafe {
+                (self.api.set_property_string)(self.handle, n.as_ptr(), v.as_ptr());
+            }
+        }
+    }
+
+    pub fn set_prop_bool(&self, name: &str, val: bool) {
+        if self.destroyed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(n) = CString::new(name) {
+            let mut flag: c_int = if val { 1 } else { 0 };
+            unsafe {
+                (self.api.set_property)(
+                    self.handle,
+                    n.as_ptr(),
+                    MPV_FORMAT_FLAG,
+                    (&mut flag as *mut c_int).cast(),
+                );
+            }
+        }
+    }
+
+    pub fn set_prop_f64(&self, name: &str, val: f64) {
+        if self.destroyed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(n) = CString::new(name) {
+            let mut v: c_double = val;
+            unsafe {
+                (self.api.set_property)(
+                    self.handle,
+                    n.as_ptr(),
+                    MPV_FORMAT_DOUBLE,
+                    (&mut v as *mut c_double).cast(),
+                );
+            }
+        }
+    }
+
+    pub fn get_prop_f64(&self, name: &str) -> Option<f64> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
+        let n = CString::new(name).ok()?;
+        let mut out: c_double = 0.0;
+        let rc = unsafe {
+            (self.api.get_property)(
+                self.handle,
+                n.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                (&mut out as *mut c_double).cast(),
+            )
+        };
+        if rc == 0 { Some(out) } else { None }
+    }
+
+    pub fn get_prop_i64(&self, name: &str) -> Option<i64> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
+        let n = CString::new(name).ok()?;
+        let mut out: i64 = 0;
+        let rc = unsafe {
+            (self.api.get_property)(
+                self.handle,
+                n.as_ptr(),
+                MPV_FORMAT_INT64,
+                (&mut out as *mut i64).cast(),
+            )
+        };
+        if rc == 0 { Some(out) } else { None }
+    }
+
+    pub fn get_prop_bool(&self, name: &str) -> Option<bool> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
+        let n = CString::new(name).ok()?;
+        let mut out: c_int = 0;
+        let rc = unsafe {
+            (self.api.get_property)(
+                self.handle,
+                n.as_ptr(),
+                MPV_FORMAT_FLAG,
+                (&mut out as *mut c_int).cast(),
+            )
+        };
+        if rc == 0 { Some(out != 0) } else { None }
+    }
+
+    pub fn get_prop_string(&self, name: &str) -> Option<String> {
+        if self.destroyed.load(Ordering::Acquire) {
+            return None;
+        }
+        let n = CString::new(name).ok()?;
+        unsafe {
+            let ptr = (self.api.get_property_string)(self.handle, n.as_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            (self.api.free)(ptr.cast());
+            Some(s)
+        }
+    }
+
+    pub fn command(&self, args: &[&str]) -> bool {
+        if self.destroyed.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(cstrs): Result<Vec<CString>, _> = args.iter().map(|s| CString::new(*s)).collect() else {
+            return false;
+        };
+        let mut ptrs: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        unsafe { (self.api.command)(self.handle, ptrs.as_ptr()) == 0 }
+    }
+
+    pub fn command_async(&self, args: &[&str]) -> bool {
+        if self.destroyed.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(cstrs): Result<Vec<CString>, _> = args.iter().map(|s| CString::new(*s)).collect() else {
+            return false;
+        };
+        let mut ptrs: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        unsafe { (self.api.command_async)(self.handle, 0, ptrs.as_ptr()) == 0 }
+    }
+
+    /// Drains pending mpv events non-blockingly so the internal event queue never fills up.
+    pub fn drain_events(&self) {
+        if self.destroyed.load(Ordering::Acquire) {
+            return;
+        }
+        for _ in 0..32 {
+            let ev = unsafe { (self.api.wait_event)(self.handle, 0.0) };
+            if ev.is_null() {
+                break;
+            }
+            // First field of `mpv_event` is `mpv_event_id` (c_int); 0 == MPV_EVENT_NONE.
+            let event_id = unsafe { *(ev as *const c_int) };
+            if event_id == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Renders the current video frame into our OpenGL FBO and blits it cleanly into the
+    /// `egui` viewport rect — zero CPU copies, VSync tear-free presentation.
+    pub fn render_into_egui(&self, info: &egui::PaintCallbackInfo, gl: &glow::Context) {
+        if self.destroyed.load(Ordering::Acquire) {
+            return;
+        }
+        let vp = info.viewport_in_pixels();
+        let clip = info.clip_rect_in_pixels();
+        if vp.width_px <= 1 || vp.height_px <= 1 || clip.width_px <= 0 || clip.height_px <= 0 {
+            return;
+        }
+
+        let Ok(mut st) = self.gl_state.lock() else {
+            return;
+        };
+        if st.init_failed {
+            return;
+        }
+
+        // Lazily initialize mpv OpenGL render context on the first paint when GL is current
+        if st.render_ctx.is_null() {
+            let Some(loader) = GlProcLoader::new() else {
+                st.init_failed = true;
+                return;
+            };
+            let mut loader_box = Box::new(loader);
+            let mut init_params = MpvOpenglInitParams {
+                get_proc_address: gl_get_proc_address_trampoline,
+                get_proc_address_ctx: (&mut *loader_box as *mut GlProcLoader).cast(),
+            };
+            let api_type = c"opengl";
+            let params = [
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_API_TYPE,
+                    data: api_type.as_ptr() as *mut c_void,
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+                    data: (&mut init_params as *mut MpvOpenglInitParams).cast(),
+                },
+                MpvRenderParam {
+                    param_type: MPV_RENDER_PARAM_INVALID,
+                    data: std::ptr::null_mut(),
+                },
+            ];
+            let mut rctx: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe {
+                (self.api.render_context_create)(&mut rctx, self.handle, params.as_ptr())
+            };
+            if rc < 0 || rctx.is_null() {
+                #[cfg(debug_assertions)]
+                eprintln!("[mpv] mpv_render_context_create failed: rc={rc}");
+                st.init_failed = true;
+                return;
+            }
+            unsafe {
+                let wake_ptr = (&*self.wake as *const WakeCtx) as *mut c_void;
+                (self.api.render_context_set_update_callback)(
+                    rctx,
+                    Some(mpv_update_trampoline),
+                    wake_ptr,
+                );
+            }
+            st.render_ctx = rctx;
+            st._proc_loader = Some(loader_box);
+            self.render_ready.store(true, Ordering::Release);
+            self.wake.needs_frame.store(true, Ordering::Release);
+            self.wake.egui_ctx.request_repaint();
+        }
+
+        unsafe {
+            // Save GL state that libmpv modifies
+            let prev_fbo = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+            let mut prev_vp = [0i32; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut prev_vp);
+            let mut prev_scissor = [0i32; 4];
+            gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut prev_scissor);
+            let prev_scissor_enabled = gl.is_enabled(glow::SCISSOR_TEST);
+
+            // Resize offscreen FBO texture if viewport changed
+            let size_changed = st.fbo.is_none() || st.fbo_w != vp.width_px || st.fbo_h != vp.height_px;
+            if size_changed {
+                if let Some(old_fbo) = st.fbo.take() {
+                    gl.delete_framebuffer(old_fbo);
+                }
+                if let Some(old_tex) = st.tex.take() {
+                    gl.delete_texture(old_tex);
+                }
+                if let (Ok(fbo), Ok(tex)) = (gl.create_framebuffer(), gl.create_texture()) {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        vp.width_px,
+                        vp.height_px,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(None),
+                    );
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                    gl.framebuffer_texture_2d(
+                        glow::FRAMEBUFFER,
+                        glow::COLOR_ATTACHMENT0,
+                        glow::TEXTURE_2D,
+                        Some(tex),
+                        0,
+                    );
+                    gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                    st.fbo = Some(fbo);
+                    st.tex = Some(tex);
+                    st.fbo_w = vp.width_px;
+                    st.fbo_h = vp.height_px;
+                }
+            }
+
+            if let Some(fbo) = st.fbo {
+                let flags = (self.api.render_context_update)(st.render_ctx);
+                let has_new_frame = (flags & MPV_RENDER_UPDATE_FRAME) != 0
+                    || self.wake.needs_frame.swap(false, Ordering::AcqRel)
+                    || size_changed;
+
+                if has_new_frame {
+                    let mut mpv_fbo = MpvOpenglFbo {
+                        fbo: fbo.0.get() as c_int,
+                        w: st.fbo_w,
+                        h: st.fbo_h,
+                        internal_format: glow::RGBA8 as i32,
+                    };
+                    let mut flip_y: c_int = 1;
+                    let mut block: c_int = 0;
+                    let rparams = [
+                        MpvRenderParam {
+                            param_type: MPV_RENDER_PARAM_OPENGL_FBO,
+                            data: (&mut mpv_fbo as *mut MpvOpenglFbo).cast(),
+                        },
+                        MpvRenderParam {
+                            param_type: MPV_RENDER_PARAM_FLIP_Y,
+                            data: (&mut flip_y as *mut c_int).cast(),
+                        },
+                        MpvRenderParam {
+                            param_type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                            data: (&mut block as *mut c_int).cast(),
+                        },
+                        MpvRenderParam {
+                            param_type: MPV_RENDER_PARAM_INVALID,
+                            data: std::ptr::null_mut(),
+                        },
+                    ];
+                    let rrc = (self.api.render_context_render)(st.render_ctx, rparams.as_ptr());
+                    #[cfg(debug_assertions)]
+                    if rrc < 0 {
+                        eprintln!("[mpv] mpv_render_context_render failed: rc={rrc}");
+                    }
+                    let _ = rrc;
+                    (self.api.render_context_report_swap)(st.render_ctx);
+                }
+
+                // Blit our FBO onto the active egui framebuffer with exact scissor clip
+                gl.color_mask(true, true, true, true);
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+                let draw_fbo = std::num::NonZeroU32::new(prev_fbo as u32)
+                    .map(glow::NativeFramebuffer);
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw_fbo);
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(
+                    clip.left_px,
+                    clip.from_bottom_px,
+                    clip.width_px,
+                    clip.height_px,
+                );
+                gl.blit_framebuffer(
+                    0,
+                    0,
+                    st.fbo_w,
+                    st.fbo_h,
+                    vp.left_px,
+                    vp.from_bottom_px,
+                    vp.left_px + vp.width_px,
+                    vp.from_bottom_px + vp.height_px,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::LINEAR,
+                );
+                gl.bind_framebuffer(glow::FRAMEBUFFER, draw_fbo);
+            }
+
+            // Restore exact GL state for subsequent egui HUD layers
+            gl.viewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+            gl.scissor(prev_scissor[0], prev_scissor[1], prev_scissor[2], prev_scissor[3]);
+            if prev_scissor_enabled {
+                gl.enable(glow::SCISSOR_TEST);
+            } else {
+                gl.disable(glow::SCISSOR_TEST);
+            }
+        }
+    }
+
+    pub fn is_render_ready(&self) -> bool {
+        self.render_ready.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown(&self) {
+        if self.destroyed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(mut st) = self.gl_state.lock()
+            && !st.render_ctx.is_null()
+        {
+            unsafe {
+                (self.api.render_context_set_update_callback)(
+                    st.render_ctx,
+                    None,
+                    std::ptr::null_mut(),
+                );
+                (self.api.render_context_free)(st.render_ctx);
+            }
+            st.render_ctx = std::ptr::null_mut();
+        }
+        unsafe {
+            (self.api.terminate_destroy)(self.handle);
+        }
+    }
+}
+
+struct PendingLoad {
+    path: PathBuf,
+    start_sec: f64,
+    audio_index_0based: usize,
+    external_sub: Option<PathBuf>,
+    embedded_sub_0based: Option<usize>,
+    style: SubtitleStyle,
+}
+
+pub struct LocalMpvPlayer {
+    shared: Arc<MpvShared>,
+    pub loaded_path: Option<PathBuf>,
+    pending_load: Option<PendingLoad>,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub audio_mix: AudioMixMode,
+    pub night_mode: bool,
+    pub audio_delay_ms: i32,
+    pub sub_delay_ms: i32,
+    pub aspect_override: String,
+    pub deinterlace: bool,
+    pub hwdec_enabled: bool,
+    pub snapshot: LocalPlaybackSnapshot,
+}
+
+impl LocalMpvPlayer {
+    pub fn new(lib_path: PathBuf, egui_ctx: egui::Context) -> Result<Self, String> {
+        let api = MpvApi::load(&lib_path)?;
+        let handle = unsafe { (api.create)() };
+        if handle.is_null() {
+            return Err("mpv_create() returned null.".to_string());
+        }
+
+        let shared = Arc::new(MpvShared {
+            api,
+            handle,
+            wake: Box::new(WakeCtx {
+                needs_frame: AtomicBool::new(false),
+                egui_ctx,
+            }),
+            gl_state: Mutex::new(GlRenderState {
+                render_ctx: std::ptr::null_mut(),
+                _proc_loader: None,
+                fbo: None,
+                tex: None,
+                fbo_w: 0,
+                fbo_h: 0,
+                init_failed: false,
+            }),
+            render_ready: AtomicBool::new(false),
+            destroyed: AtomicBool::new(false),
+        });
+
+        // Reference-grade playback + tear-free VSync pacing + HDR tone-mapping
+        shared.set_opt("vo", "libmpv");
+        shared.set_opt("hwdec", "auto-safe");
+        shared.set_opt("video-sync", "display-resample");
+        shared.set_opt("interpolation", "yes");
+        shared.set_opt("tscale", "oversample");
+        shared.set_opt("tone-mapping", "bt.2446a");
+        shared.set_opt("hdr-compute-peak", "yes");
+        shared.set_opt("keep-open", "yes");
+        shared.set_opt("osc", "no");
+        shared.set_opt("osd-level", "0");
+        shared.set_opt("sub-auto", "no");
+        shared.set_opt("cache", "yes");
+        shared.set_opt("demuxer-max-bytes", "128MiB");
+        shared.set_opt("audio-pitch-correction", "yes");
+        shared.set_opt("audio-channels", "auto-safe");
+        shared.set_opt("audio-normalize-downmix", "yes");
+        shared.set_opt("stop-screensaver", "yes");
+        shared.set_opt("ytdl", "no");
+
+        let rc = unsafe { (shared.api.initialize)(shared.handle) };
+        if rc < 0 {
+            unsafe { (shared.api.terminate_destroy)(shared.handle) };
+            return Err(format!("mpv_initialize() failed with error code {rc}"));
+        }
+
+        Ok(Self {
+            shared,
+            loaded_path: None,
+            pending_load: None,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            audio_mix: AudioMixMode::Auto,
+            night_mode: false,
+            audio_delay_ms: 0,
+            sub_delay_ms: 0,
+            aspect_override: "-1".to_string(),
+            deinterlace: false,
+            hwdec_enabled: true,
+            snapshot: LocalPlaybackSnapshot {
+                volume: 100.0,
+                ..Default::default()
+            },
+        })
+    }
+
+    pub fn shared(&self) -> Arc<MpvShared> {
+        Arc::clone(&self.shared)
+    }
+
+    pub fn load_file(
+        &mut self,
+        path: &Path,
+        start_sec: f64,
+        audio_index_0based: usize,
+        external_sub: Option<&Path>,
+        embedded_sub_0based: Option<usize>,
+        style: &SubtitleStyle,
+    ) {
+        self.loaded_path = Some(path.to_path_buf());
+        let req = PendingLoad {
+            path: path.to_path_buf(),
+            start_sec,
+            audio_index_0based,
+            external_sub: external_sub.map(Path::to_path_buf),
+            embedded_sub_0based,
+            style: style.clone(),
+        };
+        if self.shared.is_render_ready() {
+            self.pending_load = None;
+            self.execute_load(&req);
+        } else {
+            self.pending_load = Some(req);
+            self.shared.wake.egui_ctx.request_repaint();
+        }
+    }
+
+    pub fn flush_pending_load(&mut self) {
+        if self.shared.is_render_ready()
+            && let Some(req) = self.pending_load.take()
+        {
+            self.execute_load(&req);
+        }
+    }
+
+    fn execute_load(&self, req: &PendingLoad) {
+        self.apply_subtitle_style(&req.style);
+        self.shared.set_prop_f64("volume", self.volume);
+        self.shared.set_prop_bool("mute", self.muted);
+        self.shared.set_prop_f64("speed", self.speed);
+        self.shared.set_prop_f64("audio-delay", self.audio_delay_ms as f64 / 1000.0);
+        self.shared.set_prop_f64("sub-delay", self.sub_delay_ms as f64 / 1000.0);
+        self.shared
+            .set_prop_str("aid", &(req.audio_index_0based + 1).to_string());
+        self.shared.command(&["change-list", "sub-files", "clr", ""]);
+        if let Some(ext) = &req.external_sub {
+            self.shared.set_prop_str("sub-files", &ext.to_string_lossy());
+            self.shared.set_prop_str("sid", "auto");
+        } else if let Some(sub_idx) = req.embedded_sub_0based {
+            self.shared.set_prop_str("sid", &(sub_idx + 1).to_string());
+        } else {
+            self.shared.set_prop_str("sid", "no");
+        }
+        if req.start_sec > 0.5 {
+            self.shared.set_prop_str("start", &format!("{:.2}", req.start_sec));
+        } else {
+            self.shared.set_prop_str("start", "0");
+        }
+        self.shared.set_prop_bool("pause", false);
+        let p_str = req.path.to_string_lossy().into_owned();
+        self.shared.command(&["loadfile", &p_str, "replace"]);
+    }
+
+    pub fn toggle_pause(&self) {
+        let paused = self.shared.get_prop_bool("pause").unwrap_or(self.snapshot.paused);
+        self.shared.set_prop_bool("pause", !paused);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.set_prop_bool("pause", paused);
+    }
+
+    pub fn stop(&mut self) {
+        self.shared.command(&["stop"]);
+        self.loaded_path = None;
+        self.snapshot.paused = true;
+        self.snapshot.time_pos = 0.0;
+    }
+
+    pub fn seek_absolute(&self, sec: f64) {
+        let s = format!("{:.2}", sec.max(0.0));
+        self.shared.command_async(&["seek", &s, "absolute"]);
+    }
+
+    pub fn seek_relative(&self, delta_sec: f64) {
+        let s = format!("{delta_sec:.2}");
+        self.shared.command_async(&["seek", &s, "relative"]);
+    }
+
+    pub fn frame_step(&self) {
+        self.shared.command_async(&["frame-step"]);
+    }
+
+    pub fn frame_back_step(&self) {
+        self.shared.command_async(&["frame-back-step"]);
+    }
+
+    pub fn set_volume(&mut self, vol: f64) {
+        self.volume = vol.clamp(0.0, 150.0);
+        self.shared.set_prop_f64("volume", self.volume);
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.shared.set_prop_bool("mute", muted);
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = speed.clamp(0.5, 2.5);
+        self.shared.set_prop_f64("speed", self.speed);
+    }
+
+    pub fn set_audio_track(&self, audio_index_0based: usize) {
+        self.shared.set_prop_str("aid", &(audio_index_0based + 1).to_string());
+    }
+
+    pub fn set_subtitle_off(&self) {
+        self.shared.set_prop_str("sid", "no");
+    }
+
+    pub fn set_subtitle_embedded(&self, sub_index_0based: usize) {
+        self.shared.set_prop_str("sid", &(sub_index_0based + 1).to_string());
+    }
+
+    pub fn set_subtitle_external(&self, utf8_srt_path: &Path) {
+        let p_str = utf8_srt_path.to_string_lossy().into_owned();
+        // `sub-add <path> select` loads our UTF-8 converted .srt and selects it immediately
+        self.shared.command(&["sub-add", &p_str, "select"]);
+    }
+
+    pub fn set_audio_delay_ms(&mut self, ms: i32) {
+        self.audio_delay_ms = ms.clamp(-5000, 5000);
+        self.shared.set_prop_f64("audio-delay", self.audio_delay_ms as f64 / 1000.0);
+    }
+
+    pub fn set_sub_delay_ms(&mut self, ms: i32) {
+        self.sub_delay_ms = ms.clamp(-10000, 10000);
+        self.shared.set_prop_f64("sub-delay", self.sub_delay_ms as f64 / 1000.0);
+    }
+
+    /// Rebuilds the combined `audio-channels` + `af` chain so Speaker Mix (5.1->2.0 Dialogue+)
+    /// and Night Mode (`dynaudnorm`) compose cleanly without overwriting each other.
+    fn rebuild_audio_chain(&self) {
+        let ch_opt = match self.audio_mix {
+            AudioMixMode::Auto => "auto-safe",
+            AudioMixMode::StereoDialogue | AudioMixMode::StereoFlat => "stereo",
+        };
+        self.shared.set_prop_str("audio-channels", ch_opt);
+
+        let mut filters: Vec<&str> = Vec::new();
+        if self.audio_mix == AudioMixMode::StereoDialogue {
+            filters.push(DIALOGUE_DOWNMIX_AF);
+        }
+        if self.night_mode {
+            filters.push("dynaudnorm=f=150:g=15:p=0.9");
+        }
+        if filters.is_empty() {
+            self.shared.set_prop_str("af", "");
+        } else {
+            let chain = format!("lavfi=[{}]", filters.join(","));
+            self.shared.set_prop_str("af", &chain);
+        }
+    }
+
+    pub fn set_audio_mix(&mut self, mode: AudioMixMode) {
+        self.audio_mix = mode;
+        self.rebuild_audio_chain();
+    }
+
+    /// Toggles Night Mode (FFmpeg dynamic audio normalization — tames loud explosions, boosts dialogue).
+    pub fn set_night_mode(&mut self, enabled: bool) {
+        self.night_mode = enabled;
+        self.rebuild_audio_chain();
+    }
+
+    pub fn set_aspect_override(&mut self, aspect: &str) {
+        self.aspect_override = aspect.to_string();
+        self.shared.set_prop_str("video-aspect-override", aspect);
+    }
+
+    pub fn set_deinterlace(&mut self, enabled: bool) {
+        self.deinterlace = enabled;
+        self.shared.set_prop_bool("deinterlace", enabled);
+    }
+
+    pub fn set_hwdec_enabled(&mut self, enabled: bool) {
+        self.hwdec_enabled = enabled;
+        self.shared
+            .set_prop_str("hwdec", if enabled { "auto-safe" } else { "no" });
+    }
+
+    pub fn apply_subtitle_style(&self, style: &SubtitleStyle) {
+        if let Some(parent) = style.custom_font_path.as_ref().and_then(|p| p.parent()) {
+            self.shared.set_prop_str("sub-fonts-dir", &parent.to_string_lossy());
+        }
+        let font = style.sanitized_font_name();
+        if !font.is_empty() {
+            self.shared.set_prop_str("sub-font", &font);
+        }
+        // Scale ASS/mpv sub-font-size proportionally (mpv default 55 ≈ 22pt cinema)
+        let mpv_sz = ((style.font_size.clamp(12, 48) as f64) * 2.25).round();
+        self.shared.set_prop_f64("sub-font-size", mpv_sz);
+        self.shared.set_prop_bool("sub-bold", style.bold);
+        let [r, g, b] = style.color_rgb;
+        self.shared
+            .set_prop_str("sub-color", &format!("#{r:02X}{g:02X}{b:02X}"));
+        match style.bg_style {
+            SubtitleBgStyle::OutlineShadow => {
+                self.shared.set_prop_str("sub-back-color", "#00000000");
+                self.shared.set_prop_f64("sub-border-size", (style.outline as f64) * 1.4);
+                self.shared.set_prop_f64("sub-shadow-offset", 1.5);
+            }
+            SubtitleBgStyle::OpaqueBox => {
+                self.shared.set_prop_str("sub-back-color", "#B8000000");
+                self.shared.set_prop_f64("sub-border-size", (style.outline as f64).max(1.0) * 1.2);
+                self.shared.set_prop_f64("sub-shadow-offset", 0.0);
+            }
+        }
+        let pos_pct = (100.0 - (style.margin_v.clamp(8, 90) as f64 * 0.22)).clamp(75.0, 98.0);
+        self.shared.set_prop_f64("sub-pos", pos_pct);
+    }
+
+    pub fn screenshot_to_file(&self, out_path: &Path) -> bool {
+        let s = out_path.to_string_lossy().into_owned();
+        self.shared.command(&["screenshot-to-file", &s, "subtitles"])
+    }
+
+    pub fn poll_snapshot(&mut self) -> &LocalPlaybackSnapshot {
+        self.shared.drain_events();
+        if let Some(t) = self.shared.get_prop_f64("time-pos") {
+            self.snapshot.time_pos = t.max(0.0);
+        }
+        if let Some(d) = self.shared.get_prop_f64("duration") {
+            self.snapshot.duration = d.max(0.0);
+        }
+        if let Some(p) = self.shared.get_prop_bool("pause") {
+            self.snapshot.paused = p;
+        }
+        self.snapshot.eof_reached = self.shared.get_prop_bool("eof-reached").unwrap_or(false);
+        if let Some(fps) = self
+            .shared
+            .get_prop_f64("estimated-vf-fps")
+            .or_else(|| self.shared.get_prop_f64("container-fps"))
+        {
+            self.snapshot.fps = fps;
+        }
+        self.snapshot.dropped_frames = self
+            .shared
+            .get_prop_i64("frame-drop-count")
+            .unwrap_or(0);
+        self.snapshot.hwdec_current = self
+            .shared
+            .get_prop_string("hwdec-current")
+            .unwrap_or_default();
+        self.snapshot.video_bitrate = self.shared.get_prop_f64("video-bitrate").unwrap_or(0.0);
+        self.snapshot.audio_bitrate = self.shared.get_prop_f64("audio-bitrate").unwrap_or(0.0);
+        self.snapshot.primaries = self
+            .shared
+            .get_prop_string("video-params/primaries")
+            .unwrap_or_default();
+        self.snapshot.audio_src_channels = self
+            .shared
+            .get_prop_i64("audio-params/channel-count")
+            .unwrap_or(0);
+        self.snapshot.audio_out_channels = self
+            .shared
+            .get_prop_i64("audio-out-params/channel-count")
+            .unwrap_or(0);
+        self.snapshot.volume = self.volume;
+        self.snapshot.muted = self.muted;
+        &self.snapshot
+    }
+
+    pub fn shutdown(&self) {
+        self.shared.shutdown();
+    }
+}
+
+impl Drop for LocalMpvPlayer {
+    fn drop(&mut self) {
+        self.shared.shutdown();
+    }
+}
+
+// =============================================================================
+// Portable libmpv discovery & 1-click Windows downloader
+// =============================================================================
+
+pub fn find_mpv_library() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let names: &[&str] = &["libmpv-2.dll", "mpv-2.dll", "mpv-1.dll"];
+    #[cfg(target_os = "macos")]
+    let names: &[&str] = &["libmpv.2.dylib", "libmpv.dylib", "libmpv.1.dylib"];
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let names: &[&str] = &["libmpv.so.2", "libmpv.so.1", "libmpv.so"];
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(p) = exe.parent()
+    {
+        search_dirs.push(p.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && !search_dirs.contains(&cwd)
+    {
+        search_dirs.push(cwd);
+    }
+    let fallback = get_ffmpeg_user_fallback_dir();
+    if !search_dirs.contains(&fallback) {
+        search_dirs.push(fallback);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        search_dirs.push(PathBuf::from("/opt/homebrew/lib"));
+        search_dirs.push(PathBuf::from("/usr/local/lib"));
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        search_dirs.push(PathBuf::from("/usr/lib/x86_64-linux-gnu"));
+        search_dirs.push(PathBuf::from("/usr/lib/aarch64-linux-gnu"));
+        search_dirs.push(PathBuf::from("/usr/lib64"));
+        search_dirs.push(PathBuf::from("/usr/lib"));
+    }
+
+    for dir in &search_dirs {
+        for &name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(clean_abs_path(cand));
+            }
+        }
+    }
+
+    // Also try dynamic linker default search (e.g. Linux ldconfig / Windows PATH)
+    for &name in names {
+        let p = PathBuf::from(name);
+        if unsafe { Library::new(&p) }.is_ok() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn mpv_install_hint_for_os() -> &'static str {
+    #[cfg(windows)]
+    {
+        "1-click portable download (~30 MB, saves libmpv-2.dll next to txcaster.exe)"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "Install via Homebrew: brew install mpv"
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        "Install libmpv2: sudo apt install libmpv2  (or sudo dnf install mpv-libs / sudo pacman -S mpv)"
+    }
+}
+
+pub fn can_auto_download_mpv() -> bool {
+    cfg!(windows)
+}
+
+#[derive(serde::Deserialize)]
+struct GhRelease {
+    assets: Vec<GhAsset>,
+}
+
+#[derive(serde::Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+fn resolve_windows_mpv_download_urls(client: &Client, arch_key: &str) -> Vec<String> {
+    let want_prefix = if arch_key == "arm64" {
+        "mpv-dev-aarch64-"
+    } else {
+        "mpv-dev-x86_64-"
+    };
+    let lgpl_prefix = if arch_key == "arm64" {
+        "mpv-dev-lgpl-aarch64-"
+    } else {
+        "mpv-dev-lgpl-x86_64-"
+    };
+
+    let mut urls = Vec::new();
+    for api_url in [
+        "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest",
+        "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest",
+    ] {
+        let Ok(resp) = client.get(api_url).send() else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(rel) = resp.json::<GhRelease>() else {
+            continue;
+        };
+        // Prefer standard baseline build (avoid -v3 AVX2-only unless nothing else matches)
+        if let Some(a) = rel.assets.iter().find(|a| {
+            (a.name.starts_with(want_prefix) || a.name.starts_with(lgpl_prefix))
+                && !a.name.contains("-v3-")
+                && a.name.ends_with(".7z")
+        }) {
+            urls.push(a.browser_download_url.clone());
+        } else if let Some(a) = rel.assets.iter().find(|a| {
+            (a.name.starts_with(want_prefix) || a.name.starts_with(lgpl_prefix))
+                && a.name.ends_with(".7z")
+        }) {
+            urls.push(a.browser_download_url.clone());
+        }
+    }
+    urls
+}
+
+/// Downloads and extracts `libmpv-2.dll` right next to `txcaster.exe` (100% portable, zero Registry).
+pub fn download_and_install_mpv<F, L>(
+    install_dir: &Path,
+    cancel: &AtomicBool,
+    mut progress_cb: F,
+    mut log_cb: L,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(String, u64, u64),
+    L: FnMut(String),
+{
+    let (os_key, arch_key, os_human) = detect_os_and_arch();
+    if os_key != "windows" {
+        return Err(format!(
+            "Automatic libmpv download is for Windows; on {os_human}, please run: {}",
+            mpv_install_hint_for_os()
+        ));
+    }
+
+    fs::create_dir_all(install_dir)
+        .map_err(|e| format!("Cannot create folder {}: {e}", install_dir.display()))?;
+
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
+        .user_agent(format!("TxCaster/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    progress_cb("Resolving latest libmpv release...".to_string(), 0, 0);
+    let urls = resolve_windows_mpv_download_urls(&client, arch_key);
+    if urls.is_empty() {
+        return Err("Could not locate latest Windows libmpv release on GitHub.".to_string());
+    }
+
+    let mut last_err = String::from("Unknown error");
+    for (idx, url) in urls.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Download cancelled by user.".to_string());
+        }
+        let tmp_dir = std::env::temp_dir().join(format!("txcaster_mpv_dl_{}_{}", std::process::id(), idx));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let attempt: Result<PathBuf, String> = (|| {
+            log_cb(format!("Downloading libmpv: {url}"));
+            progress_cb("Connecting to GitHub...".to_string(), 0, 0);
+
+            let mut resp = client
+                .get(url)
+                .send()
+                .map_err(|e| format!("Download failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("Server returned HTTP {}", resp.status()));
+            }
+            let total = resp.content_length().unwrap_or(0);
+            let archive_path = tmp_dir.join("mpv-dev.7z");
+            let mut out = File::create(&archive_path)
+                .map_err(|e| format!("Cannot save archive: {e}"))?;
+            let mut downloaded = 0u64;
+            let mut buf = vec![0u8; 131_072];
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Download cancelled by user.".to_string());
+                }
+                let n = resp.read(&mut buf).map_err(|e| format!("Read error: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n]).map_err(|e| format!("Disk write error: {e}"))?;
+                downloaded += n as u64;
+                progress_cb("Downloading libmpv...".to_string(), downloaded, total);
+            }
+            out.flush().map_err(|e| format!("Flush error: {e}"))?;
+            drop(out);
+
+            progress_cb("Extracting libmpv-2.dll...".to_string(), 100, 100);
+            let target_dll = install_dir.join("libmpv-2.dll");
+            let mut extracted = false;
+            sevenz_rust::decompress_file_with_extract_fn(
+                &archive_path,
+                install_dir,
+                |entry, reader, _| {
+                    let fname = Path::new(entry.name())
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !entry.is_directory() && (fname == "libmpv-2.dll" || fname == "mpv-2.dll") {
+                        let tmp_out = install_dir.join("libmpv-2.dll.part");
+                        let mut f = File::create(&tmp_out).map_err(sevenz_rust::Error::io)?;
+                        std::io::copy(reader, &mut f).map_err(sevenz_rust::Error::io)?;
+                        f.flush().map_err(sevenz_rust::Error::io)?;
+                        drop(f);
+                        let _ = fs::remove_file(&target_dll);
+                        fs::rename(&tmp_out, &target_dll).map_err(sevenz_rust::Error::io)?;
+                        extracted = true;
+                    }
+                    Ok(true)
+                },
+            )
+            .map_err(|e| format!("7z extraction failed: {e}"))?;
+
+            if !extracted || !target_dll.is_file() {
+                return Err("Archive did not contain libmpv-2.dll.".to_string());
+            }
+            // Verify DLL loads cleanly
+            let _ = MpvApi::load(&target_dll)?;
+            Ok(clean_abs_path(target_dll))
+        })();
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        match attempt {
+            Ok(p) => return Ok(p),
+            Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(e);
+                }
+                last_err = e;
+                if idx + 1 < urls.len() {
+                    log_cb(format!("Primary libmpv mirror failed ({last_err}), trying fallback..."));
+                }
+            }
+        }
+    }
+
+    Err(format!("Failed to download libmpv: {last_err}"))
+}
+
+pub fn get_mpv_install_dir() -> PathBuf {
+    get_ffmpeg_install_dir()
+}
+
+/// Prevents display sleep / screensaver on Windows while local video is actively playing.
+#[cfg(windows)]
+pub fn set_prevent_display_sleep(prevent: bool) {
+    use std::sync::OnceLock;
+    type FnSetThreadExecState = unsafe extern "system" fn(u32) -> u32;
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+
+    static K32_FN: OnceLock<Option<(Library, FnSetThreadExecState)>> = OnceLock::new();
+    let entry = K32_FN.get_or_init(|| unsafe {
+        let lib = Library::new("kernel32.dll").ok()?;
+        let func = *lib.get::<FnSetThreadExecState>(b"SetThreadExecutionState\0").ok()?;
+        Some((lib, func))
+    });
+    if let Some((_, func)) = entry {
+        let flags = if prevent {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        unsafe {
+            func(flags);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_prevent_display_sleep(_prevent: bool) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mpv_platform_hints() {
+        assert!(!mpv_install_hint_for_os().is_empty());
+        assert_eq!(can_auto_download_mpv(), cfg!(windows));
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_download_mpv() {
+        let cancel = AtomicBool::new(false);
+        let dir = PathBuf::from(r"D:\ai\txcaster");
+        let res = download_and_install_mpv(
+            &dir,
+            &cancel,
+            |stage, dl, tot| {
+                if tot == 0 || dl == tot {
+                    eprintln!("[mpv-dl] {stage} ({dl}/{tot})");
+                }
+            },
+            |log| eprintln!("[mpv-log] {log}"),
+        );
+        let dll = res.expect("libmpv download & 7z extraction failed");
+        eprintln!("Downloaded & verified: {}", dll.display());
+        assert!(dll.is_file());
+    }
+}

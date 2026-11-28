@@ -418,10 +418,21 @@ impl MediaInfo {
     }
 }
 
+/// Audiophile 5.1/7.1 -> 2.0 stereo downmix filter:
+/// - `clev=1.414` (+3 dB Center channel boost so dialogue stays crystal clear)
+/// - `slev=0.5` (-6 dB surrounds for clean spatial ambience without drowning voices)
+/// - `lfe_mix_level=0.35` (preserves .1 subwoofer punch instead of discarding LFE)
+/// - `rematrix_maxval=1.0` (automatic peak normalization to prevent clipping)
+///
+/// Safe no-op on 2.0 stereo sources.
+pub const DIALOGUE_DOWNMIX_AF: &str =
+    "aresample=ochl=stereo:clev=1.414:slev=0.5:lfe_mix_level=0.35:rematrix_maxval=1.0";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioTarget {
     Ac3,
     Aac,
+    Stereo20,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,6 +538,10 @@ impl StreamSession {
         self.media.audio_needs_transcode_for(self.selected_audio_index)
     }
 
+    pub fn needs_stereo_downmix(&self) -> bool {
+        self.audio_target == AudioTarget::Stereo20 && self.selected_audio_channels() > 2
+    }
+
     fn selected_audio_codec(&self) -> &str {
         self.media
             .audio_track(self.selected_audio_index)
@@ -555,7 +570,11 @@ impl StreamSession {
         if self.burn_in && self.subtitle.is_some() {
             return true;
         }
-        if self.force_ffmpeg || self.server_side_seek || self.selected_audio_needs_transcode() {
+        if self.force_ffmpeg
+            || self.server_side_seek
+            || self.selected_audio_needs_transcode()
+            || (self.ffmpeg_bin.is_some() && self.needs_stereo_downmix())
+        {
             return true;
         }
         // Selecting a non-first audio track requires lossless remux (-map 0:a:{idx}?) so the TV
@@ -634,7 +653,8 @@ impl StreamSession {
         let transcode_audio = self.use_ffmpeg()
             && (self.selected_audio_needs_transcode()
                 || self.selected_audio_codec() == "unknown"
-                || self.force_ffmpeg);
+                || self.force_ffmpeg
+                || self.needs_stereo_downmix());
         if transcode_audio {
             let channels = self.selected_audio_channels().clamp(2, 6);
             match self.audio_target {
@@ -648,6 +668,13 @@ impl StreamSession {
                 AudioTarget::Aac => {
                     if channels >= 6 {
                         384_000
+                    } else {
+                        192_000
+                    }
+                }
+                AudioTarget::Stereo20 => {
+                    if self.selected_audio_channels() > 2 {
+                        256_000
                     } else {
                         192_000
                     }
@@ -940,6 +967,7 @@ impl StreamSession {
         if self.selected_audio_needs_transcode()
             || self.selected_audio_codec() == "unknown"
             || self.force_ffmpeg
+            || self.needs_stereo_downmix()
         {
             let channels = self.selected_audio_channels().clamp(2, 6);
             match self.audio_target {
@@ -964,6 +992,29 @@ impl StreamSession {
                         "-b:a".to_string(),
                         br.to_string(),
                     ]);
+                }
+                AudioTarget::Stereo20 => {
+                    if self.selected_audio_channels() > 2 {
+                        args.extend([
+                            "-af".to_string(),
+                            DIALOGUE_DOWNMIX_AF.to_string(),
+                            "-c:a".to_string(),
+                            "aac".to_string(),
+                            "-ac".to_string(),
+                            "2".to_string(),
+                            "-b:a".to_string(),
+                            "256k".to_string(),
+                        ]);
+                    } else {
+                        args.extend([
+                            "-c:a".to_string(),
+                            "aac".to_string(),
+                            "-ac".to_string(),
+                            "2".to_string(),
+                            "-b:a".to_string(),
+                            "192k".to_string(),
+                        ]);
+                    }
                 }
             }
         } else {
@@ -2399,5 +2450,56 @@ mod tests {
         assert!(text_en.contains("Hello from MKV"), "Got: {text_en}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stereo20_dialogue_downmix_51_vs_20_passthrough() {
+        let mut sess = StreamSession {
+            token: "st20".to_string(),
+            media: MediaInfo {
+                path: PathBuf::from("movie.mp4"),
+                duration: 3600.0,
+                video_codec: "h264".to_string(),
+                video_codec_tag: "avc1".to_string(),
+                mp4_moov_at_end: false,
+                width: 3840,
+                height: 2160,
+                video_bitrate_bps: 20_000_000,
+                audio_codec: "ac3".to_string(),
+                audio_channels: 6,
+                audio_bitrate_bps: 640_000,
+                file_size: 8_000_000_000,
+                audio_tracks: Vec::new(),
+                embedded_subtitles: Vec::new(),
+            },
+            subtitle: None,
+            embedded_bitmap_sub: None,
+            burn_in: false,
+            subtitle_style: SubtitleStyle::default(),
+            hw_accel: HwAccel::Cpu,
+            selected_audio_index: 0,
+            force_ffmpeg: false,
+            server_side_seek: false,
+            audio_target: AudioTarget::Stereo20,
+            container_format: ContainerFormat::Matroska,
+            stream_cache_mb: 64,
+            ffmpeg_bin: Some(PathBuf::from("ffmpeg")),
+            temp_dir: PathBuf::from("."),
+        };
+
+        // 5.1 source + Stereo20 target -> engages lossless -c:v copy + dialogue-boosted 2.0 downmix
+        assert!(sess.needs_stereo_downmix());
+        assert!(sess.use_ffmpeg());
+        let args = sess.build_ffmpeg_args(0.0);
+        assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-af", DIALOGUE_DOWNMIX_AF]));
+        assert!(args.windows(2).any(|w| w == ["-ac", "2"]));
+        assert!(args.windows(2).any(|w| w == ["-b:a", "256k"]));
+
+        // Already 2.0 AAC MP4 + Stereo20 target -> stays Direct Play (zero re-encoding!)
+        sess.media.audio_codec = "aac".to_string();
+        sess.media.audio_channels = 2;
+        assert!(!sess.needs_stereo_downmix());
+        assert!(!sess.use_ffmpeg());
     }
 }
