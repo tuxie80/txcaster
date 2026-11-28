@@ -18,6 +18,7 @@ use std::sync::Arc;
 use eframe::egui;
 
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/AppIcon.png");
+pub const OUTRO_CARD_JPG: &[u8] = include_bytes!("../assets/outro_card.jpg");
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn load_app_icon() -> Option<Arc<egui::IconData>> {

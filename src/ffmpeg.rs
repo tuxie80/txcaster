@@ -703,6 +703,14 @@ impl StreamSession {
                 args.extend([
                     "-c:v".to_string(),
                     "h264_nvenc".to_string(),
+                    "-profile:v".to_string(),
+                    "high".to_string(),
+                    "-level:v".to_string(),
+                    "5.1".to_string(),
+                    "-g".to_string(),
+                    "48".to_string(),
+                    "-bf".to_string(),
+                    "0".to_string(),
                     "-preset".to_string(),
                     "p2".to_string(),
                     "-rc".to_string(),
@@ -722,6 +730,14 @@ impl StreamSession {
                 args.extend([
                     "-c:v".to_string(),
                     "h264_qsv".to_string(),
+                    "-profile:v".to_string(),
+                    "high".to_string(),
+                    "-level:v".to_string(),
+                    "5.1".to_string(),
+                    "-g".to_string(),
+                    "48".to_string(),
+                    "-bf".to_string(),
+                    "0".to_string(),
                     "-preset".to_string(),
                     "veryfast".to_string(),
                     "-global_quality".to_string(),
@@ -738,6 +754,14 @@ impl StreamSession {
                 args.extend([
                     "-c:v".to_string(),
                     "h264_amf".to_string(),
+                    "-profile:v".to_string(),
+                    "high".to_string(),
+                    "-level:v".to_string(),
+                    "5.1".to_string(),
+                    "-g".to_string(),
+                    "48".to_string(),
+                    "-bf".to_string(),
+                    "0".to_string(),
                     "-quality".to_string(),
                     "speed".to_string(),
                     "-rc".to_string(),
@@ -758,6 +782,10 @@ impl StreamSession {
                 args.extend([
                     "-c:v".to_string(),
                     "h264_videotoolbox".to_string(),
+                    "-profile:v".to_string(),
+                    "high".to_string(),
+                    "-g".to_string(),
+                    "48".to_string(),
                     "-b:v".to_string(),
                     "16M".to_string(),
                     "-maxrate".to_string(),
@@ -772,6 +800,14 @@ impl StreamSession {
                 args.extend([
                     "-c:v".to_string(),
                     "libx264".to_string(),
+                    "-profile:v".to_string(),
+                    "high".to_string(),
+                    "-level:v".to_string(),
+                    "5.1".to_string(),
+                    "-g".to_string(),
+                    "48".to_string(),
+                    "-bf".to_string(),
+                    "0".to_string(),
                     "-preset".to_string(),
                     "superfast".to_string(),
                     "-crf".to_string(),
@@ -1030,7 +1066,13 @@ impl StreamSession {
         ]);
         match self.container_format {
             ContainerFormat::MpegTs => args.extend(["-f".to_string(), "mpegts".to_string(), "pipe:1".to_string()]),
-            ContainerFormat::Matroska => args.extend(["-f".to_string(), "matroska".to_string(), "pipe:1".to_string()]),
+            ContainerFormat::Matroska => args.extend([
+                "-live".to_string(),
+                "1".to_string(),
+                "-f".to_string(),
+                "matroska".to_string(),
+                "pipe:1".to_string(),
+            ]),
         }
         args
     }

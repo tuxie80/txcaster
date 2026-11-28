@@ -7,7 +7,7 @@
 **Native Rust 4K Local Desktop Theater Player &amp; Smart TV (DLNA / UPnP) Video Caster.**  
 Drop any video, play tear-free in 4K HDR on your monitor, or cast to any Smart TV — with 1-click bidirectional handoff at the exact timestamp.
 
-[![Version](https://img.shields.io/badge/version-1.2.0-f59e0b)](https://github.com/tuxie80/txcaster/releases/latest) [![License](https://img.shields.io/badge/license-MIT-b45309)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Languages](https://img.shields.io/badge/UI-EN%20%C2%B7%20CS%20%C2%B7%20DE-d97706)](#interface--footprint)
+[![Version](https://img.shields.io/badge/version-1.2.1-f59e0b)](https://github.com/tuxie80/txcaster/releases/latest) [![License](https://img.shields.io/badge/license-MIT-b45309)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Languages](https://img.shields.io/badge/UI-EN%20%C2%B7%20CS%20%C2%B7%20DE-d97706)](#interface--footprint)
 
 **[Website (tuxie.eu/txcaster)](https://tuxie.eu/txcaster)** · **[GitHub Releases](https://github.com/tuxie80/txcaster/releases/latest)** · **[Sibling: TxPlayer](https://github.com/tuxie80/txplayer)**
 
@@ -76,7 +76,7 @@ Drop any video, play tear-free in 4K HDR on your monitor, or cast to any Smart T
 
 ### Smart TV / DLNA Casting Engine
 - **Universal UPnP `AVTransport:1` Compatibility:** Works with **Samsung Tizen**, **LG webOS**, **Sony Bravia / Android TV**, **Panasonic**, **Philips**, **Hisense**, **Kodi**, and any DLNA MediaRenderer.
-- **Triple-Layer TV Discovery & Home List:** Multi-interface SSDP multicast (`IP_MULTICAST_IF`), DIAL → DMR endpoint probing (`9197/dmr`, `7676`, `52323`, `55000`, `1400`), automatic `/24` LAN scan fallback when routers drop multicast, plus direct **Manual TV IP**. Persists discovered/manual TVs for instant startup without rescanning.
+- **Triple-Layer TV Discovery, Home List & Instant Online Check:** Multi-interface SSDP multicast (`IP_MULTICAST_IF`), DIAL → DMR endpoint probing (`9197/dmr`, `7676`, `52323`, `55000`, `1400`), automatic `/24` LAN scan fallback when routers drop multicast, plus direct **Manual TV IP**. Persists discovered/manual TVs with live `Online` / `Offline` status badges and an instant ≤1.2 s pre-flight reachability check before casting.
 - **Smart Direct Play & TV A/V Sync Guard:**
   - Streams compatible `.mp4`/`.mkv` files directly with RFC 7233 HTTP `Range` (`206 Partial Content`) instant seeking.
   - Automatically detects `HEV1`-tagged HEVC MP4s and non-faststart (`moov`-at-EOF) MP4s and switches to lossless FFmpeg remux (`-c:v copy -c:a copy`, `-noaccurate_seek`, `-avoid_negative_ts make_zero`) to prevent Smart TV A/V sync drift.
@@ -88,11 +88,11 @@ Drop any video, play tear-free in 4K HDR on your monitor, or cast to any Smart T
   - **Blu-ray PGS / DVD Bitmap Burn-in:** Two-Input Isolation eliminates TrueHD/Atmos `sub2video` stalls, with automatic 2.39:1 widescreen letterbox positioning.
   - **GPU-Accelerated Burn-in:** Auto-probes **NVIDIA NVENC + D3D11VA**, **Intel QSV**, **AMD AMF**, and **Apple VideoToolbox** (~150 ms startup check) with automatic CPU `libx264` fallback.
   - **Subtitle Style Studio:** Pick system fonts or load custom **`.ttf` / `.otf`** fonts, tune size, bold, color, outline/dark box, and bottom margin — applies **live in real time** in Local mode or via **Apply & Resume** for TV burn-in.
-- **RAM Read-Ahead Cache & Telemetry:** Byte-accurate `16–256 MB` RAM buffer (default `64 MB`) protects against Wi-Fi/disk dips; live HUD displays video bitrate (`Mb/s`), audio bitrate (`kb/s`), subtitle rate/mode, and cache fill `%`. Sends fast UPnP `Stop` on exit.
+- **RAM Read-Ahead Cache, Pause-Safe Streaming & Outro Card:** Byte-accurate `16–256 MB` RAM buffer (default `64 MB`) over non-blocking TCP prevents stream corruption during long TV remote pauses (with automatic resume recovery if the TV drops an idle socket); live HUD displays video bitrate (`Mb/s`), audio bitrate (`kb/s`), subtitle rate/mode, and cache fill `%`. Optionally displays a brief Cinema Amber *"Thank you"* outro card at natural end-of-movie before ending cleanly, and sends fast UPnP `Stop` on exit.
 
 ### Interface & Footprint
 - **Portable-First Storage:** Zero Windows Registry reads/writes. When run from any writable directory, `txcaster-preferences.json`, `ffmpeg`/`ffprobe`, and `libmpv-2.dll` live directly next to the executable (falls back to OS user config dirs only if installed in a read-only system path). Temp files (`%TEMP%\txcaster_*`) are deleted automatically on exit.
-- **Borderless Native UI:** Frameless window with drag titlebar, cross-platform Drag & Drop, collapsible Event Log, 10 built-in themes (default: **Cinema Amber**), and instant **EN / CS / DE** localization.
+- **Borderless Native UI:** Frameless window with drag titlebar, cross-platform Drag & Drop, collapsible selectable Event Log (`Ctrl+C` / `Ctrl+A` / `Copy All` / `Clear`), scrollable multi-track subtitle menus, 10 built-in themes (default: **Cinema Amber**), and instant **EN / CS / DE** localization.
 
 ---
 
@@ -116,14 +116,14 @@ Drop any video, play tear-free in 4K HDR on your monitor, or cast to any Smart T
 
 ## Download
 
-Grab standalone portable binaries from **[GitHub Releases (`v1.2.0`)](https://github.com/tuxie80/txcaster/releases/latest)**:
+Grab standalone portable binaries from **[GitHub Releases (`v1.2.1`)](https://github.com/tuxie80/txcaster/releases/latest)**:
 
 | Platform | Binary | Notes |
 | :--- | :--- | :--- |
-| **Windows (x64)** | [`txcaster-v1.2.0-windows-x86_64.exe`](https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-windows-x86_64.exe) · [`.zip`](https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-windows-x86_64.zip) | Standalone `.exe`; 1-click portable FFmpeg & `libmpv-2.dll` setup |
-| **macOS (Apple Silicon)** | [`txcaster-v1.2.0-macos-arm64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-macos-arm64.tar.gz) | Native `arm64`, VideoToolbox GPU burn-in; `brew install mpv` for local player |
-| **macOS (Intel)** | [`txcaster-v1.2.0-macos-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-macos-x86_64.tar.gz) | Native `x86_64`; `brew install mpv` for local player |
-| **Linux (x86_64)** | [`txcaster-v1.2.0-linux-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-linux-x86_64.tar.gz) | Native ELF (X11/Wayland); `libmpv2` / `mpv-libs` for local player |
+| **Windows (x64)** | [`txcaster-v1.2.1-windows-x86_64.exe`](https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-windows-x86_64.exe) · [`.zip`](https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-windows-x86_64.zip) | Standalone `.exe`; 1-click portable FFmpeg & `libmpv-2.dll` setup |
+| **macOS (Apple Silicon)** | [`txcaster-v1.2.1-macos-arm64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-macos-arm64.tar.gz) | Native `arm64`, VideoToolbox GPU burn-in; `brew install mpv` for local player |
+| **macOS (Intel)** | [`txcaster-v1.2.1-macos-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-macos-x86_64.tar.gz) | Native `x86_64`; `brew install mpv` for local player |
+| **Linux (x86_64)** | [`txcaster-v1.2.1-linux-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-linux-x86_64.tar.gz) | Native ELF (X11/Wayland); `libmpv2` / `mpv-libs` for local player |
 
 ---
 
@@ -143,5 +143,5 @@ txcaster [video_file] [--local] [--autoplay] [--theme <name>] [--lang en|cs|de] 
 - **Linux local player runtime:** `sudo apt install libmpv2` (or `sudo dnf install mpv-libs` / `sudo pacman -S mpv`) — dynamically loaded at runtime, not required to compile.
 - **Releases:** GitHub Actions (`.github/workflows/release.yml`) runs only on explicit version tags (`vX.Y.Z`) or manual dispatch:
   ```powershell
-  .\scripts\bump-version.ps1 -Version 1.2.0 -Release
+  .\scripts\bump-version.ps1 -Version 1.2.1 -Release
   ```

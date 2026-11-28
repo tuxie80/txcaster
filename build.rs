@@ -49,7 +49,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Tuxie"
-            VALUE "FileDescription", "TxCaster - Native Rust DLNA/UPnP Smart TV Caster"
+            VALUE "FileDescription", "TxCaster - Native Rust 4K Local Theater Player & DLNA/UPnP Smart TV Caster"
             VALUE "FileVersion", "{ver_str}"
             VALUE "InternalName", "txcaster"
             VALUE "LegalCopyright", "MIT License - Tuxie"

@@ -228,6 +228,29 @@ fn is_tcp_port_open(ip: Ipv4Addr, port: u16, timeout_ms: u64) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
 }
 
+/// Fast TCP reachability probe against the TV's UPnP `AVTransport` endpoint so TxCaster detects
+/// a powered-off or unreachable TV in <= `timeout_ms` (instead of waiting 15+ seconds for SOAP retries).
+pub fn check_tv_reachable(device: &TVDevice, timeout_ms: u64) -> bool {
+    use std::net::ToSocketAddrs as _;
+    let (host, port) = Url::parse(&device.av_transport_url)
+        .ok()
+        .and_then(|u| Some((u.host_str()?.to_string(), u.port_or_known_default()?)))
+        .unwrap_or_else(|| (device.host.clone(), 80));
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return is_tcp_port_open(ip, port, timeout_ms);
+    }
+    let timeout = Duration::from_millis(timeout_ms);
+    (host.as_str(), port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+        .map(|addr| TcpStream::connect_timeout(&addr, timeout).is_ok())
+        .unwrap_or(false)
+}
+
 fn check_samsung_rest_api(ip: &str) -> Option<String> {
     let client = http_client(1);
     let resp = client.get(format!("http://{ip}:8001/api/v2/")).send().ok()?;
@@ -579,6 +602,26 @@ pub fn build_didl_lite(
     )
 }
 
+/// Builds a DLNA `object.item.imageItem.photo` DIDL-Lite payload for displaying the TxCaster
+/// Cinema Amber "Thank you for watching" card on the TV when a cast finishes naturally.
+pub fn build_image_didl_lite(title: &str, image_url: &str, file_size: usize) -> String {
+    let protocol_info = "http-get:*:image/jpeg:DLNA.ORG_PN=JPEG_LRG;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00D00000000000000000000000000000";
+    format!(
+        "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
+         xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+         xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">\
+         <item id=\"outro\" parentID=\"-1\" restricted=\"1\">\
+         <dc:title>{}</dc:title>\
+         <upnp:class>object.item.imageItem.photo</upnp:class>\
+         <res protocolInfo=\"{}\" resolution=\"1920x1080\" size=\"{file_size}\">{}</res>\
+         </item>\
+         </DIDL-Lite>",
+        xml_escape(title),
+        xml_escape(protocol_info),
+        xml_escape(image_url)
+    )
+}
+
 #[derive(Clone)]
 pub struct DLNAController {
     pub device: TVDevice,
@@ -812,5 +855,31 @@ mod tests {
         let dev = parse_device_description_xml(sample, "http://192.168.0.50:9197/dmr", "").unwrap();
         assert!(dev.is_samsung);
         assert_eq!(dev.av_transport_url, "http://192.168.0.50:9197/upnp/control/AVTransport1");
+    }
+
+    #[test]
+    fn test_image_didl_lite_and_fast_unreachable_probe() {
+        let xml = build_image_didl_lite(
+            "Thank you for watching — TxCaster",
+            "http://192.168.0.10:8200/outro/thankyou.jpg",
+            82427,
+        );
+        assert!(roxmltree::Document::parse(&xml).is_ok());
+        assert!(xml.contains("object.item.imageItem.photo"));
+        assert!(xml.contains("image/jpeg"));
+        assert!(xml.contains("1920x1080"));
+
+        let closed_dev = TVDevice {
+            friendly_name: "Offline TV".to_string(),
+            manufacturer: String::new(),
+            model_name: String::new(),
+            host: "127.0.0.1".to_string(),
+            location: "http://127.0.0.1:1/dmr".to_string(),
+            av_transport_url: "http://127.0.0.1:1/upnp/control/AVTransport1".to_string(),
+            rendering_control_url: None,
+            udn: String::new(),
+            is_samsung: false,
+        };
+        assert!(!check_tv_reachable(&closed_dev, 300));
     }
 }

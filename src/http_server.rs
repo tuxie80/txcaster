@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use socket2::{SockRef, TcpKeepalive};
 
+use crate::OUTRO_CARD_JPG;
 use crate::ffmpeg::{StreamSession, apply_no_window};
 use crate::net_utils::format_hms;
 
@@ -285,6 +286,14 @@ impl DLNAHTTPServer {
         self.state.abort_active_streams();
     }
 
+    pub fn active_stream_count(&self) -> usize {
+        self.state
+            .active_streams
+            .lock()
+            .map(|list| list.len())
+            .unwrap_or(0)
+    }
+
     pub fn get_video_url(&self, lan_ip: &str, start_sec: f64) -> Option<String> {
         let guard = self.state.session.read().ok()?;
         let sess = guard.as_ref()?;
@@ -303,6 +312,10 @@ impl DLNAHTTPServer {
 
     pub fn get_subtitle_url(&self, lan_ip: &str) -> Option<String> {
         self.state.subtitle_url(lan_ip)
+    }
+
+    pub fn get_outro_image_url(&self, lan_ip: &str) -> String {
+        format!("http://{lan_ip}:{}/outro/thankyou.jpg", self.state.port)
     }
 
     pub fn shutdown(&self) {
@@ -331,10 +344,10 @@ fn read_bounded_line(reader: &mut BufReader<TcpStream>, max_bytes: u64) -> std::
 
 fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    // Short write timeout paired with pause-safe cancellation check + TCP keepalive:
-    // allows 30+ minute TV pauses without dropping the stream, while still releasing
-    // old sessions within 2 seconds on Stop/Seek/Shutdown and detecting dead peers.
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    // NOTE: Do NOT set SO_SNDTIMEO (`set_write_timeout`) on Windows blocking TCP sockets!
+    // Per Winsock2 docs, a send timeout leaves the TCP socket in an indeterminate state and
+    // corrupts chunked HTTP framing after ~30-45s TV pauses. Instead, `write_all_cancellable`
+    // switches the socket to non-blocking mode where `WouldBlock` is 100% atomic (0 bytes lost).
     let _ = stream.set_nodelay(true);
     let sock_ref = SockRef::from(&stream);
     let _ = sock_ref.set_send_buffer_size(2 * 1024 * 1024);
@@ -385,6 +398,14 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
         }
     }
 
+    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+
+    // Static Cinema Amber "Thank you for watching" outro card — always available even after movie ends
+    if path == "/outro/thankyou.jpg" {
+        serve_outro_image(&mut stream, send_body);
+        return;
+    }
+
     let session = match state.session.read().ok().and_then(|g| g.clone()) {
         Some(s) => s,
         None => {
@@ -392,8 +413,6 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
             return;
         }
     };
-
-    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
 
     if path == format!("/subtitles/{}.srt", session.token) {
         serve_subtitle(&mut stream, &state, &session, send_body);
@@ -428,6 +447,27 @@ fn write_simple_error(stream: &mut TcpStream, status: &str, body: &str) -> std::
     );
     stream.write_all(resp.as_bytes())?;
     stream.flush()
+}
+
+fn serve_outro_image(stream: &mut TcpStream, send_body: bool) {
+    let cf = "DLNA.ORG_PN=JPEG_LRG;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00D00000000000000000000000000000";
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: image/jpeg\r\n\
+         Content-Length: {}\r\n\
+         Accept-Ranges: bytes\r\n\
+         transferMode.dlna.org: Interactive\r\n\
+         contentFeatures.dlna.org: {cf}\r\n\
+         Connection: close\r\n\r\n",
+        OUTRO_CARD_JPG.len()
+    );
+    if stream.write_all(hdr.as_bytes()).is_err() {
+        return;
+    }
+    if send_body {
+        let _ = stream.write_all(OUTRO_CARD_JPG);
+    }
+    let _ = stream.flush();
 }
 
 fn dlna_video_headers(state: &ServerState, session: &StreamSession, lan_ip: &str) -> String {
@@ -498,40 +538,43 @@ pub(crate) fn parse_byte_range(range_hdr: &str, total: u64) -> Option<(u64, u64)
     Some((start, end))
 }
 
-/// Writes an entire buffer to the TV TCP socket while staying pause-safe:
-/// transient `WouldBlock`/`TimedOut` waits cleanly as long as this session is still active,
-/// while Stop/Seek/Shutdown or a real peer disconnect terminates immediately.
+/// Writes an entire buffer to a non-blocking TCP socket without ever using `SO_SNDTIMEO`:
+/// `WouldBlock` is 100% atomic on Windows/Linux/macOS (zero bytes lost, zero chunk framing
+/// corruption across 45s–2h TV remote pauses), while Stop/Seek/Shutdown cancels within 25 ms.
 fn write_all_cancellable(
     stream: &mut TcpStream,
     data: &[u8],
-    state: &ServerState,
+    state: &Arc<ServerState>,
     session_token: &str,
     count_media: bool,
-) -> bool {
+) -> Result<(), String> {
     let mut offset = 0usize;
     while offset < data.len() {
         match stream.write(&data[offset..]) {
-            Ok(0) => return false,
+            Ok(0) => return Err("peer closed connection (0 bytes written)".to_string()),
             Ok(n) => {
                 offset += n;
                 if count_media {
                     state.bytes_sent_media.fetch_add(n as u64, Ordering::Relaxed);
                 }
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if !state.is_session_active(session_token) {
-                    return false;
+                    return Err("session cancelled".to_string());
                 }
+                thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => return false,
+            Err(e) => return Err(format!("{e}")),
         }
     }
-    true
+    Ok(())
 }
 
 /// Gracefully finishes the write half of a TCP stream with FIN instead of RST so Smart TVs
 /// (especially Samsung Tizen) recognize clean End-of-Stream rather than reporting a network error.
 fn graceful_tcp_eof(stream: &mut TcpStream) {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Write);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
@@ -641,7 +684,7 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
     session_token: &str,
     cache_mb: u32,
     max_bytes: Option<u64>,
-    kill_pid_on_finish: Option<u32>,
+    kill_pid_on_finish: Option<(u32, Arc<AtomicBool>)>,
     chunked: bool,
 ) {
     let clamped_mb = cache_mb.clamp(16, 256) as u64;
@@ -684,42 +727,52 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
         prod_cache.mark_eof();
     });
 
-    let mut write_failed = false;
+    // Switch to non-blocking mode for the entire streaming transfer so TV pauses never trigger
+    // Winsock SO_SNDTIMEO socket corruption.
+    let _ = stream.set_nonblocking(true);
+
+    let mut write_err: Option<String> = None;
     while let Some(chunk) = cache.pop(&tracker) {
         if chunk.is_empty() {
             continue;
         }
-        let ok = if chunked {
+        let res = if chunked {
             let hdr = format!("{:x}\r\n", chunk.len());
             write_all_cancellable(stream, hdr.as_bytes(), state, session_token, false)
-                && write_all_cancellable(stream, &chunk, state, session_token, true)
-                && write_all_cancellable(stream, b"\r\n", state, session_token, false)
+                .and_then(|()| write_all_cancellable(stream, &chunk, state, session_token, true))
+                .and_then(|()| write_all_cancellable(stream, b"\r\n", state, session_token, false))
         } else {
             write_all_cancellable(stream, &chunk, state, session_token, true)
         };
-        if !ok {
-            write_failed = true;
+        if let Err(e) = res {
+            write_err = Some(e);
             break;
         }
     }
 
-    // Close and free all queued RAM chunks immediately, then stop FFmpeg so producer joins cleanly
-    state.unregister_cache(cache_id);
-    cache.close_and_drain(&tracker);
-    if let Some(pid) = kill_pid_on_finish {
+    // Terminate FFmpeg BEFORE closing its stdout pipe so Windows ffmpeg.exe does not emit
+    // false "Error submitting a packet to the muxer: Invalid argument" lines on normal disconnect.
+    if let Some((pid, intentional_stop)) = kill_pid_on_finish {
+        intentional_stop.store(true, Ordering::Relaxed);
         state.terminate_proc(pid);
     }
+    state.unregister_cache(cache_id);
+    cache.close_and_drain(&tracker);
     let _ = producer.join();
 
-    if !write_failed {
+    if let Some(err) = write_err {
+        if state.is_session_active(session_token) {
+            let mb = state.bytes_sent_media.load(Ordering::Relaxed) as f64 / 1_048_576.0;
+            (state.log_cb)(format!("HTTP stream closed by TV ({err}) after {mb:.1} MB"));
+        }
+        let _ = stream.flush();
+    } else {
         // On clean End-of-Stream, write HTTP/1.1 chunked terminator (0\r\n\r\n) and clean TCP FIN
         // so Samsung Tizen & other Smart TVs end playback gracefully without a false network error.
         if chunked {
             let _ = write_all_cancellable(stream, b"0\r\n\r\n", state, session_token, false);
         }
         graceful_tcp_eof(stream);
-    } else {
-        let _ = stream.flush();
     }
 }
 
@@ -787,6 +840,7 @@ fn serve_direct_file(
 
     // Small Range probes (e.g. TV reading 64 KB header/tail) bypass the producer thread
     if content_len <= 1_048_576 {
+        let _ = stream.set_nonblocking(true);
         let mut remaining = content_len;
         let mut buf = vec![0u8; 131_072];
         while remaining > 0 {
@@ -794,7 +848,7 @@ fn serve_direct_file(
             match file.read(&mut buf[..to_read]) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if !write_all_cancellable(stream, &buf[..n], state, &session.token, true) {
+                    if write_all_cancellable(stream, &buf[..n], state, &session.token, true).is_err() {
                         break;
                     }
                     remaining -= n as u64;
@@ -876,12 +930,17 @@ fn serve_ffmpeg_stream(
         return;
     };
 
-    // Forward FFmpeg stderr lines into Event Log so playback errors are never silent
+    let intentional_stop = Arc::new(AtomicBool::new(false));
+    // Forward genuine FFmpeg stderr lines into Event Log (suppressing expected pipe-close noise on disconnect)
     if let Some(stderr) = child.stderr.take() {
         let log_cb = Arc::clone(&state.log_cb);
+        let stop_flag = Arc::clone(&intentional_stop);
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok).take(20) {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     log_cb(format!("FFmpeg: {trimmed}"));
@@ -903,7 +962,7 @@ fn serve_ffmpeg_stream(
         &session.token,
         session.stream_cache_mb,
         None,
-        Some(pid),
+        Some((pid, intentional_stop)),
         true,
     );
 }
@@ -943,5 +1002,75 @@ mod tests {
 
         cache.close_and_drain(&tracker);
         assert_eq!(tracker.filled.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_nonblocking_write_all_cancellable_survives_pause_backpressure() {
+        use std::path::PathBuf;
+        use crate::ffmpeg::{AudioTarget, ContainerFormat, HwAccel, MediaInfo, SubtitleStyle};
+
+        let server = DLNAHTTPServer::start(0, Arc::new(|_| {})).unwrap();
+        let token = "pause-test-1".to_string();
+        server.set_session(StreamSession {
+            token: token.clone(),
+            media: MediaInfo {
+                path: PathBuf::from("test.mkv"),
+                duration: 120.0,
+                video_codec: "h264".to_string(),
+                video_codec_tag: String::new(),
+                mp4_moov_at_end: false,
+                width: 1920,
+                height: 1080,
+                video_bitrate_bps: 8_000_000,
+                audio_codec: "ac3".to_string(),
+                audio_channels: 2,
+                audio_bitrate_bps: 384_000,
+                file_size: 1024,
+                audio_tracks: Vec::new(),
+                embedded_subtitles: Vec::new(),
+            },
+            subtitle: None,
+            embedded_bitmap_sub: None,
+            burn_in: false,
+            subtitle_style: SubtitleStyle::default(),
+            hw_accel: HwAccel::Cpu,
+            selected_audio_index: 0,
+            force_ffmpeg: false,
+            server_side_seek: false,
+            audio_target: AudioTarget::Ac3,
+            container_format: ContainerFormat::Matroska,
+            stream_cache_mb: 16,
+            ffmpeg_bin: None,
+            temp_dir: PathBuf::from("."),
+        });
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect();
+        let expected_len = payload.len();
+
+        let reader_handle = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let _ = SockRef::from(&peer).set_recv_buffer_size(16 * 1024);
+            // Simulate TV remote pause so sender fills TCP send window and hits WouldBlock
+            thread::sleep(Duration::from_millis(160));
+            let mut received = Vec::with_capacity(expected_len);
+            peer.read_to_end(&mut received).unwrap();
+            received
+        });
+
+        let mut writer = TcpStream::connect(addr).unwrap();
+        let _ = SockRef::from(&writer).set_send_buffer_size(16 * 1024);
+        writer.set_nonblocking(true).unwrap();
+
+        let res = write_all_cancellable(&mut writer, &payload, &server.state, &token, true);
+        assert!(res.is_ok(), "write_all_cancellable failed under pause backpressure: {res:?}");
+        graceful_tcp_eof(&mut writer);
+
+        let received = reader_handle.join().unwrap();
+        assert_eq!(received.len(), payload.len());
+        assert_eq!(received, payload);
+        assert_eq!(server.state.bytes_sent_media.load(Ordering::Relaxed), payload.len() as u64);
     }
 }

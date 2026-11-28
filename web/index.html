@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>TxCaster — Native Rust 4K Local Theater Player &amp; Smart TV Caster</title>
 <link rel="icon" type="image/png" href="favicon.png">
-<meta name="description" content="TxCaster v1.2.0 — fast, 100% free portable native Rust 4K local desktop video player (tear-free VSync, GPU libmpv) and DLNA/UPnP Smart TV caster with 1-click bidirectional handoff, 5.1→2.0 Dialogue+ downmix, GPU subtitle &amp; PGS burn-in, RAM read-ahead cache, and zero Registry footprint.">
+<meta name="description" content="TxCaster v1.2.1 — fast, 100% free portable native Rust 4K local desktop video player (tear-free VSync, GPU libmpv) and DLNA/UPnP Smart TV caster with 1-click bidirectional handoff, instant TV reachability check, pause-safe streaming, 5.1→2.0 Dialogue+ downmix, GPU subtitle &amp; PGS burn-in, RAM read-ahead cache, and zero Registry footprint.">
 <link rel="preload" href="fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
@@ -20,7 +20,7 @@
     <a class="brand" href="#top">
       <span class="brand-mark">Tx</span>
       <span class="brand-name">TxCaster</span>
-      <span class="brand-ver">v1.2.0</span>
+      <span class="brand-ver">v1.2.1</span>
     </a>
     <nav class="nav-links" id="navLinks">
       <a href="#basics">Basics</a>
@@ -46,7 +46,7 @@
           <strong>1-click timestamp handoff</strong>, <strong>5.1→2.0 Dialogue+ downmix</strong>, and <strong>GPU subtitle burn-in</strong>. Zero installer, zero Registry, zero cloud.
         </p>
         <div class="hero-actions reveal">
-          <a class="btn btn-primary" href="#install">Download v1.2.0</a>
+          <a class="btn btn-primary" href="#install">Download v1.2.1</a>
           <a class="btn btn-ghost" href="#screenshots">See Both Modes</a>
           <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster" target="_blank" rel="noopener">GitHub ↗</a>
         </div>
@@ -92,8 +92,8 @@
     </dl>
 
     <figure class="hero-shot reveal" data-lightbox="img/txcaster-local-theater.jpg?v=120" tabindex="0">
-      <img src="img/txcaster-local-theater.jpg?v=120" width="860" height="835" alt="TxCaster v1.2.0 — Local Desktop Theater Player rendering 4K UHD 60fps video via NVDEC with floating Cinema Amber HUD, Throw to TV handoff, and fullscreen controls">
-      <figcaption>TxCaster v1.2.0 — Local Desktop Theater Player decoding 4K 60&nbsp;fps on GPU (<code>NVDEC</code>) with zero-copy OpenGL FBO rendering, auto-hiding Cinema Amber HUD, live subtitle styling, right-click menu, and 1-click <strong>Throw to TV</strong> handoff. Click to zoom.</figcaption>
+      <img src="img/txcaster-local-theater.jpg?v=120" width="860" height="835" alt="TxCaster v1.2.1 — Local Desktop Theater Player rendering 4K UHD 60fps video via NVDEC with floating Cinema Amber HUD, Throw to TV handoff, and fullscreen controls">
+      <figcaption>TxCaster v1.2.1 — Local Desktop Theater Player decoding 4K 60&nbsp;fps on GPU (<code>NVDEC</code>) with zero-copy OpenGL FBO rendering, auto-hiding Cinema Amber HUD, live subtitle styling, right-click menu, and 1-click <strong>Throw to TV</strong> handoff. Click to zoom.</figcaption>
     </figure>
   </div>
 </section>
@@ -174,14 +174,14 @@
 
       <div class="tab-pane shot-pane" role="tabpanel" id="shpane-tv" aria-labelledby="sh-tv">
         <figure class="shot-item" data-lightbox="img/txcaster-smart-tv.jpg?v=120" tabindex="0">
-          <img src="img/txcaster-smart-tv.jpg?v=120" width="860" height="835" alt="TxCaster v1.2.0 — Smart TV DLNA Caster mode">
-          <figcaption><strong>Smart TV / DLNA Caster Mode</strong><span>Saved Home TVs, multi-audio &amp; MKV/SRT/PGS selector, NVENC GPU burn-in, 64&nbsp;MB RAM cache, live bitrate HUD, and 1-click <strong>Pull to PC</strong>.</span></figcaption>
+          <img src="img/txcaster-smart-tv.jpg?v=120" width="860" height="835" alt="TxCaster v1.2.1 — Smart TV DLNA Caster mode">
+          <figcaption><strong>Smart TV / DLNA Caster Mode</strong><span>Saved Home TVs with instant Online/Offline check, multi-audio &amp; MKV/SRT/PGS selector, NVENC GPU burn-in, 64&nbsp;MB RAM cache, live bitrate HUD, and 1-click <strong>Pull to PC</strong>.</span></figcaption>
         </figure>
       </div>
 
       <div class="tab-pane shot-pane" role="tabpanel" id="shpane-local" aria-labelledby="sh-local" hidden>
         <figure class="shot-item" data-lightbox="img/txcaster-local-theater.jpg?v=120" tabindex="0">
-          <img src="img/txcaster-local-theater.jpg?v=120" width="860" height="835" alt="TxCaster v1.2.0 — Local Desktop Theater Player mode">
+          <img src="img/txcaster-local-theater.jpg?v=120" width="860" height="835" alt="TxCaster v1.2.1 — Local Desktop Theater Player mode">
           <figcaption><strong>Local Desktop Theater Mode (4K 60&nbsp;fps NVDEC)</strong><span>Zero-copy OpenGL video surface, tear-free VSync, fullscreen auto-hiding HUD, right-click track/aspect/sync menu, and 1-click <strong>Throw to TV</strong>.</span></figcaption>
         </figure>
       </div>
@@ -221,9 +221,9 @@
         </ul>
       </article>
       <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg></span><h3>Saved Home TVs &amp; Discovery</h3></div>
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg></span><h3>Saved Home TVs &amp; Online Check</h3></div>
         <ul class="dots">
-          <li>Remembers discovered &amp; manual TVs across restarts (instant launch)</li>
+          <li>Remembers discovered &amp; manual TVs with live <code>Online</code> / <code>Offline</code> badges &amp; ≤1.2&nbsp;s pre-flight check</li>
           <li>Multi-interface SSDP multicast + DIAL → DMR probe (<code>9197</code>, <code>7676</code>, <code>52323</code>)</li>
           <li>Automatic fast <code>/24</code> LAN TCP scan, <strong>Scan &amp; Add</strong>, <strong>Refresh All</strong> &amp; Manual IP</li>
         </ul>
@@ -253,18 +253,18 @@
         </ul>
       </article>
       <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></span><h3>RAM Cache &amp; Live Telemetry</h3></div>
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></span><h3>Pause-Safe RAM Cache &amp; Telemetry</h3></div>
         <ul class="dots">
-          <li>Configurable <strong>16–256&nbsp;MB</strong> byte-accurate RAM buffer smooths Wi-Fi &amp; disk dips</li>
+          <li><strong>16–256&nbsp;MB</strong> RAM buffer over non-blocking TCP — zero corruption on long TV remote pauses + auto-resume</li>
           <li>Live Video <code>Mb/s</code>, Audio <code>kb/s</code>, Subtitle rate/mode &amp; RAM cache <code>%</code> HUD</li>
-          <li>Clean HTTP/1.1 chunked EOF &amp; fast UPnP <code>Stop</code> on app exit</li>
+          <li>Brief Cinema Amber <em>"Thank you"</em> end card, clean chunked EOF &amp; fast UPnP <code>Stop</code> on exit</li>
         </ul>
       </article>
       <article class="card overview-card">
         <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></span><h3>1-Click Portable Engines</h3></div>
         <ul class="dots">
           <li>Auto-fetches static FFmpeg/FFprobe &amp; Windows <code>libmpv-2.dll</code> right beside the binary</li>
-          <li>Borderless native UI with 10 built-in themes (default: Cinema Amber)</li>
+          <li>Borderless native UI, selectable Event Log (<code>Ctrl+C</code>), scrollable sub menus &amp; 10 themes</li>
           <li>Instant localization: <strong>English · Čeština · Deutsch</strong> (<code>eframe 0.37</code>)</li>
         </ul>
       </article>
@@ -275,30 +275,30 @@
 <!-- ================= DOWNLOAD ================= -->
 <section class="section section-alt" id="install">
   <div class="section-inner">
-    <p class="kicker reveal">Download · v1.2.0</p>
+    <p class="kicker reveal">Download · v1.2.1</p>
     <h2 class="reveal">Standalone binaries for <span class="acc">Windows, macOS &amp; Linux.</span></h2>
     <div class="install-grid">
       <div class="card install-card reveal">
         <h3>Windows (x64)</h3>
         <div style="display:flex;gap:0.55rem;flex-wrap:wrap">
-          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-windows-x86_64.exe" target="_blank" rel="noopener">Download .exe ↗</a>
-          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-windows-x86_64.zip" target="_blank" rel="noopener">Portable .zip</a>
+          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-windows-x86_64.exe" target="_blank" rel="noopener">Download .exe ↗</a>
+          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-windows-x86_64.zip" target="_blank" rel="noopener">Portable .zip</a>
         </div>
         <p>100% portable standalone binary (zero Registry, zero installer) · 1-click FFmpeg &amp; <code>libmpv-2.dll</code> setup.</p>
       </div>
       <div class="card install-card reveal">
         <h3>macOS (Apple Silicon &amp; Intel)</h3>
         <div style="display:flex;gap:0.55rem;flex-wrap:wrap">
-          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-macos-arm64.tar.gz" target="_blank" rel="noopener">Apple Silicon ↗</a>
-          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-macos-x86_64.tar.gz" target="_blank" rel="noopener">Intel x64</a>
+          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-macos-arm64.tar.gz" target="_blank" rel="noopener">Apple Silicon ↗</a>
+          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-macos-x86_64.tar.gz" target="_blank" rel="noopener">Intel x64</a>
         </div>
         <p>Native Rust binary · VideoToolbox GPU burn-in · <code>brew install mpv</code> for local 4K theater.</p>
       </div>
       <div class="card install-card reveal">
         <h3>Linux (x86_64)</h3>
         <div style="display:flex;gap:0.55rem;flex-wrap:wrap">
-          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.0/txcaster-v1.2.0-linux-x86_64.tar.gz" target="_blank" rel="noopener">Download .tar.gz ↗</a>
-          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.0/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS</a>
+          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-linux-x86_64.tar.gz" target="_blank" rel="noopener">Download .tar.gz ↗</a>
+          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS</a>
         </div>
         <p>X11 &amp; Wayland tear-free binary · install <code>libmpv2</code> / <code>mpv-libs</code> for local 4K theater.</p>
       </div>
@@ -310,7 +310,7 @@
 <footer class="footer">
   <div class="footer-inner">
     <div>
-      <p class="footer-brand">TxCaster <span>v1.2.0</span></p>
+      <p class="footer-brand">TxCaster <span>v1.2.1</span></p>
       <p class="footer-note">100% free, open-source native Rust 4K Local Theater Player &amp; Smart TV Caster · Made with <strong>Gemini 4 Neon</strong>.<br>Sibling of <a href="https://tuxie.eu/txplayer" target="_blank" rel="noopener">TxPlayer</a> &amp; <a href="https://tuxie.eu/txui" target="_blank" rel="noopener">TxUI</a> by <a href="https://tuxie.eu" target="_blank" rel="noopener">Tuxie</a>.</p>
     </div>
     <div class="footer-meta">

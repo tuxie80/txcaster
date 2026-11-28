@@ -14,9 +14,10 @@ use eframe::egui::{
 };
 use uuid::Uuid;
 
-use crate::APP_VERSION;
+use crate::{APP_VERSION, OUTRO_CARD_JPG};
 use crate::dlna::{
-    DLNAController, TVDevice, build_didl_lite, discover_dlna_tvs, probe_tv_by_ip,
+    DLNAController, TVDevice, build_didl_lite, build_image_didl_lite, check_tv_reachable,
+    discover_dlna_tvs, probe_tv_by_ip,
 };
 use crate::ffmpeg::{
     AudioTarget, AudioTrack, ContainerFormat, EmbeddedSubtitle, HwAccel, MediaInfo, StreamSession,
@@ -58,6 +59,14 @@ enum AppEvent {
     },
     CastStarted,
     CastFailed(String),
+    TvReachability {
+        url: String,
+        online: bool,
+    },
+    TvOffline {
+        tv_name: String,
+        host: String,
+    },
     PlaybackStatus {
         state: String,
         rel_time: f64,
@@ -182,6 +191,8 @@ pub struct TxCasterApp {
 
     devices: Vec<TVDevice>,
     selected_tv: Option<usize>,
+    tv_online_state: Option<bool>,
+    tv_offline_banner: Option<String>,
     discovering: bool,
     manual_ip: String,
     probing_ip: bool,
@@ -197,6 +208,9 @@ pub struct TxCasterApp {
 
     controller: Option<DLNAController>,
     active_cast_path: Option<PathBuf>,
+    was_playing_movie: bool,
+    user_stopped_cast: bool,
+    outro_cast_sent: bool,
     playback_state: String,
     current_pos_sec: f64,
     total_dur_sec: f64,
@@ -211,6 +225,7 @@ pub struct TxCasterApp {
 
     autoplay_pending: bool,
     logs: Vec<String>,
+    log_copied_at: Option<Instant>,
 
     screenshot_out: Option<PathBuf>,
     screenshot_frames: u32,
@@ -388,6 +403,8 @@ impl TxCasterApp {
             last_mpv_poll: Instant::now(),
             devices: saved_devices,
             selected_tv: initial_selected_tv,
+            tv_online_state: None,
+            tv_offline_banner: None,
             discovering: false,
             manual_ip,
             probing_ip: false,
@@ -401,6 +418,9 @@ impl TxCasterApp {
             sub_error_note: None,
             controller: None,
             active_cast_path: None,
+            was_playing_movie: false,
+            user_stopped_cast: false,
+            outro_cast_sent: false,
             playback_state: "READY".to_string(),
             current_pos_sec: 0.0,
             total_dur_sec: 0.0,
@@ -414,6 +434,7 @@ impl TxCasterApp {
             telemetry: StreamTelemetry::new(),
             autoplay_pending: cfg.autoplay && cfg.initial_file.is_some(),
             logs: Vec::new(),
+            log_copied_at: None,
             screenshot_out: cfg.screenshot_out,
             screenshot_frames: 0,
         };
@@ -469,6 +490,7 @@ impl TxCasterApp {
                 app.devices.len(),
                 names.join(", ")
             ));
+            app.probe_selected_tv_online_async();
         }
         app
     }
@@ -499,6 +521,7 @@ impl TxCasterApp {
             },
         ];
         self.selected_tv = Some(0);
+        self.tv_online_state = Some(true);
         self.manual_ip = "192.168.0.50".to_string();
         self.ffmpeg_bin = Some(PathBuf::from("ffmpeg.exe"));
         self.ffprobe_bin = Some(PathBuf::from("ffprobe.exe"));
@@ -978,6 +1001,8 @@ impl TxCasterApp {
         if let Some(srv) = &self.server {
             srv.kill_all_ffmpeg();
         }
+        self.user_stopped_cast = true;
+        self.was_playing_movie = false;
         self.playback_state = "STOPPED".to_string();
         self.active_cast_path = None;
         self.pending_stream_apply = false;
@@ -1205,6 +1230,57 @@ impl TxCasterApp {
             .and_then(|i| self.devices.get(i))
             .map(|d| d.av_transport_url.clone());
         self.save_prefs();
+    }
+
+    fn probe_selected_tv_online_async(&mut self) {
+        if self.ephemeral {
+            return;
+        }
+        self.tv_online_state = None;
+        self.tv_offline_banner = None;
+        let Some(dev) = self.selected_tv.and_then(|i| self.devices.get(i)).cloned() else {
+            return;
+        };
+        let url = dev.av_transport_url.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx_ref.clone();
+        thread::spawn(move || {
+            let online = check_tv_reachable(&dev, 1200);
+            Self::send_event_bg(&tx, &ctx, AppEvent::TvReachability { url, online });
+        });
+    }
+
+    fn cast_outro_card_to_tv(&mut self) {
+        let Some(ctrl) = self.controller.clone() else {
+            return;
+        };
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        let lan_ip = get_local_lan_ip(&ctrl.device.host).to_string();
+        let outro_url = server.get_outro_image_url(&lan_ip);
+        let didl = build_image_didl_lite(
+            "Thank you for watching — TxCaster",
+            &outro_url,
+            OUTRO_CARD_JPG.len(),
+        );
+        self.outro_cast_sent = true;
+        self.push_log("Movie finished — showing TxCaster 'Thank you' card briefly on TV...".to_string());
+
+        let tx = self.tx.clone();
+        let ctx = self.ctx_ref.clone();
+        thread::spawn(move || {
+            if let Err(e) = ctrl.set_av_transport_uri(&outro_url, &didl) {
+                Self::send_event_bg(&tx, &ctx, AppEvent::Log(format!("Outro card skipped ({e})")));
+                return;
+            }
+            if ctrl.play().is_ok() {
+                // Display the Cinema Amber "Thank you" card briefly (~1.5s visible after TV decode),
+                // then send Stop so the TV ends playback cleanly instead of staying stuck on the photo.
+                thread::sleep(Duration::from_millis(1800));
+                let _ = ctrl.stop();
+            }
+        });
     }
 
     fn merge_discovered_tvs(&mut self, found: Vec<TVDevice>) -> (usize, usize) {
@@ -1669,10 +1745,30 @@ impl TxCasterApp {
 
         self.playback_state = "CONNECTING".to_string();
         self.active_cast_path = Some(media.path.clone());
+        self.tv_offline_banner = None;
+        self.was_playing_movie = false;
+        self.user_stopped_cast = false;
+        self.outro_cast_sent = false;
 
         let tx = self.tx.clone();
         let ctx = self.ctx_ref.clone();
+        let dev_check = device.clone();
+        let srv_check = Arc::clone(&server);
         thread::spawn(move || {
+            // Instant pre-flight TCP reachability check (<= 1.2s) so a powered-off TV fails
+            // immediately instead of hanging 15+ seconds through UPnP SOAP retries.
+            if !check_tv_reachable(&dev_check, 1200) {
+                srv_check.kill_all_ffmpeg();
+                Self::send_event_bg(
+                    &tx,
+                    &ctx,
+                    AppEvent::TvOffline {
+                        tv_name: dev_check.friendly_name,
+                        host: dev_check.host,
+                    },
+                );
+                return;
+            }
             if controller.stop().is_ok() {
                 // Give Samsung Tizen / LG webOS DMR a brief settle window after Stop so the
                 // previous decoder pipeline finishes tearing down before SetAVTransportURI.
@@ -2065,6 +2161,7 @@ impl TxCasterApp {
                             names.join(", ")
                         ));
                     }
+                    self.probe_selected_tv_online_async();
                     if !self.devices.is_empty() && self.autoplay_pending && self.current_media.is_some() {
                         self.autoplay_pending = false;
                         self.cast_to_tv(0.0);
@@ -2083,6 +2180,8 @@ impl TxCasterApp {
                             self.selected_tv = Some(0);
                         }
                         self.persist_tvs();
+                        self.tv_online_state = Some(true);
+                        self.tv_offline_banner = None;
                         self.push_log(format!("Saved & connected: {label} ({loc})"));
                     } else {
                         self.push_log(format!("No DLNA MediaRenderer found at {ip}."));
@@ -2191,6 +2290,9 @@ impl TxCasterApp {
                 }
                 AppEvent::CastStarted => {
                     self.playback_state = "PLAYING".to_string();
+                    self.tv_online_state = Some(true);
+                    self.tv_offline_banner = None;
+                    self.was_playing_movie = true;
                     self.last_poll = Instant::now();
                     let s = i18n::strings(self.prefs.lang);
                     self.push_log(s.log_playback_started.to_string());
@@ -2200,14 +2302,70 @@ impl TxCasterApp {
                     self.active_cast_path = None;
                     self.push_log(format!("Cast error: {err}"));
                 }
+                AppEvent::TvReachability { url, online } => {
+                    let matches_selected = self
+                        .selected_tv
+                        .and_then(|i| self.devices.get(i))
+                        .map(|d| d.av_transport_url == url)
+                        .unwrap_or(false);
+                    if matches_selected {
+                        self.tv_online_state = Some(online);
+                        if online {
+                            self.tv_offline_banner = None;
+                        }
+                    }
+                }
+                AppEvent::TvOffline { tv_name, host } => {
+                    let s = i18n::strings(self.prefs.lang);
+                    self.playback_state = "TV_OFFLINE".to_string();
+                    self.tv_online_state = Some(false);
+                    self.active_cast_path = None;
+                    self.telemetry.reset();
+                    let msg = format!("{tv_name} ({host}): {}", s.tv_offline_banner);
+                    self.tv_offline_banner = Some(msg.clone());
+                    self.push_log(format!("TV offline: {msg}"));
+                }
                 AppEvent::PlaybackStatus {
                     state,
                     rel_time,
                     tv_duration,
                 } => {
                     self.poll_in_flight = false;
+                    let mut trigger_outro = false;
+                    let prev_state = self.playback_state.clone();
                     if state != "UNKNOWN" {
+                        if state == "PLAYING" {
+                            self.was_playing_movie = true;
+                            // Auto-recover if the TV closed its chunked HTTP stream during a long
+                            // remote-control pause and just resumed from its dying local buffer:
+                            if prev_state == "PAUSED_PLAYBACK"
+                                && let Some(srv) = &self.server
+                                && srv.active_stream_count() == 0
+                                && srv.current_session().map(|s| s.use_ffmpeg()).unwrap_or(false)
+                                && self.current_pos_sec > 1.0
+                                && (self.total_dur_sec <= 0.0 || self.current_pos_sec + 8.0 < self.total_dur_sec)
+                            {
+                                let resume_at = self.current_pos_sec;
+                                self.push_log(format!(
+                                    "TV resumed after long pause with closed stream — seamlessly re-casting from {}...",
+                                    format_hms(resume_at)
+                                ));
+                                restart_seek = Some(resume_at);
+                            }
+                        }
                         if matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
+                            let near_end = self.total_dur_sec <= 5.0
+                                || self.current_pos_sec
+                                    >= (self.total_dur_sec - 25.0).max(self.total_dur_sec * 0.70);
+                            if self.was_playing_movie
+                                && !self.user_stopped_cast
+                                && !self.outro_cast_sent
+                                && self.prefs.show_outro_card
+                                && near_end
+                            {
+                                trigger_outro = true;
+                            }
+                            self.was_playing_movie = false;
                             self.active_cast_path = None;
                             self.telemetry.reset();
                         }
@@ -2233,6 +2391,9 @@ impl TxCasterApp {
                         } else {
                             pos
                         };
+                    }
+                    if trigger_outro {
+                        self.cast_outro_card_to_tv();
                     }
                 }
                 AppEvent::RequestSeekRestart(sec) => {
@@ -2722,6 +2883,7 @@ impl TxCasterApp {
             || self.show_sync_popover
             || self.show_sub_style_modal
             || self.context_menu_open
+            || egui::Popup::is_any_open(ctx)
             || self.last_mouse_move.elapsed() < Duration::from_millis(2600);
 
         if has_video && self.is_fullscreen && !hud_visible {
@@ -2781,6 +2943,7 @@ impl TxCasterApp {
                         && !self.context_menu_open
                         && !self.show_sub_style_modal
                         && !self.show_sync_popover
+                        && !egui::Popup::is_any_open(ctx)
                     {
                         let (scroll_y, seek_mod) = ctx.input(|i| {
                             let wheel: f32 = i
@@ -2996,48 +3159,54 @@ impl TxCasterApp {
 
                         // Subtitles + Load .srt + Live Subtitle Style + Sub Sync
                         ui.menu_button(s.ctx_subtitles, |ui| {
-                            ui.set_min_width(220.0);
-                            let off_active = self.sub_selection == SubSelection::None;
-                            if ui
-                                .button(
-                                    RichText::new(format!("{}{}", if off_active { "✓ " } else { "   " }, s.subs_off))
-                                        .color(if off_active { p.accent } else { p.text }),
-                                )
-                                .clicked()
-                            {
-                                cm_sub_changed = Some(SubSelection::None);
-                                ui.close();
-                            }
-                            if let Some(lbl) = &ext_sub_label {
-                                let active = self.sub_selection == SubSelection::External;
-                                if ui
-                                    .button(
-                                        RichText::new(format!("{}{lbl}", if active { "✓ " } else { "   " }))
-                                            .color(if active { p.accent } else { p.text }),
-                                    )
-                                    .clicked()
-                                {
-                                    cm_sub_changed = Some(SubSelection::External);
-                                    ui.close();
-                                }
-                            }
-                            for (idx, sub) in embedded_list.iter().enumerate() {
-                                let active = self.sub_selection == SubSelection::Embedded(idx);
-                                if ui
-                                    .button(
-                                        RichText::new(format!(
-                                            "{}{}",
-                                            if active { "✓ " } else { "   " },
-                                            sub.display_label()
-                                        ))
-                                        .color(if active { p.accent } else { p.text }),
-                                    )
-                                    .clicked()
-                                {
-                                    cm_sub_changed = Some(SubSelection::Embedded(idx));
-                                    ui.close();
-                                }
-                            }
+                            ui.set_min_width(240.0);
+                            ScrollArea::vertical()
+                                .id_salt("ctx_sub_scroll")
+                                .max_height(280.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    let off_active = self.sub_selection == SubSelection::None;
+                                    if ui
+                                        .button(
+                                            RichText::new(format!("{}{}", if off_active { "✓ " } else { "   " }, s.subs_off))
+                                                .color(if off_active { p.accent } else { p.text }),
+                                        )
+                                        .clicked()
+                                    {
+                                        cm_sub_changed = Some(SubSelection::None);
+                                        ui.close();
+                                    }
+                                    if let Some(lbl) = &ext_sub_label {
+                                        let active = self.sub_selection == SubSelection::External;
+                                        if ui
+                                            .button(
+                                                RichText::new(format!("{}{lbl}", if active { "✓ " } else { "   " }))
+                                                    .color(if active { p.accent } else { p.text }),
+                                            )
+                                            .clicked()
+                                        {
+                                            cm_sub_changed = Some(SubSelection::External);
+                                            ui.close();
+                                        }
+                                    }
+                                    for (idx, sub) in embedded_list.iter().enumerate() {
+                                        let active = self.sub_selection == SubSelection::Embedded(idx);
+                                        if ui
+                                            .button(
+                                                RichText::new(format!(
+                                                    "{}{}",
+                                                    if active { "✓ " } else { "   " },
+                                                    sub.display_label()
+                                                ))
+                                                .color(if active { p.accent } else { p.text }),
+                                            )
+                                            .clicked()
+                                        {
+                                            cm_sub_changed = Some(SubSelection::Embedded(idx));
+                                            ui.close();
+                                        }
+                                    }
+                                });
                             ui.separator();
                             if ui.button(s.ctx_load_sub).clicked() {
                                 cm_pick_srt = true;
@@ -3995,22 +4164,38 @@ impl TxCasterApp {
                                                     .unwrap_or_else(|| "SUB".to_string()),
                                             };
                                             let mut next_sub = self.sub_selection;
+                                            let mut close_sub_popup = false;
                                             egui::ComboBox::from_id_salt("local_hud_sub_sel")
                                                 .selected_text(sub_short)
                                                 .width(88.0)
+                                                .height(260.0)
+                                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                                 .show_ui(ui, |ui| {
-                                                    ui.selectable_value(&mut next_sub, SubSelection::None, s.subs_off);
-                                                    if let Some(lbl) = &ext_lbl {
-                                                        ui.selectable_value(&mut next_sub, SubSelection::External, lbl);
+                                                    if ui.selectable_value(&mut next_sub, SubSelection::None, s.subs_off).clicked() {
+                                                        close_sub_popup = true;
+                                                    }
+                                                    if let Some(lbl) = &ext_lbl
+                                                        && ui.selectable_value(&mut next_sub, SubSelection::External, lbl).clicked()
+                                                    {
+                                                        close_sub_popup = true;
                                                     }
                                                     for (idx, sub) in embedded_list.iter().enumerate() {
-                                                        ui.selectable_value(&mut next_sub, SubSelection::Embedded(idx), sub.display_label());
+                                                        if ui
+                                                            .selectable_value(&mut next_sub, SubSelection::Embedded(idx), sub.display_label())
+                                                            .clicked()
+                                                        {
+                                                            close_sub_popup = true;
+                                                        }
                                                     }
                                                     ui.separator();
                                                     if ui.button(s.pick_srt).clicked() {
                                                         act_pick_srt = true;
+                                                        close_sub_popup = true;
                                                     }
                                                 });
+                                            if close_sub_popup {
+                                                egui::Popup::close_all(ui.ctx());
+                                            }
                                             if next_sub != self.sub_selection {
                                                 act_sub_changed = Some(next_sub);
                                             }
@@ -4911,6 +5096,8 @@ impl eframe::App for TxCasterApp {
                         if let Some(srv) = &self.server {
                             srv.kill_all_ffmpeg();
                         }
+                        self.user_stopped_cast = true;
+                        self.was_playing_movie = false;
                         self.playback_state = "STOPPED".to_string();
                         self.current_pos_sec = 0.0;
                         self.stream_offset_sec = 0.0;
@@ -4929,7 +5116,7 @@ impl eframe::App for TxCasterApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let is_playing = self.playback_state == "PLAYING";
-                        let is_err = self.playback_state == "ERROR";
+                        let is_err = self.playback_state == "ERROR" || self.playback_state == "TV_OFFLINE";
                         let (fg, bg, bd) = if is_playing {
                             (p.accent, p.accent_subtle, p.selected_border)
                         } else if is_err {
@@ -4983,6 +5170,15 @@ impl eframe::App for TxCasterApp {
                                     p.accent_subtle,
                                     p.selected_border,
                                 );
+                                match self.tv_online_state {
+                                    Some(true) => {
+                                        Self::pill(ui, s.tv_badge_online, p.accent, p.accent_subtle, p.selected_border);
+                                    }
+                                    Some(false) => {
+                                        Self::pill(ui, s.tv_badge_offline, p.danger, p.danger_bg, p.danger);
+                                    }
+                                    None => {}
+                                }
                             });
                         }
                     });
@@ -5013,6 +5209,7 @@ impl eframe::App for TxCasterApp {
                             });
                         if self.selected_tv != prev_selected {
                             self.persist_tvs();
+                            self.probe_selected_tv_online_async();
                         }
 
                         if ui
@@ -5078,11 +5275,28 @@ impl eframe::App for TxCasterApp {
                             {
                                 self.devices.clear();
                                 self.selected_tv = None;
+                                self.tv_online_state = None;
+                                self.tv_offline_banner = None;
                                 self.persist_tvs();
                                 self.push_log("Cleared all saved home TVs.".to_string());
                             }
                         });
                     });
+
+                    if let Some(banner) = &self.tv_offline_banner {
+                        ui.add_space(6.0);
+                        Frame::new()
+                            .fill(p.danger_bg)
+                            .stroke(Stroke::new(1.0, p.danger))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("⚠").strong().color(p.danger));
+                                    ui.label(RichText::new(banner).small().strong().color(p.danger));
+                                });
+                            });
+                    }
                 });
 
                 ui.add_space(8.0);
@@ -5304,19 +5518,34 @@ impl eframe::App for TxCasterApp {
                         };
 
                         let mut new_sel = self.sub_selection;
+                        let mut close_sub_combo = false;
                         let right_reserve = if has_active_sub { 166.0 } else { 104.0 };
                         egui::ComboBox::from_id_salt("sub_selector")
                             .selected_text(selected_sub_text)
                             .width((ui.available_width() - right_reserve).max(200.0))
+                            .height(320.0)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut new_sel, SubSelection::None, s.subs_off);
-                                if let Some(lbl) = &ext_label {
-                                    ui.selectable_value(&mut new_sel, SubSelection::External, lbl);
+                                if ui.selectable_value(&mut new_sel, SubSelection::None, s.subs_off).clicked() {
+                                    close_sub_combo = true;
+                                }
+                                if let Some(lbl) = &ext_label
+                                    && ui.selectable_value(&mut new_sel, SubSelection::External, lbl).clicked()
+                                {
+                                    close_sub_combo = true;
                                 }
                                 for (idx, sub) in embedded_list.iter().enumerate() {
-                                    ui.selectable_value(&mut new_sel, SubSelection::Embedded(idx), sub.display_label());
+                                    if ui
+                                        .selectable_value(&mut new_sel, SubSelection::Embedded(idx), sub.display_label())
+                                        .clicked()
+                                    {
+                                        close_sub_combo = true;
+                                    }
                                 }
                             });
+                        if close_sub_combo {
+                            egui::Popup::close_all(ui.ctx());
+                        }
                         if new_sel != self.sub_selection {
                             self.select_subtitle(new_sel);
                             if self.is_playback_active() {
@@ -5522,7 +5751,7 @@ impl eframe::App for TxCasterApp {
                     }
                 });
 
-                // OPTIONAL EVENT LOG DRAWER
+                // OPTIONAL EVENT LOG DRAWER (Selectable TextEdit with native Ctrl+C + Copy All button)
                 if self.prefs.show_log {
                     ui.add_space(8.0);
                     Frame::new()
@@ -5531,20 +5760,59 @@ impl eframe::App for TxCasterApp {
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(s.log_title).small().strong().color(p.muted));
-                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(s.log_title).small().strong().color(p.muted));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button(s.clear_subs).clicked() {
+                                        self.logs.clear();
+                                    }
+                                    let copied_recent = self
+                                        .log_copied_at
+                                        .map(|t| t.elapsed() < Duration::from_secs(2))
+                                        .unwrap_or(false);
+                                    let copy_lbl = if copied_recent { "Copied ✓" } else { "Copy All" };
+                                    if ui
+                                        .small_button(
+                                            RichText::new(copy_lbl).color(if copied_recent {
+                                                p.accent
+                                            } else {
+                                                p.text_secondary
+                                            }),
+                                        )
+                                        .on_hover_text("Copy entire Event Log to clipboard (or select lines & press Ctrl+C)")
+                                        .clicked()
+                                    {
+                                        ctx.copy_text(self.logs.join("\n"));
+                                        self.log_copied_at = Some(Instant::now());
+                                    }
+                                });
+                            });
+                            ui.add_space(3.0);
                             ScrollArea::vertical()
                                 .stick_to_bottom(true)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    for line in &self.logs {
-                                        ui.label(
-                                            RichText::new(line)
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(p.text_secondary),
-                                        );
-                                    }
+                                    let log_buf = self.logs.join("\n");
+                                    let mut read_only = log_buf.as_str();
+                                    let te = egui::TextEdit::multiline(&mut read_only)
+                                        .font(FontId::monospace(11.0))
+                                        .text_color(p.text_secondary)
+                                        .background_color(Color32::TRANSPARENT)
+                                        .frame(Frame::NONE)
+                                        .desired_rows(1)
+                                        .desired_width(f32::INFINITY);
+                                    let resp = ui.add(te);
+                                    resp.context_menu(|ui| {
+                                        if ui.button("Copy All").clicked() {
+                                            ctx.copy_text(log_buf.clone());
+                                            self.log_copied_at = Some(Instant::now());
+                                            ui.close();
+                                        }
+                                        if ui.button(s.clear_subs).clicked() {
+                                            self.logs.clear();
+                                            ui.close();
+                                        }
+                                    });
                                 });
                         });
                 }
@@ -5837,5 +6105,58 @@ mod tests {
         let mut list = vec!["Show_S01E10.mp4", "Show_S01E2.mp4", "Show_S01E1.mp4"];
         list.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(list, vec!["Show_S01E1.mp4", "Show_S01E2.mp4", "Show_S01E10.mp4"]);
+    }
+
+    #[test]
+    fn test_event_log_readonly_textedit_ctrl_a_and_ctrl_c_copies() {
+        let ctx = egui::Context::default();
+        let sample_log = "[08:14:28] FFmpeg: Error submitting a packet\n[08:14:29] Line two";
+        let te_id = egui::Id::unique("test_log_textedit");
+
+        // Frame 1: render TextEdit and give it focus
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut ro = sample_log;
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut ro)
+                    .id(te_id)
+                    .desired_rows(6)
+                    .desired_width(400.0),
+            );
+            resp.request_focus();
+        });
+        out1.textures_delta.clear();
+
+        // Frame 2: send Ctrl+A (Select All) + Event::Copy (Ctrl+C)
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+        input.events.push(egui::Event::Copy);
+
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut ro = sample_log;
+            ui.add(
+                egui::TextEdit::multiline(&mut ro)
+                    .id(te_id)
+                    .desired_rows(6)
+                    .desired_width(400.0),
+            );
+        });
+        out.textures_delta.clear();
+
+        let copied: Vec<String> = out
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied, vec![sample_log.to_string()]);
     }
 }
