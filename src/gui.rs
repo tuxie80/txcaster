@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,8 +29,9 @@ use crate::http_server::{DEFAULT_HTTP_PORT, DLNAHTTPServer};
 use crate::i18n::{self, Lang};
 use crate::icons::{self, Icon};
 use crate::mpv_player::{
-    AudioMixMode, LocalMpvPlayer, can_auto_download_mpv, download_and_install_mpv,
-    find_mpv_library, get_mpv_install_dir, mpv_install_hint_for_os, set_prevent_display_sleep,
+    AudioMixMode, HdrToneMapping, LocalMpvPlayer, TargetGamut, VideoColorSettings,
+    can_auto_download_mpv, download_and_install_mpv, find_mpv_library, get_mpv_install_dir,
+    mpv_install_hint_for_os, set_prevent_display_sleep,
 };
 use crate::net_utils::{format_hms, get_local_lan_ip};
 use crate::prefs::Preferences;
@@ -57,13 +58,14 @@ enum AppEvent {
         sub_index: usize,
         result: Result<PreparedSubtitle, String>,
     },
-    CastStarted,
-    CastFailed(String),
+    CastStarted(u64),
+    CastFailed(u64, String),
     TvReachability {
         url: String,
         online: bool,
     },
     TvOffline {
+        cast_gen: u64,
         tv_name: String,
         host: String,
     },
@@ -72,7 +74,11 @@ enum AppEvent {
         rel_time: f64,
         tv_duration: f64,
     },
-    RequestSeekRestart(f64),
+    TvVolumeState {
+        volume: Option<u8>,
+        muted: Option<bool>,
+    },
+    RequestSeekRestart(u64, f64),
     FfmpegProgress {
         stage: String,
         downloaded: u64,
@@ -184,8 +190,10 @@ pub struct TxCasterApp {
     hud_hovered: bool,
     local_slider_dragging: bool,
     show_sync_popover: bool,
+    show_color_popover: bool,
     context_menu_open: bool,
     sleep_inhibited: bool,
+    local_eof_handled: bool,
     osd_toast: Option<(String, Instant)>,
     last_mpv_poll: Instant,
 
@@ -193,11 +201,15 @@ pub struct TxCasterApp {
     selected_tv: Option<usize>,
     tv_online_state: Option<bool>,
     tv_offline_banner: Option<String>,
+    tv_volume: Option<u8>,
+    tv_muted: bool,
+    pending_tv_vol: Option<(u8, Instant)>,
     discovering: bool,
     manual_ip: String,
     probing_ip: bool,
 
     current_media: Option<MediaInfo>,
+    cached_adjacent_eps: (Option<PathBuf>, Option<PathBuf>),
     analyzing_media: bool,
     selected_audio: usize,
     external_subtitle: Option<PreparedSubtitle>,
@@ -207,6 +219,9 @@ pub struct TxCasterApp {
     sub_error_note: Option<String>,
 
     controller: Option<DLNAController>,
+    cast_gen: Arc<AtomicU64>,
+    tv_cmd_lock: Arc<Mutex<()>>,
+    pending_seek: Option<(f64, Instant)>,
     active_cast_path: Option<PathBuf>,
     was_playing_movie: bool,
     user_stopped_cast: bool,
@@ -397,18 +412,24 @@ impl TxCasterApp {
             hud_hovered: false,
             local_slider_dragging: false,
             show_sync_popover: false,
+            show_color_popover: false,
             context_menu_open: false,
             sleep_inhibited: false,
+            local_eof_handled: false,
             osd_toast: None,
             last_mpv_poll: Instant::now(),
             devices: saved_devices,
             selected_tv: initial_selected_tv,
             tv_online_state: None,
             tv_offline_banner: None,
+            tv_volume: None,
+            tv_muted: false,
+            pending_tv_vol: None,
             discovering: false,
             manual_ip,
             probing_ip: false,
             current_media: None,
+            cached_adjacent_eps: (None, None),
             analyzing_media: false,
             selected_audio: 0,
             external_subtitle: None,
@@ -417,6 +438,9 @@ impl TxCasterApp {
             extracting_mkv_sub: false,
             sub_error_note: None,
             controller: None,
+            cast_gen: Arc::new(AtomicU64::new(0)),
+            tv_cmd_lock: Arc::new(Mutex::new(())),
+            pending_seek: None,
             active_cast_path: None,
             was_playing_movie: false,
             user_stopped_cast: false,
@@ -532,6 +556,7 @@ impl TxCasterApp {
             video_codec: "h264".to_string(),
             video_codec_tag: "avc1".to_string(),
             mp4_moov_at_end: false,
+            is_hdr: false,
             width: 3840,
             height: 2160,
             video_bitrate_bps: 25_096_386,
@@ -549,6 +574,7 @@ impl TxCasterApp {
                 is_default: true,
             }],
             embedded_subtitles: Vec::new(),
+            chapters: Vec::new(),
         });
         self.external_subtitle = Some(PreparedSubtitle {
             original_path: PathBuf::from(r"D:\Videos\19150364-uhd_3840_2160_60fps.cs.srt"),
@@ -751,6 +777,7 @@ impl TxCasterApp {
                 player.set_volume(self.prefs.local_volume);
                 player.set_audio_mix(self.prefs.local_audio_mix);
                 player.set_night_mode(self.prefs.local_night_mode);
+                player.apply_color_settings(&self.prefs.local_color);
                 player.apply_subtitle_style(&self.prefs.subtitle_style);
                 self.push_log(format!("Local Theater Player initialized ({})", lib_path.display()));
                 self.mpv = Some(player);
@@ -775,6 +802,78 @@ impl TxCasterApp {
             let dur = mpv.snapshot.duration.max(self.total_dur_sec);
             self.prefs.record_resume_position(&path, pos, dur);
             self.save_prefs();
+        }
+    }
+
+    fn save_tv_resume_position(&mut self) {
+        if self.ephemeral {
+            return;
+        }
+        let path = self
+            .active_cast_path
+            .clone()
+            .or_else(|| self.current_media.as_ref().map(|m| m.path.clone()));
+        if let Some(p) = path {
+            let dur = self
+                .current_media
+                .as_ref()
+                .map(|m| m.duration)
+                .unwrap_or(0.0)
+                .max(self.total_dur_sec);
+            if dur > 30.0 && self.current_pos_sec > 10.0 {
+                self.prefs.record_resume_position(&p, self.current_pos_sec, dur);
+                self.save_prefs();
+            }
+        }
+    }
+
+    fn skip_intro_or_next_chapter(&mut self) {
+        let pos = if self.mode == AppMode::LocalPlayer {
+            self.mpv
+                .as_ref()
+                .filter(|m| m.loaded_path.is_some())
+                .map(|m| m.snapshot.time_pos)
+                .unwrap_or(self.current_pos_sec)
+        } else {
+            self.current_pos_sec
+        };
+
+        let (target, label) = if let Some(ch) = self
+            .current_media
+            .as_ref()
+            .and_then(|m| m.next_chapter_after(pos))
+            .filter(|c| c.start_sec - pos >= 12.0 && c.start_sec - pos <= 210.0)
+        {
+            (ch.start_sec, format!("⏭ {} ({})", ch.title, format_hms(ch.start_sec)))
+        } else {
+            let next = (pos + 85.0).min((self.total_dur_sec - 1.0).max(0.0));
+            (next, format!("⏭ +85s ({})", format_hms(next)))
+        };
+
+        if self.mode == AppMode::LocalPlayer {
+            if let Some(mpv) = &self.mpv {
+                mpv.seek_absolute(target);
+                self.current_pos_sec = target;
+                self.show_osd_toast(label);
+            }
+        } else if self.controller.is_some() {
+            self.push_log(label);
+            self.cmd_seek_absolute(target);
+        } else {
+            self.current_pos_sec = target;
+        }
+    }
+
+    fn load_adjacent_episode_smart_tv(&mut self, step: isize) {
+        let Some(cur) = self.current_media.as_ref().map(|m| m.path.clone()) else {
+            return;
+        };
+        if let Some(next_path) = find_adjacent_video(&cur, step) {
+            let was_casting = self.is_playback_active() || self.playback_state == "CONNECTING";
+            if was_casting {
+                self.autoplay_pending = true;
+            }
+            self.load_video_file(next_path);
         }
     }
 
@@ -815,6 +914,7 @@ impl TxCasterApp {
             mpv.snapshot.paused = false;
         }
         self.current_pos_sec = start_sec;
+        self.local_eof_handled = false;
         self.last_mouse_move = Instant::now();
         let fname = media.path.file_name().unwrap_or_default().to_string_lossy();
         if start_sec > 1.0 {
@@ -995,9 +1095,13 @@ impl TxCasterApp {
         }
         self.mode = AppMode::SmartTv;
         self.show_sync_popover = false;
+        self.show_color_popover = false;
     }
 
     fn stop_tv_for_handoff(&mut self) {
+        self.save_tv_resume_position();
+        self.cast_gen.fetch_add(1, Ordering::AcqRel);
+        self.pending_seek = None;
         if let Some(srv) = &self.server {
             srv.kill_all_ffmpeg();
         }
@@ -1025,6 +1129,7 @@ impl TxCasterApp {
         }
         self.mode = AppMode::SmartTv;
         self.show_sync_popover = false;
+        self.show_color_popover = false;
         self.current_pos_sec = local_pos;
         if self.selected_tv.is_some() && self.current_media.is_some() {
             self.push_log(format!("Handoff PC -> Smart TV at {}", format_hms(local_pos)));
@@ -1064,12 +1169,33 @@ impl TxCasterApp {
             return;
         }
         self.last_mpv_poll = Instant::now();
+        let mut trigger_next_ep = false;
         if let Some(mpv) = &mut self.mpv {
             let snap = mpv.poll_snapshot().clone();
             if !self.local_slider_dragging && mpv.loaded_path.is_some() {
                 self.current_pos_sec = snap.time_pos;
                 if snap.duration > 0.0 {
                     self.total_dur_sec = snap.duration;
+                }
+            }
+            if snap.eof_reached && mpv.loaded_path.is_some() && !self.local_eof_handled {
+                self.local_eof_handled = true;
+                trigger_next_ep = true;
+            } else if !snap.eof_reached {
+                self.local_eof_handled = false;
+            }
+        }
+        if trigger_next_ep {
+            self.save_local_resume_position();
+            if self.prefs.auto_next_episode {
+                let cur_path = self
+                    .mpv
+                    .as_ref()
+                    .and_then(|m| m.loaded_path.clone());
+                if let Some(cur) = cur_path
+                    && find_adjacent_video(&cur, 1).is_some()
+                {
+                    self.load_adjacent_video(1);
                 }
             }
         }
@@ -1128,7 +1254,9 @@ impl TxCasterApp {
         });
 
         if key_esc {
-            if self.show_sync_popover {
+            if self.show_color_popover {
+                self.show_color_popover = false;
+            } else if self.show_sync_popover {
                 self.show_sync_popover = false;
             } else if self.is_fullscreen {
                 self.set_fullscreen(ctx, false);
@@ -1247,6 +1375,75 @@ impl TxCasterApp {
         thread::spawn(move || {
             let online = check_tv_reachable(&dev, 1200);
             Self::send_event_bg(&tx, &ctx, AppEvent::TvReachability { url, online });
+            if online
+                && dev
+                    .rendering_control_url
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty())
+            {
+                let ctrl = DLNAController::new(dev);
+                let volume = ctrl.get_volume().ok();
+                let muted = ctrl.get_mute().ok();
+                if volume.is_some() || muted.is_some() {
+                    Self::send_event_bg(&tx, &ctx, AppEvent::TvVolumeState { volume, muted });
+                }
+            }
+        });
+    }
+
+    fn queue_tv_volume(&mut self, vol: u8) {
+        let clamped = vol.min(100);
+        self.tv_volume = Some(clamped);
+        if self.tv_muted && clamped > 0 {
+            self.tv_muted = false;
+        }
+        self.pending_tv_vol = Some((clamped, Instant::now()));
+    }
+
+    fn maybe_flush_pending_tv_vol(&mut self) {
+        let Some((vol, at)) = self.pending_tv_vol else {
+            return;
+        };
+        if at.elapsed() < Duration::from_millis(140) {
+            return;
+        }
+        self.pending_tv_vol = None;
+        let ctrl = self.controller.clone().or_else(|| {
+            self.selected_tv
+                .and_then(|i| self.devices.get(i))
+                .cloned()
+                .map(DLNAController::new)
+        });
+        let Some(ctrl) = ctrl.filter(|c| c.has_rendering_control()) else {
+            return;
+        };
+        let tv_lock = Arc::clone(&self.tv_cmd_lock);
+        thread::spawn(move || {
+            let _guard = tv_lock.lock();
+            let _ = ctrl.set_volume(vol);
+        });
+    }
+
+    fn toggle_tv_mute(&mut self) {
+        let ctrl = self.controller.clone().or_else(|| {
+            self.selected_tv
+                .and_then(|i| self.devices.get(i))
+                .cloned()
+                .map(DLNAController::new)
+        });
+        let Some(ctrl) = ctrl.filter(|c| c.has_rendering_control()) else {
+            return;
+        };
+        let next = !self.tv_muted;
+        self.tv_muted = next;
+        let tv_lock = Arc::clone(&self.tv_cmd_lock);
+        let tx = self.tx.clone();
+        let ctx = self.ctx_ref.clone();
+        thread::spawn(move || {
+            let _guard = tv_lock.lock();
+            if let Err(e) = ctrl.set_mute(next) {
+                Self::send_event_bg(&tx, &ctx, AppEvent::Log(format!("TV Mute error: {e}")));
+            }
         });
     }
 
@@ -1566,6 +1763,19 @@ impl TxCasterApp {
 
     fn handle_dropped_paths(&mut self, paths: Vec<PathBuf>) {
         for p in paths {
+            if p.is_dir() {
+                let vids = list_sorted_videos_in_dir(&p);
+                if let Some(first) = vids.first().cloned() {
+                    let fname = first.file_name().unwrap_or_default().to_string_lossy();
+                    self.push_log(format!(
+                        "Loaded folder ({} video(s)) -> {fname}",
+                        vids.len()
+                    ));
+                    self.load_video_file(first);
+                    break;
+                }
+                continue;
+            }
             if !p.is_file() {
                 continue;
             }
@@ -1635,17 +1845,20 @@ impl TxCasterApp {
         let active_sub = self.active_prepared_subtitle();
         let bitmap_sub = self.active_bitmap_sub_index();
 
+        let effective_start = if start_sec > 0.5 { start_sec } else { 0.0 };
         let session = StreamSession {
             token: Uuid::new_v4().simple().to_string()[..12].to_string(),
             media: media.clone(),
             subtitle: active_sub,
             embedded_bitmap_sub: bitmap_sub,
             burn_in: self.prefs.burn_in,
+            hdr_tonemap_burn_in: self.prefs.hdr_tonemap_burn_in,
             subtitle_style: self.prefs.subtitle_style.clone(),
             hw_accel: self.hw_accel,
             selected_audio_index: self.selected_audio,
             force_ffmpeg: self.prefs.force_ffmpeg,
-            server_side_seek: start_sec > 0.5,
+            server_side_seek: effective_start > 0.5,
+            start_sec: effective_start,
             audio_target: self.prefs.audio_target,
             container_format: self.prefs.container_format,
             stream_cache_mb: self.prefs.stream_cache_mb.clamp(16, 256),
@@ -1673,6 +1886,9 @@ impl TxCasterApp {
             return;
         };
 
+        self.pending_seek = None;
+        let my_gen = self.cast_gen.fetch_add(1, Ordering::AcqRel) + 1;
+
         server.set_session(session.clone());
         self.telemetry.reset();
         self.telemetry.live_audio_bps = session.effective_audio_bitrate_bps();
@@ -1695,10 +1911,11 @@ impl TxCasterApp {
         }
         let controller = DLNAController::new(device.clone());
         self.controller = Some(controller.clone());
-        self.stream_offset_sec = if use_ff { start_sec } else { 0.0 };
+        self.stream_offset_sec = if use_ff { effective_start } else { 0.0 };
+        self.current_pos_sec = effective_start;
 
         let lan_ip = get_local_lan_ip(&device.host).to_string();
-        let Some(video_url) = server.get_video_url(&lan_ip, start_sec) else {
+        let Some(video_url) = server.get_video_url(&lan_ip) else {
             return;
         };
         let sub_url = server.get_subtitle_url(&lan_ip);
@@ -1707,6 +1924,8 @@ impl TxCasterApp {
             "FFmpeg Bitmap Subtitle Overlay Burn-in".to_string()
         } else if session.burn_in && session.subtitle.is_some() {
             "FFmpeg Burn-in".to_string()
+        } else if media.video_needs_transcode() {
+            format!("FFmpeg Video Transcode ({} -> H.264)", media.video_codec.to_uppercase())
         } else if session.needs_stereo_downmix() {
             "FFmpeg 5.1->2.0 Stereo Dialogue+ (-c:v copy)".to_string()
         } else if use_ff
@@ -1754,15 +1973,27 @@ impl TxCasterApp {
         let ctx = self.ctx_ref.clone();
         let dev_check = device.clone();
         let srv_check = Arc::clone(&server);
+        let cast_gen = Arc::clone(&self.cast_gen);
+        let tv_lock = Arc::clone(&self.tv_cmd_lock);
         thread::spawn(move || {
+            // Serialize all UPnP AVTransport commands so rapid scrubber clicks/drags never send
+            // overlapping Stop / SetAVTransportURI / Play SOAP calls to the Smart TV.
+            let _guard = tv_lock.lock();
+            if cast_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
             // Instant pre-flight TCP reachability check (<= 1.2s) so a powered-off TV fails
             // immediately instead of hanging 15+ seconds through UPnP SOAP retries.
             if !check_tv_reachable(&dev_check, 1200) {
+                if cast_gen.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
                 srv_check.kill_all_ffmpeg();
                 Self::send_event_bg(
                     &tx,
                     &ctx,
                     AppEvent::TvOffline {
+                        cast_gen: my_gen,
                         tv_name: dev_check.friendly_name,
                         host: dev_check.host,
                     },
@@ -1770,19 +2001,31 @@ impl TxCasterApp {
                 return;
             }
             if controller.stop().is_ok() {
-                // Give Samsung Tizen / LG webOS DMR a brief settle window after Stop so the
+                // Give Samsung Tizen / TCL / LG webOS DMR a brief settle window after Stop so the
                 // previous decoder pipeline finishes tearing down before SetAVTransportURI.
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(320));
+            }
+            if cast_gen.load(Ordering::Acquire) != my_gen {
+                return;
             }
             if let Err(e) = controller.set_av_transport_uri(&video_url, &didl) {
-                Self::send_event_bg(&tx, &ctx, AppEvent::CastFailed(e));
+                if cast_gen.load(Ordering::Acquire) == my_gen {
+                    Self::send_event_bg(&tx, &ctx, AppEvent::CastFailed(my_gen, e));
+                }
+                return;
+            }
+            if cast_gen.load(Ordering::Acquire) != my_gen {
                 return;
             }
             if let Err(e) = controller.play() {
-                Self::send_event_bg(&tx, &ctx, AppEvent::CastFailed(e));
+                if cast_gen.load(Ordering::Acquire) == my_gen {
+                    Self::send_event_bg(&tx, &ctx, AppEvent::CastFailed(my_gen, e));
+                }
                 return;
             }
-            Self::send_event_bg(&tx, &ctx, AppEvent::CastStarted);
+            if cast_gen.load(Ordering::Acquire) == my_gen {
+                Self::send_event_bg(&tx, &ctx, AppEvent::CastStarted(my_gen));
+            }
         });
     }
 
@@ -1796,7 +2039,9 @@ impl TxCasterApp {
         };
         let tx = self.tx.clone();
         let ctx = self.ctx_ref.clone();
+        let tv_lock = Arc::clone(&self.tv_cmd_lock);
         thread::spawn(move || {
+            let _guard = tv_lock.lock();
             let msg = match f(ctrl) {
                 Ok(()) => format!("{name} OK"),
                 Err(e) => format!("{name} error: {e}"),
@@ -1805,44 +2050,73 @@ impl TxCasterApp {
         });
     }
 
+    /// Debounces rapid scrubber clicks / drags / ±30s taps (280 ms window) so clicking multiple
+    /// times in a row smoothly updates the scrubber and sends only ONE clean seek to the TV.
     fn cmd_seek_absolute(&mut self, target_sec: f64) {
-        let Some(ctrl) = self.controller.clone() else {
+        if self.controller.is_none() {
             return;
-        };
-        let Some(sess) = self.server.as_ref().and_then(|s| s.current_session()) else {
-            return;
-        };
+        }
         let clamped = if self.total_dur_sec > 1.0 {
             target_sec.clamp(0.0, self.total_dur_sec - 1.0)
         } else {
             target_sec.max(0.0)
         };
         self.current_pos_sec = clamped;
+        self.pending_seek = Some((clamped, Instant::now()));
+    }
 
+    fn maybe_flush_pending_seek(&mut self) {
+        let Some((target_sec, queued_at)) = self.pending_seek else {
+            return;
+        };
+        if self.slider_dragging || queued_at.elapsed() < Duration::from_millis(280) {
+            return;
+        }
+        self.pending_seek = None;
+        self.execute_tv_seek(target_sec);
+    }
+
+    fn execute_tv_seek(&mut self, clamped: f64) {
+        let Some(ctrl) = self.controller.clone() else {
+            return;
+        };
+        let Some(sess) = self.server.as_ref().and_then(|s| s.current_session()) else {
+            return;
+        };
+        self.current_pos_sec = clamped;
+
+        if sess.use_ffmpeg() {
+            self.push_log(format!("FFmpeg seek -> {}", format_hms(clamped)));
+            self.cast_to_tv(clamped);
+            return;
+        }
+
+        let my_gen = self.cast_gen.load(Ordering::Acquire);
+        let cast_gen = Arc::clone(&self.cast_gen);
+        let tv_lock = Arc::clone(&self.tv_cmd_lock);
         let tx = self.tx.clone();
         let ctx = self.ctx_ref.clone();
         thread::spawn(move || {
-            if !sess.use_ffmpeg() {
-                match ctrl.seek(clamped) {
-                    Ok(()) => {
-                        Self::send_event_bg(&tx, &ctx, AppEvent::Log(format!("Seek -> {}", format_hms(clamped))));
+            let _guard = tv_lock.lock();
+            if cast_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            match ctrl.seek(clamped) {
+                Ok(()) => {
+                    Self::send_event_bg(&tx, &ctx, AppEvent::Log(format!("Seek -> {}", format_hms(clamped))));
+                }
+                Err(e) => {
+                    if cast_gen.load(Ordering::Acquire) != my_gen {
                         return;
                     }
-                    Err(e) => {
-                        Self::send_event_bg(
-                            &tx,
-                            &ctx,
-                            AppEvent::Log(format!("Native seek failed ({e}), falling back to FFmpeg -ss...")),
-                        );
-                    }
+                    Self::send_event_bg(
+                        &tx,
+                        &ctx,
+                        AppEvent::Log(format!("Native seek failed ({e}), falling back to FFmpeg -ss...")),
+                    );
+                    Self::send_event_bg(&tx, &ctx, AppEvent::RequestSeekRestart(my_gen, clamped));
                 }
             }
-            Self::send_event_bg(
-                &tx,
-                &ctx,
-                AppEvent::Log(format!("FFmpeg seek -> {}", format_hms(clamped))),
-            );
-            Self::send_event_bg(&tx, &ctx, AppEvent::RequestSeekRestart(clamped));
         });
     }
 
@@ -1853,6 +2127,7 @@ impl TxCasterApp {
         self.stop_sent_on_exit = true;
 
         self.save_local_resume_position();
+        self.save_tv_resume_position();
         if self.sleep_inhibited {
             self.sleep_inhibited = false;
             set_prevent_display_sleep(false);
@@ -2113,6 +2388,13 @@ impl TxCasterApp {
                     tv_duration,
                 },
             );
+            if ctrl.has_rendering_control() {
+                let volume = ctrl.get_volume().ok();
+                let muted = ctrl.get_mute().ok();
+                if volume.is_some() || muted.is_some() {
+                    Self::send_event_bg(&tx, &ctx, AppEvent::TvVolumeState { volume, muted });
+                }
+            }
         });
     }
 
@@ -2193,13 +2475,30 @@ impl TxCasterApp {
                     sub_error,
                 } => {
                     self.analyzing_media = false;
+                    // If a different video is dropped/loaded while casting another movie in Smart TV
+                    // mode, cleanly stop the old stream so UI controls and playback never desync.
+                    if self.mode == AppMode::SmartTv
+                        && self.active_cast_path.as_ref() != Some(&info.path)
+                        && (self.is_playback_active() || self.playback_state == "CONNECTING")
+                    {
+                        self.stop_tv_for_handoff();
+                        self.playback_state = "READY".to_string();
+                    }
                     self.total_dur_sec = info.duration;
                     self.current_pos_sec = 0.0;
                     self.extracted_mkv_subtitle = None;
                     self.extracting_mkv_sub = false;
                     self.pending_stream_apply = false;
                     self.pending_resume_after_extract = None;
+                    self.prefs.record_recent_file(&info.path);
+                    self.save_prefs();
                     self.push_log(info.summary());
+                    if info.is_hdr {
+                        self.push_log("HDR10/HLG BT.2020 video detected (passthrough on Direct Play / auto tone-map on Burn-in).".to_string());
+                    }
+                    if info.chapters.len() > 1 {
+                        self.push_log(format!("Chapters detected: {}", info.chapters.len()));
+                    }
                     if let Some(reason) = info.mp4_needs_safe_remux() {
                         self.push_log(format!(
                             "TV A/V sync guard: {reason} detected -> lossless FFmpeg remux (-c:v copy -c:a copy)."
@@ -2231,6 +2530,10 @@ impl TxCasterApp {
                         ));
                     }
                     let embedded_subs = info.embedded_subtitles.clone();
+                    self.cached_adjacent_eps = (
+                        find_adjacent_video(&info.path, -1),
+                        find_adjacent_video(&info.path, 1),
+                    );
                     self.current_media = Some(info);
 
                     if let Some(prep) = subtitle {
@@ -2288,7 +2591,10 @@ impl TxCasterApp {
                         }
                     }
                 }
-                AppEvent::CastStarted => {
+                AppEvent::CastStarted(g) => {
+                    if g != self.cast_gen.load(Ordering::Acquire) {
+                        continue;
+                    }
                     self.playback_state = "PLAYING".to_string();
                     self.tv_online_state = Some(true);
                     self.tv_offline_banner = None;
@@ -2297,7 +2603,10 @@ impl TxCasterApp {
                     let s = i18n::strings(self.prefs.lang);
                     self.push_log(s.log_playback_started.to_string());
                 }
-                AppEvent::CastFailed(err) => {
+                AppEvent::CastFailed(g, err) => {
+                    if g != self.cast_gen.load(Ordering::Acquire) {
+                        continue;
+                    }
                     self.playback_state = "ERROR".to_string();
                     self.active_cast_path = None;
                     self.push_log(format!("Cast error: {err}"));
@@ -2315,7 +2624,10 @@ impl TxCasterApp {
                         }
                     }
                 }
-                AppEvent::TvOffline { tv_name, host } => {
+                AppEvent::TvOffline { cast_gen: g, tv_name, host } => {
+                    if g != self.cast_gen.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let s = i18n::strings(self.prefs.lang);
                     self.playback_state = "TV_OFFLINE".to_string();
                     self.tv_online_state = Some(false);
@@ -2325,6 +2637,16 @@ impl TxCasterApp {
                     self.tv_offline_banner = Some(msg.clone());
                     self.push_log(format!("TV offline: {msg}"));
                 }
+                AppEvent::TvVolumeState { volume, muted } => {
+                    if self.pending_tv_vol.is_none()
+                        && let Some(v) = volume
+                    {
+                        self.tv_volume = Some(v);
+                    }
+                    if let Some(m) = muted {
+                        self.tv_muted = m;
+                    }
+                }
                 AppEvent::PlaybackStatus {
                     state,
                     rel_time,
@@ -2332,8 +2654,12 @@ impl TxCasterApp {
                 } => {
                     self.poll_in_flight = false;
                     let mut trigger_outro = false;
+                    let mut auto_next_path: Option<PathBuf> = None;
                     let prev_state = self.playback_state.clone();
                     if state != "UNKNOWN" {
+                        if state == "PAUSED_PLAYBACK" && prev_state == "PLAYING" {
+                            self.save_tv_resume_position();
+                        }
                         if state == "PLAYING" {
                             self.was_playing_movie = true;
                             // Auto-recover if the TV closed its chunked HTTP stream during a long
@@ -2357,13 +2683,28 @@ impl TxCasterApp {
                             let near_end = self.total_dur_sec <= 5.0
                                 || self.current_pos_sec
                                     >= (self.total_dur_sec - 25.0).max(self.total_dur_sec * 0.70);
+                            if near_end {
+                                if let Some(p) = self.active_cast_path.clone() {
+                                    // Clear saved resume position for finished episode/movie
+                                    self.prefs.record_resume_position(&p, self.total_dur_sec, self.total_dur_sec);
+                                    self.save_prefs();
+                                }
+                            } else {
+                                self.save_tv_resume_position();
+                            }
                             if self.was_playing_movie
                                 && !self.user_stopped_cast
                                 && !self.outro_cast_sent
-                                && self.prefs.show_outro_card
                                 && near_end
                             {
-                                trigger_outro = true;
+                                if self.prefs.auto_next_episode
+                                    && let Some(cur) = self.active_cast_path.as_ref()
+                                    && let Some(next) = find_adjacent_video(cur, 1)
+                                {
+                                    auto_next_path = Some(next);
+                                } else if self.prefs.show_outro_card {
+                                    trigger_outro = true;
+                                }
                             }
                             self.was_playing_movie = false;
                             self.active_cast_path = None;
@@ -2384,7 +2725,11 @@ impl TxCasterApp {
                         self.playback_state.as_str(),
                         "PLAYING" | "PAUSED_PLAYBACK" | "TRANSITIONING"
                     );
-                    if !self.slider_dragging && (state_is_active || rel_time > 0.0) {
+                    if !self.slider_dragging
+                        && self.pending_seek.is_none()
+                        && self.playback_state != "CONNECTING"
+                        && (state_is_active || rel_time > 0.0)
+                    {
                         let pos = rel_time + self.stream_offset_sec;
                         self.current_pos_sec = if self.total_dur_sec > 0.0 {
                             pos.min(self.total_dur_sec)
@@ -2392,12 +2737,19 @@ impl TxCasterApp {
                             pos
                         };
                     }
-                    if trigger_outro {
+                    if let Some(next_ep) = auto_next_path {
+                        let fname = next_ep.file_name().unwrap_or_default().to_string_lossy();
+                        self.push_log(format!("Auto-Next episode -> {fname}"));
+                        self.autoplay_pending = true;
+                        self.load_video_file(next_ep);
+                    } else if trigger_outro {
                         self.cast_outro_card_to_tv();
                     }
                 }
-                AppEvent::RequestSeekRestart(sec) => {
-                    restart_seek = Some(sec);
+                AppEvent::RequestSeekRestart(g, sec) => {
+                    if g == self.cast_gen.load(Ordering::Acquire) {
+                        restart_seek = Some(sec);
+                    }
                 }
                 AppEvent::FfmpegProgress {
                     stage,
@@ -2564,6 +2916,24 @@ impl TxCasterApp {
                 painter.rect_filled(filled, 3.0, p.accent);
             }
 
+            // Subtle chapter marker ticks along the scrubber track
+            if let Some(m) = &self.current_media
+                && m.chapters.len() > 1
+                && max_val > 1.0
+            {
+                for ch in &m.chapters {
+                    if ch.start_sec <= 1.0 || ch.start_sec >= max_val - 1.0 {
+                        continue;
+                    }
+                    let cf = (ch.start_sec / max_val).clamp(0.0, 1.0) as f32;
+                    let tx = track.left() + track.width() * cf;
+                    painter.line_segment(
+                        [pos2(tx, track.top() - 2.0), pos2(tx, track.bottom() + 2.0)],
+                        Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 145)),
+                    );
+                }
+            }
+
             let knob_x = track.left() + fill_w;
             let knob_r = if resp.hovered() || resp.dragged() { 6.5 } else { 5.0 };
             painter.circle_filled(pos2(knob_x, track.center().y), knob_r, p.accent);
@@ -2572,7 +2942,7 @@ impl TxCasterApp {
             if resp.drag_started() {
                 self.slider_dragging = true;
             }
-            if (resp.dragged() || resp.clicked())
+            if (resp.dragged() || resp.drag_stopped() || resp.clicked())
                 && let Some(pos) = resp.interact_pointer_pos()
             {
                 let f = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
@@ -2587,7 +2957,17 @@ impl TxCasterApp {
 
             if let Some(hover_pos) = resp.hover_pos() {
                 let hf = ((hover_pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
-                let preview = format_hms(hf * max_val);
+                let hover_sec = hf * max_val;
+                let preview = if let Some(ch) = self
+                    .current_media
+                    .as_ref()
+                    .filter(|m| m.chapters.len() > 1)
+                    .and_then(|m| m.chapter_at(hover_sec))
+                {
+                    format!("{} · {}", format_hms(hover_sec), ch.title)
+                } else {
+                    format_hms(hover_sec)
+                };
                 resp.on_hover_text(preview);
             }
 
@@ -2881,6 +3261,7 @@ impl TxCasterApp {
             || self.hud_hovered
             || self.local_slider_dragging
             || self.show_sync_popover
+            || self.show_color_popover
             || self.show_sub_style_modal
             || self.context_menu_open
             || egui::Popup::is_any_open(ctx)
@@ -2943,6 +3324,7 @@ impl TxCasterApp {
                         && !self.context_menu_open
                         && !self.show_sub_style_modal
                         && !self.show_sync_popover
+                        && !self.show_color_popover
                         && !egui::Popup::is_any_open(ctx)
                     {
                         let (scroll_y, seek_mod) = ctx.input(|i| {
@@ -2990,6 +3372,16 @@ impl TxCasterApp {
                     let mut cm_save_prefs = false;
                     let mut cm_sub_changed: Option<SubSelection> = None;
                     let mut cm_audio_changed: Option<usize> = None;
+                    let mut cm_seek_chapter: Option<(f64, String)> = None;
+                    let mut cm_skip_intro = false;
+                    let mut cm_open_recent: Option<PathBuf> = None;
+
+                    let chapters_list: Vec<crate::ffmpeg::VideoChapter> = self
+                        .current_media
+                        .as_ref()
+                        .map(|m| m.chapters.clone())
+                        .unwrap_or_default();
+                    let recent_list: Vec<String> = self.prefs.recent_files.clone();
 
                     let audio_list: Vec<AudioTrack> = self
                         .current_media
@@ -3049,6 +3441,53 @@ impl TxCasterApp {
                         if ui.button(format!("⏭  {}", s.ctx_next_episode)).clicked() {
                             cm_next_ep = true;
                             ui.close();
+                        }
+                        if ui.button(format!("⏭  {}", s.skip_intro_btn)).clicked() {
+                            cm_skip_intro = true;
+                            ui.close();
+                        }
+                        if chapters_list.len() > 1 {
+                            ui.menu_button(format!("{} ({})", s.chapters_btn, chapters_list.len()), |ui| {
+                                ui.set_min_width(220.0);
+                                ScrollArea::vertical()
+                                    .id_salt("ctx_chapters_scroll")
+                                    .max_height(260.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        let cur_t = self.current_pos_sec;
+                                        for ch in &chapters_list {
+                                            let active = cur_t + 0.25 >= ch.start_sec
+                                                && (ch.end_sec <= ch.start_sec || cur_t < ch.end_sec);
+                                            let mark = if active { "✓ " } else { "   " };
+                                            let lbl = format!("{mark}{} · {}", format_hms(ch.start_sec), ch.title);
+                                            if ui
+                                                .button(RichText::new(lbl).color(if active { p.accent } else { p.text }))
+                                                .clicked()
+                                            {
+                                                cm_seek_chapter = Some((ch.start_sec, ch.title.clone()));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                            });
+                        }
+                        if !recent_list.is_empty() {
+                            ui.menu_button(s.recent_videos_btn, |ui| {
+                                ui.set_min_width(240.0);
+                                for raw in &recent_list {
+                                    let path = PathBuf::from(raw);
+                                    let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                                    let resume_tag = self
+                                        .prefs
+                                        .get_resume_position(&path)
+                                        .map(|t| format!(" [{}]", format_hms(t)))
+                                        .unwrap_or_default();
+                                    if ui.button(format!("{fname}{resume_tag}")).clicked() {
+                                        cm_open_recent = Some(path);
+                                        ui.close();
+                                    }
+                                }
+                            });
                         }
 
                         ui.separator();
@@ -3239,10 +3678,41 @@ impl TxCasterApp {
                             }
                         });
 
-                        // Video & Display (Aspect Ratio, GPU hwdec, Deinterlace, Screenshot)
+                        // Video & Display (Color & HDR, Aspect Ratio, GPU hwdec, Deinterlace, Screenshot)
                         ui.menu_button(s.ctx_video, |ui| {
-                            ui.set_min_width(210.0);
+                            ui.set_min_width(220.0);
+                            if ui
+                                .button(RichText::new(s.ctx_color_studio).strong().color(p.accent))
+                                .clicked()
+                            {
+                                self.show_color_popover = true;
+                                self.show_sync_popover = false;
+                                ui.close();
+                            }
                             if let Some(mpv) = &mut self.mpv {
+                                ui.menu_button(s.ctx_hdr_tonemap, |ui| {
+                                    for &tm in HdrToneMapping::ALL {
+                                        let active = self.prefs.local_color.tone_mapping == tm;
+                                        if ui
+                                            .button(
+                                                RichText::new(format!(
+                                                    "{}{}",
+                                                    if active { "✓ " } else { "   " },
+                                                    tm.label()
+                                                ))
+                                                .color(if active { p.accent } else { p.text }),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.prefs.local_color.tone_mapping = tm;
+                                            mpv.apply_color_settings(&self.prefs.local_color);
+                                            cm_save_prefs = true;
+                                            self.osd_toast = Some((format!("HDR: {}", tm.label()), Instant::now()));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                ui.separator();
                                 ui.menu_button(s.ctx_aspect, |ui| {
                                     let presets = [
                                         ("-1", s.ctx_aspect_auto),
@@ -3390,6 +3860,19 @@ impl TxCasterApp {
                     }
                     if cm_next_ep {
                         self.load_adjacent_video(1);
+                    }
+                    if cm_skip_intro {
+                        self.skip_intro_or_next_chapter();
+                    }
+                    if let Some((ch_sec, ch_title)) = cm_seek_chapter {
+                        if let Some(mpv) = &self.mpv {
+                            mpv.seek_absolute(ch_sec);
+                        }
+                        self.current_pos_sec = ch_sec;
+                        self.show_osd_toast(format!("{} · {ch_title}", format_hms(ch_sec)));
+                    }
+                    if let Some(rec_path) = cm_open_recent {
+                        self.load_video_file(rec_path);
                     }
                     if cm_pick_srt {
                         let mut dlg = rfd::FileDialog::new()
@@ -3787,6 +4270,298 @@ impl TxCasterApp {
                         }
                     }
 
+                    // 5b) Floating Color & HDR Studio Popover (live GPU shaders, above bottom HUD)
+                    if self.show_color_popover {
+                        let panel_w = 344.0;
+                        let panel_h_est = 440.0;
+                        let color_pos = pos2(
+                            (canvas_rect.right() - panel_w - 14.0).max(canvas_rect.left() + 12.0),
+                            (canvas_rect.bottom() - panel_h_est - 104.0).max(canvas_rect.top() + 48.0),
+                        );
+                        let src_is_hdr = self
+                            .mpv
+                            .as_ref()
+                            .map(|m| m.snapshot.primaries.contains("2020"))
+                            .unwrap_or(false);
+                        let mut color_changed = false;
+                        let mut close_color = false;
+                        let mut toast_msg: Option<String> = None;
+
+                        let color_area = egui::Area::new(egui::Id::unique("local_color_popover"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(color_pos)
+                            .show(ctx, |ui| {
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(18, 16, 15, 238))
+                                    .stroke(Stroke::new(1.0, p.accent))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(panel_w - 24.0);
+                                        ui.set_max_width(panel_w - 24.0);
+                                        ui.spacing_mut().slider_width = 165.0;
+
+                                        // Title bar + source badge + close button
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(s.color_studio_title).strong().size(13.0).color(Color32::WHITE));
+                                            if src_is_hdr {
+                                                Self::pill(
+                                                    ui,
+                                                    "HDR · BT.2020",
+                                                    p.accent,
+                                                    Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 30),
+                                                    p.selected_border,
+                                                );
+                                            } else {
+                                                Self::pill(
+                                                    ui,
+                                                    "SDR",
+                                                    p.text_secondary,
+                                                    Color32::from_rgba_unmultiplied(45, 42, 38, 200),
+                                                    p.border,
+                                                );
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    close_color = true;
+                                                }
+                                            });
+                                        });
+
+                                        ui.add_space(6.0);
+
+                                        // 1-click Presets
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                            let presets: [(&str, VideoColorSettings); 5] = [
+                                                (s.color_preset_reference, VideoColorSettings::preset_reference()),
+                                                (s.color_preset_oled, VideoColorSettings::preset_oled_match()),
+                                                (s.color_preset_icc, VideoColorSettings::preset_wide_gamut_icc()),
+                                                (s.color_preset_vivid, VideoColorSettings::preset_vivid()),
+                                                (s.color_preset_night, VideoColorSettings::preset_night_cinema()),
+                                            ];
+                                            for (lbl, preset_val) in presets {
+                                                let active = self.prefs.local_color == preset_val;
+                                                let btn = egui::Button::new(
+                                                    RichText::new(lbl)
+                                                        .size(10.5)
+                                                        .color(if active { p.on_accent() } else { Color32::WHITE }),
+                                                )
+                                                .fill(if active { p.accent } else { Color32::from_rgba_unmultiplied(42, 38, 34, 220) })
+                                                .stroke(Stroke::new(1.0, if active { p.accent } else { p.border_strong }))
+                                                .corner_radius(CornerRadius::same(5));
+                                                if ui.add(btn).clicked() {
+                                                    self.prefs.local_color = preset_val;
+                                                    color_changed = true;
+                                                    toast_msg = Some(format!("Color: {lbl}"));
+                                                }
+                                            }
+                                        });
+
+                                        ui.add_space(6.0);
+                                        ui.separator();
+                                        ui.label(RichText::new(s.color_hdr_section).small().strong().color(p.accent));
+                                        ui.add_space(3.0);
+
+                                        // Tone-mapping selector
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(s.color_tone_mapping).small().color(Color32::from_rgb(220, 214, 204)));
+                                            let mut close_tm = false;
+                                            egui::ComboBox::from_id_salt("color_hdr_tonemap_cb")
+                                                .selected_text(self.prefs.local_color.tone_mapping.label())
+                                                .width(178.0)
+                                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                                .show_ui(ui, |ui| {
+                                                    for &tm in HdrToneMapping::ALL {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut self.prefs.local_color.tone_mapping,
+                                                                tm,
+                                                                tm.label(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            color_changed = true;
+                                                            close_tm = true;
+                                                        }
+                                                    }
+                                                });
+                                            if close_tm {
+                                                egui::Popup::close_all(ui.ctx());
+                                            }
+                                        });
+
+                                        // Monitor gamut / ICC profile selector
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(s.color_monitor_gamut).small().color(Color32::from_rgb(220, 214, 204)));
+                                            let mut close_gm = false;
+                                            egui::ComboBox::from_id_salt("color_monitor_gamut_cb")
+                                                .selected_text(self.prefs.local_color.target_gamut.label())
+                                                .width(166.0)
+                                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                                .show_ui(ui, |ui| {
+                                                    for &gm in TargetGamut::ALL {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut self.prefs.local_color.target_gamut,
+                                                                gm,
+                                                                gm.label(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            color_changed = true;
+                                                            close_gm = true;
+                                                        }
+                                                    }
+                                                });
+                                            if close_gm {
+                                                egui::Popup::close_all(ui.ctx());
+                                            }
+                                        });
+
+                                        // Highlight Desaturation slider
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(s.color_desaturate).small().color(Color32::from_rgb(220, 214, 204)));
+                                            let resp = ui.add(
+                                                egui::Slider::new(&mut self.prefs.local_color.desaturate, 0.0..=1.0)
+                                                    .step_by(0.05)
+                                                    .fixed_decimals(2),
+                                            );
+                                            if resp.changed() {
+                                                color_changed = true;
+                                            }
+                                            if resp.double_clicked() {
+                                                self.prefs.local_color.desaturate = 0.75;
+                                                color_changed = true;
+                                            }
+                                        });
+
+                                        // Target Peak Nits (0 = Auto, 100..=600)
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(s.color_target_peak).small().color(Color32::from_rgb(220, 214, 204)));
+                                            let mut peak_step = if self.prefs.local_color.target_peak == 0 {
+                                                90u16
+                                            } else {
+                                                self.prefs.local_color.target_peak.clamp(100, 600)
+                                            };
+                                            let resp = ui.add(
+                                                egui::Slider::new(&mut peak_step, 90..=600)
+                                                    .step_by(10.0)
+                                                    .custom_formatter(|v, _| {
+                                                        if v < 95.0 {
+                                                            "Auto".to_string()
+                                                        } else {
+                                                            format!("{} nits", v.round() as u16)
+                                                        }
+                                                    }),
+                                            );
+                                            if resp.changed() {
+                                                self.prefs.local_color.target_peak = if peak_step < 95 { 0 } else { peak_step };
+                                                color_changed = true;
+                                            }
+                                            if resp.double_clicked() {
+                                                self.prefs.local_color.target_peak = 0;
+                                                color_changed = true;
+                                            }
+                                        });
+
+                                        if ui
+                                            .checkbox(&mut self.prefs.local_color.hdr_compute_peak, s.color_compute_peak)
+                                            .changed()
+                                        {
+                                            color_changed = true;
+                                        }
+
+                                        ui.add_space(4.0);
+                                        ui.separator();
+                                        ui.label(RichText::new(s.color_eq_section).small().strong().color(p.accent));
+                                        ui.add_space(2.0);
+
+                                        // Picture EQ Sliders (-100..=100, double-click resets to 0)
+                                        let mut eq_row = |ui: &mut egui::Ui, label: &str, val: &mut i32| {
+                                            ui.horizontal(|ui| {
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(86.0, 18.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.label(RichText::new(label).small().color(Color32::from_rgb(220, 214, 204)));
+                                                    },
+                                                );
+                                                let r = ui.add(egui::Slider::new(val, -100..=100));
+                                                if r.changed() {
+                                                    color_changed = true;
+                                                }
+                                                if r.double_clicked() {
+                                                    *val = 0;
+                                                    color_changed = true;
+                                                }
+                                            });
+                                        };
+                                        eq_row(ui, s.color_brightness, &mut self.prefs.local_color.brightness);
+                                        eq_row(ui, s.color_contrast, &mut self.prefs.local_color.contrast);
+                                        eq_row(ui, s.color_saturation, &mut self.prefs.local_color.saturation);
+                                        eq_row(ui, s.color_gamma, &mut self.prefs.local_color.gamma);
+                                        eq_row(ui, s.color_hue, &mut self.prefs.local_color.hue);
+
+                                        ui.horizontal(|ui| {
+                                            ui.allocate_ui_with_layout(
+                                                vec2(86.0, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.label(RichText::new(s.color_sharpen).small().color(Color32::from_rgb(220, 214, 204)));
+                                                },
+                                            );
+                                            let r = ui.add(
+                                                egui::Slider::new(&mut self.prefs.local_color.sharpen, 0.0..=1.5)
+                                                    .step_by(0.05)
+                                                    .fixed_decimals(2),
+                                            );
+                                            if r.changed() {
+                                                color_changed = true;
+                                            }
+                                            if r.double_clicked() {
+                                                self.prefs.local_color.sharpen = 0.0;
+                                                color_changed = true;
+                                            }
+                                        });
+
+                                        ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut self.prefs.local_color.deband, s.color_deband).changed() {
+                                                color_changed = true;
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui.small_button(s.color_reset_all).clicked() {
+                                                    self.prefs.local_color = VideoColorSettings::default();
+                                                    color_changed = true;
+                                                    toast_msg = Some("Color & HDR Reset".to_string());
+                                                }
+                                            });
+                                        });
+                                    });
+                            });
+
+                        if color_area.response.hovered() {
+                            any_hud_hovered = true;
+                        }
+                        if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos())
+                            && color_area.response.rect.expand(8.0).contains(ptr)
+                        {
+                            any_hud_hovered = true;
+                        }
+                        if close_color {
+                            self.show_color_popover = false;
+                        }
+                        if color_changed {
+                            if let Some(mpv) = &self.mpv {
+                                mpv.apply_color_settings(&self.prefs.local_color);
+                            }
+                            self.save_prefs();
+                        }
+                        if let Some(msg) = toast_msg {
+                            self.show_osd_toast(msg);
+                        }
+                    }
+
                     // 6) Floating Bottom Cinema Amber Theater HUD
                     let hud_margin_x = if self.is_fullscreen { 28.0 } else { 12.0 };
                     let hud_w = (canvas_rect.width() - hud_margin_x * 2.0).max(400.0);
@@ -3855,6 +4630,22 @@ impl TxCasterApp {
                                                 p.accent,
                                             );
                                         }
+                                        if let Some(m) = &self.current_media
+                                            && m.chapters.len() > 1
+                                            && max_val > 1.0
+                                        {
+                                            for ch in &m.chapters {
+                                                if ch.start_sec <= 1.0 || ch.start_sec >= max_val - 1.0 {
+                                                    continue;
+                                                }
+                                                let cf = (ch.start_sec / max_val).clamp(0.0, 1.0) as f32;
+                                                let tx = track.left() + track.width() * cf;
+                                                painter.line_segment(
+                                                    [pos2(tx, track.top() - 2.0), pos2(tx, track.bottom() + 2.0)],
+                                                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+                                                );
+                                            }
+                                        }
                                         let knob_x = track.left() + fill_w;
                                         let knob_r = if resp.hovered() || resp.dragged() { 6.5 } else { 5.0 };
                                         painter.circle_filled(pos2(knob_x, track.center().y), knob_r, p.accent);
@@ -3863,7 +4654,7 @@ impl TxCasterApp {
                                         if resp.drag_started() {
                                             self.local_slider_dragging = true;
                                         }
-                                        if (resp.dragged() || resp.clicked())
+                                        if (resp.dragged() || resp.drag_stopped() || resp.clicked())
                                             && let Some(pos) = resp.interact_pointer_pos()
                                         {
                                             let f = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
@@ -3877,7 +4668,18 @@ impl TxCasterApp {
                                         }
                                         if let Some(hover_pos) = resp.hover_pos() {
                                             let hf = ((hover_pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
-                                            resp.on_hover_text(format_hms(hf * max_val));
+                                            let hsec = hf * max_val;
+                                            let tip = if let Some(ch) = self
+                                                .current_media
+                                                .as_ref()
+                                                .filter(|m| m.chapters.len() > 1)
+                                                .and_then(|m| m.chapter_at(hsec))
+                                            {
+                                                format!("{} · {}", format_hms(hsec), ch.title)
+                                            } else {
+                                                format_hms(hsec)
+                                            };
+                                            resp.on_hover_text(tip);
                                         }
 
                                         ui.label(
@@ -4107,6 +4909,31 @@ impl TxCasterApp {
                                                 self.show_osd_toast(if next { "Night Mode ON" } else { "Night Mode OFF" });
                                             }
 
+                                            // Color & HDR Studio popover toggle (live GPU shaders)
+                                            let color_active = self.show_color_popover
+                                                || self.prefs.local_color.is_modified();
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(s.local_color_btn)
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(if color_active { p.accent } else { Color32::WHITE }),
+                                                    )
+                                                    .fill(if color_active { p.accent_subtle } else { btn_bg })
+                                                    .stroke(Stroke::new(1.0, if color_active { p.accent } else { btn_border }))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .min_size(vec2(38.0, 26.0)),
+                                                )
+                                                .on_hover_text(s.tip_color_btn)
+                                                .clicked()
+                                            {
+                                                self.show_color_popover = !self.show_color_popover;
+                                                if self.show_color_popover {
+                                                    self.show_sync_popover = false;
+                                                }
+                                            }
+
                                             // Sync popover toggle (±ms)
                                             let sync_active = self.show_sync_popover
                                                 || self.mpv.as_ref().map(|m| m.audio_delay_ms != 0 || m.sub_delay_ms != 0).unwrap_or(false);
@@ -4126,6 +4953,9 @@ impl TxCasterApp {
                                                 .clicked()
                                             {
                                                 self.show_sync_popover = !self.show_sync_popover;
+                                                if self.show_sync_popover {
+                                                    self.show_color_popover = false;
+                                                }
                                             }
 
                                             // Subtitle Style (applies live!)
@@ -4747,13 +5577,17 @@ impl eframe::App for TxCasterApp {
             self.stop_tv_immediately_for_exit();
         }
         self.process_events();
+        self.maybe_flush_pending_seek();
+        self.maybe_flush_pending_tv_vol();
         self.maybe_poll_tv();
         self.maybe_poll_mpv();
         self.update_sleep_inhibit();
         self.maybe_sample_telemetry();
         self.handle_local_shortcuts(&ctx);
 
-        if matches!(self.playback_state.as_str(), "PLAYING" | "PAUSED_PLAYBACK" | "TRANSITIONING")
+        if self.pending_seek.is_some() || self.pending_tv_vol.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if matches!(self.playback_state.as_str(), "PLAYING" | "PAUSED_PLAYBACK" | "TRANSITIONING")
             || matches!(self.ffmpeg_modal, FfmpegModal::Downloading { .. })
             || matches!(self.mpv_modal, MpvModal::Downloading { .. })
             || self.discovering
@@ -5054,6 +5888,30 @@ impl eframe::App for TxCasterApp {
                         self.cast_to_tv(0.0);
                     }
 
+                    // 1-click Resume button when loaded video has a saved timestamp (synced across TV & Local)
+                    let saved_resume_sec = self
+                        .current_media
+                        .as_ref()
+                        .and_then(|m| self.prefs.get_resume_position(&m.path));
+                    if can_cast
+                        && !self.is_playback_active()
+                        && let Some(rsec) = saved_resume_sec
+                    {
+                        let r_btn = egui::Button::new(
+                            RichText::new(format!("{} {}", s.resume_btn, format_hms(rsec)))
+                                .strong()
+                                .size(11.5)
+                                .color(p.accent),
+                        )
+                        .fill(p.accent_subtle)
+                        .stroke(Stroke::new(1.0, p.selected_border))
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(106.0, 32.0));
+                        if ui.add(r_btn).clicked() {
+                            self.cast_to_tv(rsec);
+                        }
+                    }
+
                     ui.add_space(6.0);
 
                     if icons::icon_button(ui, Icon::Rewind, s.tip_rew, 32.0, p.text, p.surface, p.hover, p.border).clicked() {
@@ -5064,20 +5922,32 @@ impl eframe::App for TxCasterApp {
                             && let Some(ctrl) = self.controller.clone()
                         {
                             let resume_pos = self.current_pos_sec.max(0.0);
+                            let my_gen = self.cast_gen.load(Ordering::Acquire);
+                            let cast_gen = Arc::clone(&self.cast_gen);
+                            let tv_lock = Arc::clone(&self.tv_cmd_lock);
                             let tx = self.tx.clone();
                             let ctx = self.ctx_ref.clone();
-                            thread::spawn(move || match ctrl.play() {
-                                Ok(()) => Self::send_event_bg(&tx, &ctx, AppEvent::Log("Play OK".to_string())),
-                                Err(e) => {
-                                    Self::send_event_bg(
-                                        &tx,
-                                        &ctx,
-                                        AppEvent::Log(format!(
-                                            "Play resume failed ({e}), re-casting from {}...",
-                                            format_hms(resume_pos)
-                                        )),
-                                    );
-                                    Self::send_event_bg(&tx, &ctx, AppEvent::RequestSeekRestart(resume_pos));
+                            thread::spawn(move || {
+                                let _guard = tv_lock.lock();
+                                if cast_gen.load(Ordering::Acquire) != my_gen {
+                                    return;
+                                }
+                                match ctrl.play() {
+                                    Ok(()) => Self::send_event_bg(&tx, &ctx, AppEvent::Log("Play OK".to_string())),
+                                    Err(e) => {
+                                        if cast_gen.load(Ordering::Acquire) != my_gen {
+                                            return;
+                                        }
+                                        Self::send_event_bg(
+                                            &tx,
+                                            &ctx,
+                                            AppEvent::Log(format!(
+                                                "Play resume failed ({e}), re-casting from {}...",
+                                                format_hms(resume_pos)
+                                            )),
+                                        );
+                                        Self::send_event_bg(&tx, &ctx, AppEvent::RequestSeekRestart(my_gen, resume_pos));
+                                    }
                                 }
                             });
                         } else {
@@ -5093,6 +5963,9 @@ impl eframe::App for TxCasterApp {
                         self.send_simple_cmd("Pause", |c| c.pause());
                     }
                     if icons::icon_button(ui, Icon::Stop, s.tip_stop, 32.0, p.danger, p.surface, p.hover, p.border).clicked() {
+                        self.save_tv_resume_position();
+                        self.cast_gen.fetch_add(1, Ordering::AcqRel);
+                        self.pending_seek = None;
                         if let Some(srv) = &self.server {
                             srv.kill_all_ffmpeg();
                         }
@@ -5109,6 +5982,45 @@ impl eframe::App for TxCasterApp {
                     }
                     if icons::icon_button(ui, Icon::Forward, s.tip_fwd, 32.0, p.text, p.surface, p.hover, p.border).clicked() {
                         self.cmd_seek_absolute(self.current_pos_sec + 30.0);
+                    }
+
+                    // Smart TV Volume & Mute (UPnP RenderingControl:1)
+                    let tv_has_vol = self
+                        .selected_tv
+                        .and_then(|i| self.devices.get(i))
+                        .and_then(|d| d.rendering_control_url.as_deref())
+                        .is_some_and(|s| !s.is_empty())
+                        || self.tv_volume.is_some();
+                    if tv_has_vol {
+                        ui.add_space(4.0);
+                        let vol_ic = if self.tv_muted || self.tv_volume == Some(0) {
+                            Icon::VolumeMute
+                        } else {
+                            Icon::Audio
+                        };
+                        if icons::icon_button(
+                            ui,
+                            vol_ic,
+                            s.tip_tv_mute,
+                            28.0,
+                            if self.tv_muted { p.danger } else { p.text },
+                            p.surface,
+                            p.hover,
+                            p.border,
+                        )
+                        .clicked()
+                        {
+                            self.toggle_tv_mute();
+                        }
+                        let mut vol_val = self.tv_volume.unwrap_or(20) as f32;
+                        ui.spacing_mut().slider_width = 62.0;
+                        if ui
+                            .add(egui::Slider::new(&mut vol_val, 0.0..=100.0).show_value(false))
+                            .on_hover_text(format!("{}: {:.0}%", s.tip_tv_volume, vol_val))
+                            .changed()
+                        {
+                            self.queue_tv_volume(vol_val.round().clamp(0.0, 100.0) as u8);
+                        }
                     }
 
                     ui.add_space(6.0);
@@ -5303,11 +6215,124 @@ impl eframe::App for TxCasterApp {
 
                 // CARD 2: Media & Subtitles Drop Zone
                 self.card_frame().show(ui, |ui| {
+                    let mut load_recent_path: Option<PathBuf> = None;
+                    let mut clear_recent_history = false;
+                    let mut jump_chapter_sec: Option<f64> = None;
+                    let mut do_skip_intro = false;
+                    let mut ep_step: isize = 0;
+
                     ui.horizontal(|ui| {
                         let (ic_r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                         icons::draw(ui.painter(), ic_r, Icon::Folder, p.accent);
                         ui.label(RichText::new(s.sec_media).strong().color(p.text));
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            // Recent Videos quick menu
+                            ui.menu_button(RichText::new(s.recent_videos_btn).small(), |ui| {
+                                ui.set_min_width(260.0);
+                                if self.prefs.recent_files.is_empty() {
+                                    ui.label(RichText::new(s.recent_videos_empty).small().color(p.muted));
+                                } else {
+                                    for raw in &self.prefs.recent_files {
+                                        let path = PathBuf::from(raw);
+                                        let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                                        let rtag = self
+                                            .prefs
+                                            .get_resume_position(&path)
+                                            .map(|t| format!("  [{}]", format_hms(t)))
+                                            .unwrap_or_default();
+                                        if ui.button(format!("{fname}{rtag}")).clicked() {
+                                            load_recent_path = Some(path);
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui.button(s.recent_videos_clear).clicked() {
+                                        clear_recent_history = true;
+                                        ui.close();
+                                    }
+                                }
+                            });
+
+                            // Prev / Next Episode buttons (cached on load — zero per-frame disk I/O)
+                            let has_prev = self.cached_adjacent_eps.0.is_some();
+                            let has_next = self.cached_adjacent_eps.1.is_some();
+                            if has_next || has_prev {
+                                if ui
+                                    .add_enabled(has_next, egui::Button::new(RichText::new("⏭").small()))
+                                    .on_hover_text(s.tip_next_episode)
+                                    .clicked()
+                                {
+                                    ep_step = 1;
+                                }
+                                if ui
+                                    .add_enabled(has_prev, egui::Button::new(RichText::new("⏮").small()))
+                                    .on_hover_text(s.tip_prev_episode)
+                                    .clicked()
+                                {
+                                    ep_step = -1;
+                                }
+                            }
+
+                            // Skip Intro & MKV Chapters dropdown
+                            if let Some(m) = &self.current_media {
+                                if self.is_playback_active()
+                                    && ui
+                                        .add(egui::Button::new(RichText::new(s.skip_intro_btn).small().color(p.accent)))
+                                        .on_hover_text(s.tip_skip_intro)
+                                        .clicked()
+                                {
+                                    do_skip_intro = true;
+                                }
+                                if m.chapters.len() > 1 {
+                                    let ch_lbl = format!("{} ({}) ▾", s.chapters_btn, m.chapters.len());
+                                    ui.menu_button(RichText::new(ch_lbl).small(), |ui| {
+                                        ui.set_min_width(230.0);
+                                        ScrollArea::vertical()
+                                            .id_salt("tv_chapters_scroll")
+                                            .max_height(260.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                let cur_t = self.current_pos_sec;
+                                                for ch in &m.chapters {
+                                                    let active = cur_t + 0.25 >= ch.start_sec
+                                                        && (ch.end_sec <= ch.start_sec || cur_t < ch.end_sec);
+                                                    let mark = if active { "✓ " } else { "   " };
+                                                    let lbl = format!("{mark}{} · {}", format_hms(ch.start_sec), ch.title);
+                                                    if ui
+                                                        .button(RichText::new(lbl).color(if active { p.accent } else { p.text }))
+                                                        .clicked()
+                                                    {
+                                                        jump_chapter_sec = Some(ch.start_sec);
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                    });
+                                }
+                            }
+                        });
                     });
+                    if let Some(rp) = load_recent_path {
+                        self.load_video_file(rp);
+                    }
+                    if clear_recent_history {
+                        self.prefs.recent_files.clear();
+                        self.save_prefs();
+                    }
+                    if ep_step != 0 {
+                        self.load_adjacent_episode_smart_tv(ep_step);
+                    }
+                    if do_skip_intro {
+                        self.skip_intro_or_next_chapter();
+                    }
+                    if let Some(csec) = jump_chapter_sec {
+                        if self.controller.is_some() {
+                            self.cmd_seek_absolute(csec);
+                        } else {
+                            self.current_pos_sec = csec;
+                        }
+                    }
                     ui.add_space(6.0);
 
                     let drop_rect_w = ui.available_width();
@@ -5382,6 +6407,9 @@ impl eframe::App for TxCasterApp {
                             };
                             Self::pill(ui, &m.video_codec.to_uppercase(), p.accent, p.accent_subtle, p.selected_border);
                             Self::pill(ui, &res, p.text, p.surface, p.border);
+                            if m.is_hdr {
+                                Self::pill(ui, "HDR", p.gold, p.gold_bg, p.gold_border);
+                            }
                             let (audio_codec_lbl, audio_ch, audio_transcode) = m
                                 .audio_track(self.selected_audio)
                                 .map(|tr| (tr.codec_name.to_uppercase(), tr.channels, tr.needs_transcode()))
@@ -5743,6 +6771,21 @@ impl eframe::App for TxCasterApp {
                             changed = true;
                         }
                     });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut self.prefs.auto_next_episode, s.auto_next_label)
+                            .changed()
+                        {
+                            self.save_prefs();
+                        }
+                        ui.add_space(12.0);
+                        if ui
+                            .checkbox(&mut self.prefs.hdr_tonemap_burn_in, s.hdr_tonemap_burn_in_label)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
                     if changed {
                         self.save_prefs();
                         if self.is_playback_active() {
@@ -6069,10 +7112,11 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-fn find_adjacent_video(current: &std::path::Path, step: isize) -> Option<PathBuf> {
-    let dir = current.parent()?;
+fn list_sorted_videos_in_dir(dir: &std::path::Path) -> Vec<PathBuf> {
     let mut vids: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()?
+        .ok()
+        .into_iter()
+        .flatten()
         .filter_map(|e| e.ok().map(|de| de.path()))
         .filter(|p| {
             p.is_file()
@@ -6087,6 +7131,12 @@ fn find_adjacent_video(current: &std::path::Path, step: isize) -> Option<PathBuf
         let nb = b.file_name().unwrap_or_default().to_string_lossy();
         natural_cmp(&na, &nb)
     });
+    vids
+}
+
+fn find_adjacent_video(current: &std::path::Path, step: isize) -> Option<PathBuf> {
+    let dir = current.parent()?;
+    let vids = list_sorted_videos_in_dir(dir);
     let idx = vids.iter().position(|p| p == current)?;
     let target = idx as isize + step;
     if target >= 0 && (target as usize) < vids.len() {

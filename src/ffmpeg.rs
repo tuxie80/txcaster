@@ -16,9 +16,24 @@ use crate::APP_VERSION;
 use crate::net_utils::format_hms;
 use crate::subtitles::PreparedSubtitle;
 
+/// Fast slice-threaded HDR10/HLG -> Rec.709 SDR tone-mapping chain used during Smart TV
+/// Subtitle Burn-in so 4K HDR movies keep rich contrast & colors instead of washing out to grey.
+pub const HDR_TO_SDR_TONEMAP_VF: &str =
+    "zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p";
+
 const INCOMPATIBLE_AUDIO: &[&str] = &[
     "dts", "dca", "truehd", "mlp", "pcm_bluray", "pcm_dvd", "vorbis", "opus", "flac", "alac",
 ];
+/// Legacy video codecs unsupported by modern Smart TVs (Samsung Tizen, TCL, LG webOS dropped
+/// DivX/XviD/MPEG-4 ASP & WMV) — transcoded on the fly to universal H.264.
+const INCOMPATIBLE_VIDEO: &[&str] = &[
+    "mpeg4", "msmpeg4v1", "msmpeg4v2", "msmpeg4v3", "msmpeg4", "wmv1", "wmv2", "wmv3", "vc1",
+    "flv1", "vp6", "vp6f", "theora", "mpeg1video", "h263", "rv10", "rv20", "rv30", "rv40",
+    "mjpeg", "indeo3", "cinepak",
+];
+/// Containers that frequently lack per-packet PTS (e.g. XviD/DivX packed-B-frame AVIs) and
+/// require `-fflags +genpts` so the Matroska muxer never aborts with "unknown timestamp".
+const LEGACY_GENPTS_EXTS: &[&str] = &["avi", "mpg", "mpeg", "vob", "wmv", "asf", "flv", "divx"];
 const DIRECT_PLAY_EXTS: &[&str] = &["mp4", "mkv", "m4v", "ts", "m2ts"];
 
 const TEXT_SUBTITLE_CODECS: &[&str] = &[
@@ -330,6 +345,13 @@ impl AudioTrack {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoChapter {
+    pub title: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
     pub path: PathBuf,
@@ -337,6 +359,7 @@ pub struct MediaInfo {
     pub video_codec: String,
     pub video_codec_tag: String,
     pub mp4_moov_at_end: bool,
+    pub is_hdr: bool,
     pub width: u32,
     pub height: u32,
     pub video_bitrate_bps: u64,
@@ -346,6 +369,7 @@ pub struct MediaInfo {
     pub file_size: u64,
     pub audio_tracks: Vec<AudioTrack>,
     pub embedded_subtitles: Vec<EmbeddedSubtitle>,
+    pub chapters: Vec<VideoChapter>,
 }
 
 impl MediaInfo {
@@ -391,6 +415,34 @@ impl MediaInfo {
     pub fn audio_needs_transcode(&self) -> bool {
         let lower = self.audio_codec.to_lowercase();
         INCOMPATIBLE_AUDIO.contains(&lower.as_str())
+    }
+
+    pub fn video_needs_transcode(&self) -> bool {
+        let lower = self.video_codec.to_lowercase();
+        INCOMPATIBLE_VIDEO.contains(&lower.as_str())
+    }
+
+    pub fn needs_genpts(&self) -> bool {
+        let ext = self
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        LEGACY_GENPTS_EXTS.contains(&ext.as_str()) || self.video_needs_transcode()
+    }
+
+    pub fn chapter_at(&self, pos_sec: f64) -> Option<&VideoChapter> {
+        self.chapters
+            .iter()
+            .rev()
+            .find(|c| pos_sec + 0.25 >= c.start_sec)
+    }
+
+    pub fn next_chapter_after(&self, pos_sec: f64) -> Option<&VideoChapter> {
+        self.chapters
+            .iter()
+            .find(|c| c.start_sec > pos_sec + 1.5)
     }
 
     pub fn summary(&self) -> String {
@@ -518,6 +570,10 @@ pub struct StreamSession {
     /// Embedded bitmap subtitle stream index (`0:s:{idx}`) for overlay burn-in (e.g. Blu-ray PGS / DVD).
     pub embedded_bitmap_sub: Option<usize>,
     pub burn_in: bool,
+    /// When burning subtitles into an HDR10/HLG video for Smart TV (8-bit SDR H.264 output),
+    /// automatically applies fast HDR -> Rec.709 SDR tone-mapping (`zscale` + `tonemap=hable`)
+    /// so colors stay vivid instead of washed-out grey.
+    pub hdr_tonemap_burn_in: bool,
     pub subtitle_style: SubtitleStyle,
     pub hw_accel: HwAccel,
     pub selected_audio_index: usize,
@@ -526,6 +582,9 @@ pub struct StreamSession {
     /// ensures MIME type, container extension, and DLNA flags match the remuxed stream without
     /// forcing unnecessary audio transcoding.
     pub server_side_seek: bool,
+    /// Server-side FFmpeg seek offset (seconds). Stored in the session rather than a `?start=` URL
+    /// query parameter so Smart TVs (TCL, Samsung, LG) always see a clean `.mkv`/`.ts` URI.
+    pub start_sec: f64,
     pub audio_target: AudioTarget,
     pub container_format: ContainerFormat,
     pub stream_cache_mb: u32,
@@ -572,6 +631,7 @@ impl StreamSession {
         }
         if self.force_ffmpeg
             || self.server_side_seek
+            || self.media.video_needs_transcode()
             || self.selected_audio_needs_transcode()
             || (self.ffmpeg_bin.is_some() && self.needs_stereo_downmix())
         {
@@ -878,15 +938,22 @@ impl StreamSession {
             let src_w = if self.media.width >= 320 { self.media.width } else { 1920 };
             let src_h = if self.media.height >= 240 { self.media.height } else { 1080 };
 
+            let tonemap_step = if self.media.is_hdr && self.hdr_tonemap_burn_in {
+                format!(",{HDR_TO_SDR_TONEMAP_VF}")
+            } else {
+                ",format=yuv420p".to_string()
+            };
             let (dst_w, dst_h, vid_chain) = if self.hw_accel == HwAccel::Cpu && src_w > 1920 {
-                // CPU-only fallback: downscale 4K burn-in to 1080p so encoding stays > 1.0x real-time
+                // CPU-only fallback: downscale 4K burn-in to 1080p BEFORE tonemapping so encoding stays > 1.0x real-time
                 let dw = 1920u32;
                 let dh = (((src_h as f64 * 1920.0 / src_w as f64).round() as u32) & !1).max(240);
                 (
                     dw,
                     dh,
-                    format!("[0:v:0]scale={dw}:{dh}:flags=fast_bilinear,format=yuv420p[vid]"),
+                    format!("[0:v:0]scale={dw}:{dh}:flags=fast_bilinear{tonemap_step}[vid]"),
                 )
+            } else if self.media.is_hdr && self.hdr_tonemap_burn_in {
+                (src_w, src_h, format!("[0:v:0]{HDR_TO_SDR_TONEMAP_VF}[vid]"))
             } else {
                 (src_w, src_h, "[0:v:0]format=yuv420p[vid]".to_string())
             };
@@ -937,11 +1004,26 @@ impl StreamSession {
                 audio_map,
             ]);
             Self::push_video_encode_args(&mut args, self.hw_accel, false);
+            if self.media.is_hdr && self.hdr_tonemap_burn_in {
+                args.extend([
+                    "-color_primaries".to_string(),
+                    "bt709".to_string(),
+                    "-color_trc".to_string(),
+                    "bt709".to_string(),
+                    "-colorspace".to_string(),
+                    "bt709".to_string(),
+                ]);
+            }
         } else {
             let doing_text_burn_in = self.burn_in && self.subtitle.is_some();
+            let transcode_legacy_video = self.media.video_needs_transcode();
+
+            if self.media.needs_genpts() {
+                args.extend(["-fflags".to_string(), "+genpts".to_string()]);
+            }
 
             if start_seconds > 0.5 {
-                if !doing_text_burn_in {
+                if !doing_text_burn_in && !transcode_legacy_video {
                     // For -c:v copy seeks, snap video & audio together to the exact same keyframe
                     // so audio never lags behind video across GOP boundaries.
                     args.push("-noaccurate_seek".to_string());
@@ -949,7 +1031,7 @@ impl StreamSession {
                 args.push("-ss".to_string());
                 args.push(format!("{start_seconds:.2}"));
             }
-            if doing_text_burn_in && self.hw_accel.is_gpu() {
+            if doing_text_burn_in && !transcode_legacy_video && self.hw_accel.is_gpu() {
                 #[cfg(windows)]
                 args.extend(["-hwaccel".to_string(), "d3d11va".to_string()]);
                 #[cfg(not(windows))]
@@ -978,22 +1060,47 @@ impl StreamSession {
                     );
                     let scale_prefix = if self.hw_accel == HwAccel::Cpu && self.media.width > 1920 {
                         "scale=1920:-2:flags=fast_bilinear,"
+                    } else if !self.media.width.is_multiple_of(2) || !self.media.height.is_multiple_of(2) {
+                        "scale=trunc(iw/2)*2:trunc(ih/2)*2,"
                     } else {
                         ""
+                    };
+                    let tonemap_prefix = if self.media.is_hdr && self.hdr_tonemap_burn_in {
+                        format!("{HDR_TO_SDR_TONEMAP_VF},")
+                    } else {
+                        String::new()
                     };
                     // When input seeking with `-ss` before `-i`, video PTS resets to 0.
                     // Shift PTS by +start_seconds for the subtitles filter so burned-in cues stay in sync,
                     // then normalize back to 0 for clean muxing.
                     let vf = if start_seconds > 0.5 {
                         format!(
-                            "{scale_prefix}setpts=PTS+{start_seconds:.2}/TB,{sub_filter},setpts=PTS-STARTPTS"
+                            "{scale_prefix}{tonemap_prefix}setpts=PTS+{start_seconds:.2}/TB,{sub_filter},setpts=PTS-STARTPTS"
                         )
                     } else {
-                        format!("{scale_prefix}{sub_filter}")
+                        format!("{scale_prefix}{tonemap_prefix}{sub_filter}")
                     };
                     args.extend(["-vf".to_string(), vf]);
                     Self::push_video_encode_args(&mut args, self.hw_accel, false);
+                    if self.media.is_hdr && self.hdr_tonemap_burn_in {
+                        args.extend([
+                            "-color_primaries".to_string(),
+                            "bt709".to_string(),
+                            "-color_trc".to_string(),
+                            "bt709".to_string(),
+                            "-colorspace".to_string(),
+                            "bt709".to_string(),
+                        ]);
+                    }
                 }
+            } else if transcode_legacy_video {
+                if !self.media.width.is_multiple_of(2) || !self.media.height.is_multiple_of(2) {
+                    args.extend([
+                        "-vf".to_string(),
+                        "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
+                    ]);
+                }
+                Self::push_video_encode_args(&mut args, self.hw_accel, false);
             } else {
                 // 4K video untouched
                 args.extend(["-c:v".to_string(), "copy".to_string()]);
@@ -1556,6 +1663,14 @@ pub fn download_and_install_ffmpeg(
 struct FfprobeOutput {
     format: Option<FfprobeFormat>,
     streams: Option<Vec<FfprobeStream>>,
+    chapters: Option<Vec<FfprobeChapter>>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeChapter {
+    start_time: Option<String>,
+    end_time: Option<String>,
+    tags: Option<HashMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -1576,6 +1691,8 @@ struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     codec_tag_string: Option<String>,
+    color_transfer: Option<String>,
+    color_primaries: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     channels: Option<u32>,
@@ -1750,6 +1867,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         video_codec: "unknown".to_string(),
         video_codec_tag: String::new(),
         mp4_moov_at_end: detect_mp4_moov_at_end(video_path),
+        is_hdr: false,
         width: 0,
         height: 0,
         video_bitrate_bps: 0,
@@ -1759,6 +1877,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         file_size,
         audio_tracks: Vec::new(),
         embedded_subtitles: Vec::new(),
+        chapters: Vec::new(),
     };
 
     let Some(fp) = ffprobe_bin else {
@@ -1773,6 +1892,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         "json",
         "-show_format",
         "-show_streams",
+        "-show_chapters",
     ])
     .arg(video_path)
     .stdout(Stdio::piped())
@@ -1809,6 +1929,10 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                 Some("video") if info.video_codec == "unknown" => {
                     info.video_codec = s.codec_name.unwrap_or_else(|| "unknown".into()).to_lowercase();
                     info.video_codec_tag = s.codec_tag_string.unwrap_or_default().to_lowercase();
+                    let trc = s.color_transfer.unwrap_or_default().to_lowercase();
+                    let prim = s.color_primaries.unwrap_or_default().to_lowercase();
+                    info.is_hdr = matches!(trc.as_str(), "smpte2084" | "arib-std-b67")
+                        || prim.contains("2020");
                     info.width = s.width.unwrap_or(0);
                     info.height = s.height.unwrap_or(0);
                     info.video_bitrate_bps =
@@ -1888,6 +2012,44 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                 _ => {}
             }
         }
+    }
+
+    if let Some(raw_chapters) = parsed.chapters {
+        for (idx, ch) in raw_chapters.into_iter().enumerate() {
+            let start_sec = ch
+                .start_time
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0)
+                .max(0.0);
+            let end_sec = ch
+                .end_time
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(start_sec)
+                .max(start_sec);
+            let raw_title = ch
+                .tags
+                .as_ref()
+                .and_then(|t| {
+                    t.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("title"))
+                        .map(|(_, v)| v.trim().to_string())
+                })
+                .unwrap_or_default();
+            let title = if raw_title.is_empty() {
+                format!("Chapter {}", idx + 1)
+            } else {
+                raw_title
+            };
+            info.chapters.push(VideoChapter {
+                title,
+                start_sec,
+                end_sec,
+            });
+        }
+        info.chapters
+            .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     }
 
     // Measure packet bitrates for up to 4 audio tracks when MKV/Lavf omits stream bitrate metadata
@@ -1995,6 +2157,7 @@ mod tests {
                 video_codec: "hevc".into(),
                 video_codec_tag: String::new(),
                 mp4_moov_at_end: false,
+                is_hdr: false,
                 width: 3840,
                 height: 2160,
                 video_bitrate_bps: 18_500_000,
@@ -2012,6 +2175,7 @@ mod tests {
                     is_default: true,
                 }],
                 embedded_subtitles: Vec::new(),
+                chapters: Vec::new(),
             },
             subtitle: Some(PreparedSubtitle {
                 original_path: PathBuf::from("movie.srt"),
@@ -2020,11 +2184,13 @@ mod tests {
             }),
             embedded_bitmap_sub: None,
             burn_in,
+            hdr_tonemap_burn_in: true,
             subtitle_style: SubtitleStyle::default(),
             hw_accel: HwAccel::Cpu,
             selected_audio_index: 0,
             force_ffmpeg: false,
             server_side_seek: false,
+            start_sec: 0.0,
             audio_target: AudioTarget::Ac3,
             container_format: ContainerFormat::Matroska,
             stream_cache_mb: 64,
@@ -2128,6 +2294,7 @@ mod tests {
                 video_codec: "h264".into(),
                 video_codec_tag: String::new(),
                 mp4_moov_at_end: false,
+                is_hdr: false,
                 width: 320,
                 height: 180,
                 video_bitrate_bps: 500_000,
@@ -2137,6 +2304,7 @@ mod tests {
                 file_size: 1000,
                 audio_tracks: Vec::new(),
                 embedded_subtitles: Vec::new(),
+                chapters: Vec::new(),
             },
             subtitle: Some(PreparedSubtitle {
                 original_path: srt.clone(),
@@ -2145,6 +2313,7 @@ mod tests {
             }),
             embedded_bitmap_sub: None,
             burn_in: true,
+            hdr_tonemap_burn_in: true,
             subtitle_style: SubtitleStyle {
                 font_name: "Arial".into(),
                 custom_font_path: None,
@@ -2159,6 +2328,7 @@ mod tests {
             selected_audio_index: 0,
             force_ffmpeg: false,
             server_side_seek: false,
+            start_sec: 0.0,
             audio_target: AudioTarget::Ac3,
             container_format: ContainerFormat::Matroska,
             stream_cache_mb: 64,
@@ -2504,6 +2674,7 @@ mod tests {
                 video_codec: "h264".to_string(),
                 video_codec_tag: "avc1".to_string(),
                 mp4_moov_at_end: false,
+                is_hdr: false,
                 width: 3840,
                 height: 2160,
                 video_bitrate_bps: 20_000_000,
@@ -2513,15 +2684,18 @@ mod tests {
                 file_size: 8_000_000_000,
                 audio_tracks: Vec::new(),
                 embedded_subtitles: Vec::new(),
+                chapters: Vec::new(),
             },
             subtitle: None,
             embedded_bitmap_sub: None,
             burn_in: false,
+            hdr_tonemap_burn_in: true,
             subtitle_style: SubtitleStyle::default(),
             hw_accel: HwAccel::Cpu,
             selected_audio_index: 0,
             force_ffmpeg: false,
             server_side_seek: false,
+            start_sec: 0.0,
             audio_target: AudioTarget::Stereo20,
             container_format: ContainerFormat::Matroska,
             stream_cache_mb: 64,
@@ -2543,5 +2717,50 @@ mod tests {
         sess.media.audio_channels = 2;
         assert!(!sess.needs_stereo_downmix());
         assert!(!sess.use_ffmpeg());
+    }
+
+    #[test]
+    fn test_hdr_burn_in_tonemap_and_chapter_helpers() {
+        let mut sess = sample_session(true);
+        sess.media.is_hdr = true;
+        sess.hdr_tonemap_burn_in = true;
+        sess.hw_accel = HwAccel::NvencCuda;
+        sess.media.chapters = vec![
+            VideoChapter { title: "Opening".into(), start_sec: 0.0, end_sec: 90.0 },
+            VideoChapter { title: "Intro".into(), start_sec: 90.0, end_sec: 175.0 },
+            VideoChapter { title: "Episode".into(), start_sec: 175.0, end_sec: 2400.0 },
+        ];
+
+        assert_eq!(sess.media.chapter_at(100.0).map(|c| c.title.as_str()), Some("Intro"));
+        assert_eq!(sess.media.next_chapter_after(100.0).map(|c| c.title.as_str()), Some("Episode"));
+
+        let args = sess.build_ffmpeg_args(0.0);
+        assert!(args.iter().any(|a| a.contains("tonemap=tonemap=hable")));
+        assert!(args.windows(2).any(|w| w == ["-color_primaries", "bt709"]));
+
+        sess.hdr_tonemap_burn_in = false;
+        let raw_args = sess.build_ffmpeg_args(0.0);
+        assert!(!raw_args.iter().any(|a| a.contains("tonemap=tonemap=hable")));
+    }
+
+    #[test]
+    fn test_avi_xvid_adds_genpts_and_transcodes_to_h264() {
+        let mut sess = sample_session(false);
+        sess.media.path = PathBuf::from("kungfu_panda_1.avi");
+        sess.media.video_codec = "mpeg4".to_string();
+        sess.media.width = 640;
+        sess.media.height = 272;
+        sess.media.audio_codec = "mp3".to_string();
+        sess.media.audio_channels = 2;
+        sess.hw_accel = HwAccel::NvencCuda;
+
+        assert!(sess.media.video_needs_transcode());
+        assert!(sess.media.needs_genpts());
+        assert!(sess.use_ffmpeg());
+
+        let args = sess.build_ffmpeg_args(0.0);
+        assert!(args.windows(2).any(|w| w == ["-fflags", "+genpts"]));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+        assert!(!args.windows(2).any(|w| w == ["-hwaccel", "d3d11va"]));
     }
 }

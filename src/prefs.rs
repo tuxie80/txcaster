@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::dlna::TVDevice;
 use crate::ffmpeg::{AudioTarget, ContainerFormat, SubtitleStyle};
 use crate::i18n::Lang;
-use crate::mpv_player::AudioMixMode;
+use crate::mpv_player::{AudioMixMode, VideoColorSettings};
 use crate::theme::ThemeId;
 
 pub const PORTABLE_PREFS_FILE: &str = "txcaster-preferences.json";
@@ -20,7 +20,9 @@ pub struct Preferences {
     pub audio_target: AudioTarget,
     pub container_format: ContainerFormat,
     pub burn_in: bool,
+    pub hdr_tonemap_burn_in: bool,
     pub force_ffmpeg: bool,
+    pub auto_next_episode: bool,
     pub show_log: bool,
     pub last_manual_ip: String,
     pub stream_cache_mb: u32,
@@ -32,7 +34,9 @@ pub struct Preferences {
     pub local_volume: f64,
     pub local_audio_mix: AudioMixMode,
     pub local_night_mode: bool,
+    pub local_color: VideoColorSettings,
     pub resume_positions: HashMap<String, f64>,
+    pub recent_files: Vec<String>,
 }
 
 impl Default for Preferences {
@@ -43,7 +47,9 @@ impl Default for Preferences {
             audio_target: AudioTarget::Ac3,
             container_format: ContainerFormat::Matroska,
             burn_in: false,
+            hdr_tonemap_burn_in: true,
             force_ffmpeg: false,
+            auto_next_episode: true,
             show_log: true,
             last_manual_ip: String::new(),
             stream_cache_mb: 64,
@@ -55,12 +61,25 @@ impl Default for Preferences {
             local_volume: 100.0,
             local_audio_mix: AudioMixMode::Auto,
             local_night_mode: false,
+            local_color: VideoColorSettings::default(),
             resume_positions: HashMap::new(),
+            recent_files: Vec::new(),
         }
     }
 }
 
 impl Preferences {
+    pub fn record_recent_file(&mut self, path: &Path) {
+        let key = path.to_string_lossy().into_owned();
+        if key.is_empty() {
+            return;
+        }
+        self.recent_files.retain(|p| p != &key);
+        self.recent_files.insert(0, key);
+        if self.recent_files.len() > 12 {
+            self.recent_files.truncate(12);
+        }
+    }
     pub fn record_resume_position(&mut self, path: &Path, pos_sec: f64, duration_sec: f64) {
         let key = path.to_string_lossy().into_owned();
         if duration_sec > 30.0 && pos_sec > 10.0 && (duration_sec - pos_sec) > 15.0 {
@@ -205,5 +224,11 @@ mod tests {
 
         prefs.record_resume_position(&p, 3592.0, 3600.0);
         assert_eq!(prefs.get_resume_position(&p), None);
+
+        prefs.record_recent_file(&p);
+        prefs.record_recent_file(Path::new(r"D:\Videos\ep2.mkv"));
+        prefs.record_recent_file(&p);
+        assert_eq!(prefs.recent_files.len(), 2);
+        assert_eq!(prefs.recent_files[0], r"D:\Videos\sample.mkv");
     }
 }

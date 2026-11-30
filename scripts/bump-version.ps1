@@ -37,12 +37,14 @@ if (Test-Path $readmePath) {
     Set-Content $readmePath $readme -NoNewline -Encoding UTF8
 }
 
-# 3. web/index.html (exact previous version only)
-$webPath = Join-Path $root 'web\index.html'
-if (Test-Path $webPath) {
-    $web = Get-Content $webPath -Raw -Encoding UTF8
-    $web = $web -replace "v$oldEsc", "v$Version"
-    Set-Content $webPath $web -NoNewline -Encoding UTF8
+# 3. web/index.html & web/docs/index.html (exact previous version only)
+foreach ($relWeb in @('web\index.html', 'web\docs\index.html')) {
+    $webPath = Join-Path $root $relWeb
+    if (Test-Path $webPath) {
+        $web = Get-Content $webPath -Raw -Encoding UTF8
+        $web = $web -replace "v$oldEsc", "v$Version"
+        Set-Content $webPath $web -NoNewline -Encoding UTF8
+    }
 }
 
 Write-Host "Updated TxCaster version: v$oldVersion -> v$Version." -ForegroundColor Cyan
@@ -50,7 +52,7 @@ Write-Host "Updated TxCaster version: v$oldVersion -> v$Version." -ForegroundCol
 if ($Release) {
     Push-Location $root
     try {
-        git add Cargo.toml README.md web/index.html
+        git add Cargo.toml README.md web/index.html web/docs/index.html
         git commit -m "Release v$Version"
         git tag -f "v$Version"
         git push origin main

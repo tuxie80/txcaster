@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TxCaster Documentation &amp; Quick Start · v1.3.0</title>
+<link rel="icon" type="image/png" href="../favicon.png">
+<meta name="description" content="Complete Quick Start and Technical Reference for TxCaster v1.3.0 — Native Rust 4K Local Desktop Theater Player (libmpv, Color &amp; HDR Studio, tear-free VSync) and DLNA/UPnP Smart TV Caster (TV Volume, Auto-Next, MKV Chapters, HDR→SDR Burn-in Tone-Mapping, 5.1→2.0 Dialogue+ Downmix).">
+<style>
+@font-face { font-family:'Space Grotesk'; src:url('../fonts/space-grotesk.woff2') format('woff2'); font-weight:300 700; font-display:swap; }
+@font-face { font-family:'Inter'; src:url('../fonts/inter.woff2') format('woff2'); font-weight:100 900; font-display:swap; }
+@font-face { font-family:'JetBrains Mono'; src:url('../fonts/jetbrains-mono.woff2') format('woff2'); font-weight:100 800; font-display:swap; }
+
+:root{
+  --accent:#f59e0b; --accent-dim:rgba(245,158,11,.13); --accent-brd:rgba(245,158,11,.42);
+  --gold:#fbbf24; --gold-dim:rgba(251,191,36,.11); --gold-brd:rgba(251,191,36,.36);
+  --bg:#0e0d0c; --bg2:#151311; --bg3:#1e1b18; --panel:#151311;
+  --tx:#f2ede6; --tx-dim:#b6aca0; --tx-mute:#7c7369;
+  --brd:#2a2520; --brd2:#3b342d;
+  --radius:10px; --maxw:1020px;
+  --font:'Inter',-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  --disp:'Space Grotesk','Inter',-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --mono:'JetBrains Mono',"SF Mono",ui-monospace,Menlo,Consolas,monospace;
+}
+:root[data-theme="light"]{
+  --accent:#b45309; --accent-dim:rgba(180,83,9,.10); --accent-brd:rgba(180,83,9,.35);
+  --gold:#92400e; --gold-dim:rgba(146,64,14,.09); --gold-brd:rgba(146,64,14,.32);
+  --bg:#faf8f5; --bg2:#ffffff; --bg3:#f2ede6; --panel:#ffffff;
+  --tx:#1c1917; --tx-dim:#57534e; --tx-mute:#78716c;
+  --brd:#e7e2da; --brd2:#d6cfc5;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.65 var(--font);-webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+code{font:.86em var(--mono);background:var(--bg3);padding:1px 6px;border-radius:4px;border:1px solid var(--brd);color:var(--accent)}
+kbd{font:.8em var(--mono);background:var(--bg3);border:1px solid var(--brd2);border-bottom-width:2px;border-radius:5px;padding:1px 6px;color:var(--tx)}
+pre{background:var(--bg2);border:1px solid var(--brd);border-radius:8px;padding:14px 16px;overflow-x:auto;font:13px/1.6 var(--mono);color:var(--tx)}
+pre code{background:none;border:none;padding:0;color:inherit}
+
+.topbar{position:sticky;top:0;z-index:50;display:flex;align-items:center;justify-content:space-between;
+  gap:14px;padding:10px 20px;background:var(--bg2);border-bottom:1px solid var(--brd);backdrop-filter:blur(10px)}
+.brand{display:flex;align-items:center;gap:10px;font-family:var(--disp);font-weight:700;font-size:16px;color:var(--tx)}
+.brand:hover{text-decoration:none}
+.logo{background:var(--accent-dim);color:var(--accent);border:1px solid var(--accent-brd);width:32px;height:32px;border-radius:8px;display:grid;place-items:center;font:700 13px var(--mono)}
+.ver-badge{background:var(--gold-dim);color:var(--gold);border:1px solid var(--gold-brd);font:600 11.5px var(--mono);padding:2px 8px;border-radius:20px}
+.top-actions{display:flex;align-items:center;gap:10px}
+.global-search{width:min(300px,36vw);padding:7px 12px;border-radius:8px;border:1px solid var(--brd2);background:var(--bg);color:var(--tx);font-size:13.5px}
+.global-search:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-dim)}
+.top-link{font:600 12.5px var(--mono);padding:6px 10px;border-radius:7px;border:1px solid var(--brd2);color:var(--tx-dim)}
+.top-link:hover{border-color:var(--accent-brd);color:var(--accent);text-decoration:none}
+.icon-btn{background:var(--bg);border:1px solid var(--brd2);color:var(--tx);width:34px;height:34px;border-radius:8px;cursor:pointer;font-size:15px}
+.icon-btn:hover{border-color:var(--accent-brd);color:var(--accent)}
+
+.layout{display:grid;grid-template-columns:240px minmax(0,1fr);max-width:1380px;margin:0 auto}
+.sidenav{position:sticky;top:55px;align-self:start;height:calc(100vh - 55px);overflow-y:auto;padding:20px 12px;border-right:1px solid var(--brd)}
+.sidenav .nav-group{font:600 10.5px var(--mono);text-transform:uppercase;letter-spacing:.14em;color:var(--tx-mute);padding:12px 12px 5px}
+.sidenav ul{list-style:none;margin:0;padding:0}
+.sidenav a{display:block;padding:7px 12px;border-radius:7px;color:var(--tx-dim);font-size:13.5px;font-weight:500}
+.sidenav a:hover{background:var(--bg3);color:var(--tx);text-decoration:none}
+.sidenav a.active{background:var(--accent-dim);color:var(--accent);font-weight:600}
+.nav-foot{margin-top:20px;padding:12px;font-size:11.5px;color:var(--tx-mute);line-height:1.5;border-top:1px solid var(--brd)}
+.content{padding:32px 42px 90px;max-width:var(--maxw);min-width:0}
+
+.doc-section{margin-bottom:52px;scroll-margin-top:72px}
+.doc-section.search-hidden{display:none}
+h1{font-family:var(--disp);font-size:31px;font-weight:700;letter-spacing:-.025em;margin:0 0 8px}
+h2{font-family:var(--disp);font-size:22px;font-weight:700;margin:0 0 14px;padding-bottom:8px;border-bottom:1px solid var(--brd)}
+h3{font-family:var(--disp);font-size:16.5px;font-weight:650;margin:20px 0 8px;color:var(--tx)}
+.lede{font-size:16px;color:var(--tx-dim);max-width:72ch;margin:0 0 18px}
+p{margin:0 0 12px}
+ul,ol{margin:0 0 14px;padding-left:22px}
+li{margin-bottom:6px;color:var(--tx-dim)}
+li strong{color:var(--tx)}
+table{width:100%;border-collapse:collapse;margin:14px 0 18px;font-size:13.5px}
+th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--brd)}
+th{font:600 12px var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--tx-mute);background:var(--bg2)}
+.callout{background:var(--bg2);border:1px solid var(--brd2);border-left:3px solid var(--accent);border-radius:8px;padding:12px 15px;margin:14px 0;font-size:14px;color:var(--tx-dim)}
+.callout strong{color:var(--tx)}
+
+@media(max-width:860px){
+  .layout{grid-template-columns:1fr}
+  .sidenav{display:none}
+  .content{padding:24px 18px 64px}
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <a class="brand" href="../">
+    <span class="logo">Tx</span>
+    <span>TxCaster Docs</span>
+    <span class="ver-badge">v1.3.0</span>
+  </a>
+  <div class="top-actions">
+    <input class="global-search" id="docSearch" type="search" placeholder="Search documentation..." aria-label="Search documentation">
+    <a class="top-link" href="../">← Overview</a>
+    <a class="top-link" href="https://github.com/tuxie80/txcaster/releases/latest" target="_blank" rel="noopener">Download ↗</a>
+    <button class="icon-btn" id="themeBtn" type="button" title="Toggle light/dark theme" aria-label="Toggle theme">◐</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="sidenav">
+    <div class="nav-group">Getting Started</div>
+    <ul>
+      <li><a href="#quickstart">Quick Start &amp; Setup</a></li>
+      <li><a href="#dual-mode">Dual-Mode &amp; Handoff</a></li>
+    </ul>
+    <div class="nav-group">Local 4K Theater</div>
+    <ul>
+      <li><a href="#local-player">Tear-Free Playback &amp; Controls</a></li>
+      <li><a href="#color-hdr">Color &amp; HDR Studio</a></li>
+      <li><a href="#audio">5.1 → 2.0 Dialogue+ &amp; Night</a></li>
+    </ul>
+    <div class="nav-group">Smart TV / DLNA</div>
+    <ul>
+      <li><a href="#smart-tv">Discovery, Volume &amp; Casting</a></li>
+      <li><a href="#series-chapters">Auto-Next, Chapters &amp; Resume</a></li>
+      <li><a href="#subtitles">Subtitles, PGS &amp; HDR Burn-in</a></li>
+    </ul>
+    <div class="nav-group">Reference</div>
+    <ul>
+      <li><a href="#shortcuts">Keyboard &amp; Mouse Shortcuts</a></li>
+      <li><a href="#cli-storage">CLI, Portable Storage &amp; Logs</a></li>
+    </ul>
+    <div class="nav-foot">
+      TxCaster v1.3.0 · MIT License<br>
+      <a href="https://tuxie.eu" target="_blank" rel="noopener">tuxie.eu</a> · <a href="https://github.com/tuxie80/txcaster" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </aside>
+
+  <main class="content">
+    <section class="doc-section" id="quickstart">
+      <h1>TxCaster v1.3.0 Documentation</h1>
+      <p class="lede">Native Rust 4K Local Desktop Theater Player &amp; Universal Smart TV (DLNA / UPnP) Video Caster. Single portable binary — zero installer, zero Windows Registry writes, zero cloud.</p>
+
+      <h2>Quick Start &amp; Portable Setup</h2>
+      <ol>
+        <li><strong>Download the standalone binary</strong> for Windows (<code>.exe</code> / <code>.zip</code>), macOS (<code>arm64</code> / <code>x86_64</code>), or Linux (<code>x86_64</code>) from <a href="https://github.com/tuxie80/txcaster/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> and place it in any writable folder.</li>
+        <li><strong>FFmpeg &amp; FFprobe (Smart TV engine):</strong> On first launch, TxCaster prompts to download static <code>ffmpeg</code> + <code>ffprobe</code> right next to the binary in one click (used for codec/HDR/chapter probing, audio conversion, legacy AVI transcoding, and subtitle burn-in).</li>
+        <li><strong>libmpv (Local 4K Theater engine):</strong>
+          <ul>
+            <li><strong>Windows:</strong> 1-click portable download extracts <code>libmpv-2.dll</code> next to <code>txcaster.exe</code>.</li>
+            <li><strong>macOS:</strong> <code>brew install mpv</code></li>
+            <li><strong>Linux:</strong> <code>sudo apt install libmpv2</code> (Debian/Ubuntu), <code>sudo dnf install mpv-libs</code> (Fedora), or <code>sudo pacman -S mpv</code> (Arch).</li>
+          </ul>
+        </li>
+        <li><strong>Drop any video or season folder</strong> directly onto the window to start watching locally or cast to your Smart TV.</li>
+      </ol>
+    </section>
+
+    <section class="doc-section" id="dual-mode">
+      <h2>Dual-Mode Workflow &amp; Bidirectional Handoff</h2>
+      <ul>
+        <li><strong>Header Switcher (<code>Smart TV</code> ↔ <code>Local</code>):</strong> Toggle cleanly between the DLNA Smart TV dashboard and the embedded 4K OpenGL video canvas.</li>
+        <li><strong><code>Throw to TV</code> (Local → Smart TV):</strong> Pauses local playback, exits fullscreen, and casts to your selected Smart TV starting from the <strong>exact playback second</strong> while keeping your audio track, subtitle selection, and subtitle style.</li>
+        <li><strong><code>Pull to PC</code> (Smart TV → Local):</strong> Sends UPnP <code>Stop</code> to the TV and immediately resumes locally on your monitor at the exact timestamp.</li>
+      </ul>
+    </section>
+
+    <section class="doc-section" id="local-player">
+      <h2>Local 4K Theater Player</h2>
+      <ul>
+        <li><strong>Zero-Copy OpenGL GPU Pipeline:</strong> Renders frames via <code>mpv_render_context</code> directly into an offscreen OpenGL FBO and blits to the swapchain with hardware decoding (<code>NVDEC</code>, <code>D3D11VA</code>, <code>VAAPI</code>, <code>VideoToolbox</code>).</li>
+        <li><strong>4-Layer Tear-Free VSync:</strong> SwapInterval = 1, Linux X11 VBlank driver guards (<code>__GL_SYNC_TO_VBLANK=1</code>, <code>vblank_mode=3</code>) + native Wayland atomic presentation, non-blocking <code>BLOCK_FOR_TARGET_TIME = 0</code>, and <code>video-sync=display-resample</code> + <code>tscale=oversample</code> frame pacing.</li>
+        <li><strong>Auto-Hiding HUD &amp; Fullscreen:</strong> Double-click video or press <kbd>F</kbd> for borderless fullscreen; HUD and cursor auto-hide after 2.6 s while playing (staying visible whenever a menu or popover is open).</li>
+        <li><strong>Display Sleep Guard:</strong> Prevents monitor sleep/screensaver during active local playback (<code>SetThreadExecutionState</code> on Windows, <code>stop-screensaver=yes</code> on Linux/macOS) and releases immediately on pause/stop.</li>
+      </ul>
+    </section>
+
+    <section class="doc-section" id="color-hdr">
+      <h2>Live Color &amp; HDR Studio (Local Player)</h2>
+      <p>Click the <strong><code>HDR</code></strong> button in the Local HUD or right-click <strong>Video &amp; Display → Color &amp; HDR Filters…</strong> to adjust GPU color shaders live without restarting playback:</p>
+      <ul>
+        <li><strong>HDR → SDR Tone-Mapping:</strong> Switch live between <code>BT.2390 (Cinema)</code> (default), <code>Mobius (Hue-True)</code>, <code>Hable (Filmic)</code>, <code>BT.2446a (Dynamic)</code>, <code>Reinhard (Bright)</code>, and <code>Clip (Raw Hue)</code>.</li>
+        <li><strong>Highlight Desaturation &amp; Peak Nits:</strong> Fine-tune <code>tone-mapping-desaturate</code> (<code>0.00–1.00</code>), <code>target-peak</code> (<code>Auto</code> or <code>100–600 nits</code>), and Dynamic Peak Detection.</li>
+        <li><strong>Monitor Gamut / Wide-Gamut Fix:</strong> Select <code>Auto</code>, <code>OS ICC Profile</code> (<code>icc-profile-auto</code> — eliminates orange/red oversaturation on wide-gamut DCI-P3 monitors), <code>sRGB / Rec.709</code>, or <code>DCI-P3</code>.</li>
+        <li><strong>Picture Equalizer &amp; Filters:</strong> Real-time GPU <strong>Brightness</strong>, <strong>Contrast</strong>, <strong>Saturation</strong>, <strong>Gamma</strong>, <strong>Hue</strong>, <strong>Sharpen</strong>, and <strong>Deband</strong> (double-click any slider to reset).</li>
+        <li><strong>5 One-Click Presets:</strong> <code>Reference</code>, <code>OLED Match</code> (Mobius + ICC + desert/sand hue tuning), <code>ICC Fix</code>, <code>Vivid</code>, and <code>Night</code>.</li>
+      </ul>
+    </section>
+
+    <section class="doc-section" id="audio">
+      <h2>Audio Intelligence: 5.1 / 7.1 → 2.0 Dialogue+ &amp; Night Mode</h2>
+      <p>TxCaster uses a clip-safe FFmpeg swresample matrix designed for stereo monitors, headphones, and 2.0 TV speakers:</p>
+      <pre><code>aresample=ochl=stereo:clev=1.414:slev=0.5:lfe_mix_level=0.35:rematrix_maxval=1.0</code></pre>
+      <ul>
+        <li><strong>+3 dB Center voice boost</strong> keeps dialogue crisp above music and explosions while preserving <code>.1</code> LFE bass punch and normalizing peaks to prevent clipping.</li>
+        <li><strong>Local Player:</strong> Right-click <strong>Audio Track → Speaker Mix</strong> to switch live between <code>Auto</code>, <code>Stereo 2.0 · Dialogue Boost (+3 dB)</code>, and <code>Stereo 2.0 · Standard</code>.</li>
+        <li><strong>Smart TV Mode:</strong> Choose <code>Stereo 2.0+</code> in Card 3 to downmix 5.1/7.1 to AAC 2.0 (256k) while keeping 4K video untouched (<code>-c:v copy</code>) — automatically skips re-encoding on native 2.0 stereo sources.</li>
+        <li><strong>Night Mode (<kbd>N</kbd>):</strong> Applies <code>dynaudnorm</code> dynamic loudness normalization for late-night viewing.</li>
+      </ul>
+    </section>
+
+    <section class="doc-section" id="smart-tv">
+      <h2>Smart TV / DLNA Casting Engine</h2>
+      <ul>
+        <li><strong>Triple-Layer Discovery &amp; Instant Reachability:</strong> Multi-interface SSDP multicast, DIAL → DMR endpoint probing, fast <code>/24</code> LAN fallback, and Manual TV IP. Saved Home TVs display live <code>● Online</code> / <code>○ Offline</code> badges and perform a ≤1.2 s pre-flight check before casting.</li>
+        <li><strong>Smart TV Volume &amp; Mute (<code>RenderingControl:1</code>):</strong> Adjust your TV's master volume (0–100%) and mute directly from TxCaster's bottom playback bar whenever the TV exposes UPnP RenderingControl.</li>
+        <li><strong>Direct Play, Remux &amp; Legacy AVI Support:</strong>
+          <ul>
+            <li>Compatible <code>.mp4</code> / <code>.mkv</code> files stream via Direct Play (HTTP <code>206 Partial Content</code>).</li>
+            <li><code>HEV1</code>-tagged and non-faststart (<code>moov</code>-at-EOF) MP4s automatically remux losslessly to eliminate Smart TV A/V drift.</li>
+            <li>Legacy <code>.avi</code> (XviD / DivX <code>mpeg4</code>), <code>WMV</code>, <code>VC-1</code>, and <code>FLV1</code> files automatically enable <code>-fflags +genpts</code> and transcode video to universal GPU H.264 so modern Samsung/TCL/LG TVs play them without timestamp or codec errors.</li>
+          </ul>
+        </li>
+        <li><strong>Pause-Safe Non-Blocking TCP &amp; Debounced Seeking:</strong> Non-blocking TCP streaming eliminates Winsock <code>SO_SNDTIMEO</code> framing corruption during long TV remote pauses (with automatic resume recovery if the TV drops an idle socket). All UPnP commands are serialized with a 280 ms scrubber debounce, single-FFmpeg-process guard, and clean query-string-free <code>.mkv</code>/<code>.ts</code> DLNA URLs.</li>
+      </ul>
+    </section>
+
+    <section class="doc-section" id="series-chapters">
+      <h2>Series Binge Mode, MKV Chapters &amp; Unified Resume</h2>
+      <ul>
+        <li><strong>Folder Drag &amp; Drop + Auto-Next Episode:</strong> Drop an entire season folder onto TxCaster (natural alphanumeric order: <code>S01E2</code> before <code>S01E10</code>). Enable <strong>Auto-Next episode</strong> in Card 3 to advance automatically on both Smart TV and Local Player (or step manually with <code>⏮</code> / <code>⏭</code> / <kbd>PgUp</kbd> / <kbd>PgDn</kbd>).</li>
+        <li><strong>MKV Chapter Markers &amp; <code>Skip Intro</code>:</strong> Embedded chapters are parsed via <code>ffprobe -show_chapters</code>, drawn as tick marks along the scrubber with chapter names on hover, and accessible via the <strong>Chapters ▾</strong> menu. Clicking <strong>Skip Intro</strong> jumps cleanly to the next chapter (if within 12–210 s) or skips <code>+85 s</code>.</li>
+        <li><strong>Unified Resume Memory &amp; Recent History:</strong> Timestamps are saved across <strong>both Smart TV and Local Theater</strong> in <code>txcaster-preferences.json</code> (and cleared upon completion). Use the <strong><code>Resume HH:MM:SS</code></strong> button beside <code>Cast &amp; Play</code> or open <strong><code>Recent ▾</code></strong> to pick up right where you left off.</li>
+        <li><strong>Brief Outro Card:</strong> When a standalone movie (or the final episode) finishes naturally on Smart TV, TxCaster briefly displays a 1920×1080 Cinema Amber <em>"Thank you for watching"</em> card (~1.5 s) and sends <code>Stop</code> cleanly.</li>
+      </ul>
+    </section>
+
+    <section class="doc-section" id="subtitles">
+      <h2>Subtitles, Blu-ray PGS &amp; HDR10 → SDR Burn-in</h2>
+      <ul>
+        <li><strong>Auto Encoding &amp; MKV Extraction:</strong> External <code>.srt</code> files auto-detect encoding (Windows-1250, ISO-8859-2, UTF-8 → clean UTF-8). Embedded MKV/MP4 text tracks extract to UTF-8 on demand, and turning subtitles off strips embedded tracks via lossless <code>-sn</code> remux so TVs don't force them on.</li>
+        <li><strong>Blu-ray PGS / DVD Bitmap Burn-in:</strong> Two-Input Isolation prevents TrueHD/Atmos <code>sub2video</code> stalls and aligns captions cleanly on 2.39:1 widescreen movies.</li>
+        <li><strong>Automatic HDR10 → SDR Tone-Mapping on Burn-in:</strong> When burning subtitles into an HDR10/HLG video (<code>smpte2084</code> / <code>bt2020</code>), TxCaster automatically applies real-time slice-threaded <code>zscale</code> + <code>tonemap=hable</code> → <code>bt709</code> tone-mapping so burned-in 4K HDR movies keep vivid colors on TV (toggleable in Card 3).</li>
+        <li><strong>Subtitle Style Studio:</strong> Customize system or custom <code>.ttf</code>/<code>.otf</code> fonts, size, bold, color, Outline or Dark Cinema Box, and bottom margin — live in Local mode or via <strong>Apply &amp; Resume</strong> on Smart TV.</li>
+      </ul>
+    </section>
+
+    <section class="doc-section" id="shortcuts">
+      <h2>Local Player Keyboard &amp; Mouse Shortcuts</h2>
+      <table>
+        <thead><tr><th>Input / Shortcut</th><th>Action</th></tr></thead>
+        <tbody>
+          <tr><td><kbd>Space</kbd> / Left-Click Video</td><td>Play / Pause</td></tr>
+          <tr><td><kbd>F</kbd> / Double-Click Video</td><td>Toggle Fullscreen (<kbd>Esc</kbd> to exit / close popovers)</td></tr>
+          <tr><td>Right-Click Video</td><td>Full Context Menu (Tracks, Speaker Mix, Color &amp; HDR, Chapters, Skip Intro, Recent, Throw to TV)</td></tr>
+          <tr><td><kbd>←</kbd> / <kbd>→</kbd> (<kbd>Shift</kbd> + <kbd>←</kbd>/<kbd>→</kbd>)</td><td>Seek ±10 s (±30 s with Shift)</td></tr>
+          <tr><td><kbd>↑</kbd> / <kbd>↓</kbd> / Mouse Wheel</td><td>Volume ±5% (0–150%)</td></tr>
+          <tr><td><kbd>Ctrl</kbd> or <kbd>Shift</kbd> + Mouse Wheel</td><td>Seek ±5 s</td></tr>
+          <tr><td><kbd>,</kbd> / <kbd>.</kbd></td><td>Frame-step back / forward</td></tr>
+          <tr><td><kbd>[</kbd> / <kbd>]</kbd></td><td>Playback speed 0.5×–2.5×</td></tr>
+          <tr><td><kbd>M</kbd> / <kbd>N</kbd></td><td>Mute / Night Mode (<code>dynaudnorm</code>)</td></tr>
+          <tr><td><kbd>T</kbd> / <kbd>S</kbd></td><td>Always-on-Top Mini-Player / Lossless PNG Screenshot (with subtitles)</td></tr>
+          <tr><td><kbd>PgUp</kbd> / <kbd>PgDn</kbd></td><td>Previous / Next video in folder (natural sort)</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="doc-section" id="cli-storage">
+      <h2>CLI Flags, Portable Storage &amp; Diagnostics</h2>
+      <pre><code>txcaster [video_file] [--local] [--autoplay] [--theme &lt;name&gt;] [--lang en|cs|de] [--version]</code></pre>
+      <ul>
+        <li><strong>Portable Storage:</strong> Whenever launched from a writable folder, <code>txcaster-preferences.json</code>, <code>ffmpeg</code>/<code>ffprobe</code>, and <code>libmpv-2.dll</code> live directly beside the executable (zero Windows Registry writes; delete the folder for zero leftovers).</li>
+        <li><strong>Copyable Event Log:</strong> Click inside the collapsible Event Log to select lines with <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>Ctrl</kbd>+<kbd>A</kbd>, or use the <strong>Copy All</strong> / <strong>Clear</strong> buttons.</li>
+        <li><strong>Firewall / Discovery Tip:</strong> Ensure your Wi-Fi/LAN profile is set to <strong>Private</strong> on Windows so SSDP discovery and port <code>8200</code> incoming TV connections aren't blocked. If your router drops multicast, use <strong>Manual TV IP</strong> — TxCaster saves it permanently.</li>
+      </ul>
+    </section>
+  </main>
+</div>
+
+<script>
+(function(){
+  const root = document.documentElement;
+  const themeBtn = document.getElementById('themeBtn');
+  const saved = localStorage.getItem('txcaster-docs-theme');
+  if (saved === 'light' || saved === 'dark') root.setAttribute('data-theme', saved);
+  themeBtn.addEventListener('click', () => {
+    const next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    root.setAttribute('data-theme', next);
+    localStorage.setItem('txcaster-docs-theme', next);
+  });
+
+  const search = document.getElementById('docSearch');
+  const sections = Array.from(document.querySelectorAll('.doc-section'));
+  search.addEventListener('input', () => {
+    const q = search.value.trim().toLowerCase();
+    sections.forEach(sec => {
+      sec.classList.toggle('search-hidden', q.length > 0 && !sec.textContent.toLowerCase().includes(q));
+    });
+  });
+
+  const links = Array.from(document.querySelectorAll('.sidenav a'));
+  const obs = new IntersectionObserver(entries => {
+    entries.forEach(e => {
+      if (e.isIntersecting) {
+        links.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + e.target.id));
+      }
+    });
+  }, { rootMargin: '-20% 0px -70% 0px' });
+  sections.forEach(s => obs.observe(s));
+})();
+</script>
+</body>
+</html>

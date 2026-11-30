@@ -326,6 +326,206 @@ pub enum AudioMixMode {
     StereoFlat,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HdrToneMapping {
+    /// ITU-R BT.2390 EETF — cinema roll-off with clean golden-yellow highlights.
+    #[default]
+    Bt2390,
+    /// Mobius curve — preserves linear hue in bright desert/sunlit scenes.
+    Mobius,
+    /// Hable filmic curve — rich contrast and deep cinema blacks.
+    Hable,
+    /// ITU-R BT.2446a — punchy high-contrast dynamic roll-off (warmer highlights).
+    Bt2446a,
+    /// Reinhard — bright, airy highlight preservation.
+    Reinhard,
+    /// Clip — un-compressed midtone hues, hard clip above peak.
+    Clip,
+}
+
+impl HdrToneMapping {
+    pub const ALL: &'static [HdrToneMapping] = &[
+        HdrToneMapping::Bt2390,
+        HdrToneMapping::Mobius,
+        HdrToneMapping::Hable,
+        HdrToneMapping::Bt2446a,
+        HdrToneMapping::Reinhard,
+        HdrToneMapping::Clip,
+    ];
+
+    pub fn mpv_value(self) -> &'static str {
+        match self {
+            HdrToneMapping::Bt2390 => "bt.2390",
+            HdrToneMapping::Mobius => "mobius",
+            HdrToneMapping::Hable => "hable",
+            HdrToneMapping::Bt2446a => "bt.2446a",
+            HdrToneMapping::Reinhard => "reinhard",
+            HdrToneMapping::Clip => "clip",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HdrToneMapping::Bt2390 => "BT.2390 (Cinema)",
+            HdrToneMapping::Mobius => "Mobius (Hue-True)",
+            HdrToneMapping::Hable => "Hable (Filmic)",
+            HdrToneMapping::Bt2446a => "BT.2446a (Dynamic)",
+            HdrToneMapping::Reinhard => "Reinhard (Bright)",
+            HdrToneMapping::Clip => "Clip (Raw Hue)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TargetGamut {
+    #[default]
+    Auto,
+    IccAuto,
+    Srgb709,
+    DciP3,
+}
+
+impl TargetGamut {
+    pub const ALL: &'static [TargetGamut] = &[
+        TargetGamut::Auto,
+        TargetGamut::IccAuto,
+        TargetGamut::Srgb709,
+        TargetGamut::DciP3,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TargetGamut::Auto => "Auto",
+            TargetGamut::IccAuto => "OS ICC Profile",
+            TargetGamut::Srgb709 => "sRGB / Rec.709",
+            TargetGamut::DciP3 => "DCI-P3 (Wide)",
+        }
+    }
+}
+
+/// Real-time GPU HDR tone-mapping, monitor gamut, and picture equalizer controls for libmpv.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoColorSettings {
+    pub tone_mapping: HdrToneMapping,
+    pub hdr_compute_peak: bool,
+    /// `0` = Auto, or `100..=600` nits.
+    pub target_peak: u16,
+    /// `0.0..=1.0` highlight desaturation (higher = cleaner sunlit yellow/white, less orange clip).
+    pub desaturate: f32,
+    pub target_gamut: TargetGamut,
+    pub brightness: i32,
+    pub contrast: i32,
+    pub saturation: i32,
+    pub gamma: i32,
+    pub hue: i32,
+    pub sharpen: f32,
+    pub deband: bool,
+}
+
+impl Default for VideoColorSettings {
+    fn default() -> Self {
+        Self {
+            tone_mapping: HdrToneMapping::Bt2390,
+            hdr_compute_peak: true,
+            target_peak: 0,
+            desaturate: 0.75,
+            target_gamut: TargetGamut::Auto,
+            brightness: 0,
+            contrast: 0,
+            saturation: 0,
+            gamma: 0,
+            hue: 0,
+            sharpen: 0.0,
+            deband: false,
+        }
+    }
+}
+
+impl VideoColorSettings {
+    pub fn is_modified(&self) -> bool {
+        let d = Self::default();
+        self.tone_mapping != d.tone_mapping
+            || self.hdr_compute_peak != d.hdr_compute_peak
+            || self.target_peak != d.target_peak
+            || (self.desaturate - d.desaturate).abs() > 0.01
+            || self.target_gamut != d.target_gamut
+            || self.brightness != 0
+            || self.contrast != 0
+            || self.saturation != 0
+            || self.gamma != 0
+            || self.hue != 0
+            || self.sharpen > 0.01
+            || self.deband
+    }
+
+    pub fn preset_reference() -> Self {
+        Self::default()
+    }
+
+    /// Tames wide-gamut PC monitor orange overshoot so desert/sunlit HDR scenes match OLED TV gold/sand.
+    pub fn preset_oled_match() -> Self {
+        Self {
+            tone_mapping: HdrToneMapping::Mobius,
+            hdr_compute_peak: true,
+            target_peak: 250,
+            desaturate: 0.85,
+            target_gamut: TargetGamut::IccAuto,
+            brightness: 0,
+            contrast: 2,
+            saturation: -10,
+            gamma: 0,
+            hue: 3,
+            sharpen: 0.0,
+            deband: false,
+        }
+    }
+
+    /// Enables OS ICC monitor color management while keeping neutral picture sliders.
+    pub fn preset_wide_gamut_icc() -> Self {
+        Self {
+            target_gamut: TargetGamut::IccAuto,
+            ..Self::default()
+        }
+    }
+
+    /// Punchier HDR contrast & subtle clarity boost.
+    pub fn preset_vivid() -> Self {
+        Self {
+            tone_mapping: HdrToneMapping::Bt2446a,
+            hdr_compute_peak: true,
+            target_peak: 0,
+            desaturate: 0.50,
+            target_gamut: TargetGamut::Auto,
+            brightness: 0,
+            contrast: 8,
+            saturation: 10,
+            gamma: 0,
+            hue: 0,
+            sharpen: 0.25,
+            deband: false,
+        }
+    }
+
+    /// Softer highlights & debanding for dark-room late-night viewing.
+    pub fn preset_night_cinema() -> Self {
+        Self {
+            tone_mapping: HdrToneMapping::Bt2390,
+            hdr_compute_peak: true,
+            target_peak: 180,
+            desaturate: 0.80,
+            target_gamut: TargetGamut::Auto,
+            brightness: -6,
+            contrast: -4,
+            saturation: -4,
+            gamma: -6,
+            hue: 0,
+            sharpen: 0.0,
+            deband: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LocalPlaybackSnapshot {
     pub time_pos: f64,
@@ -824,7 +1024,8 @@ impl LocalMpvPlayer {
         shared.set_opt("video-sync", "display-resample");
         shared.set_opt("interpolation", "yes");
         shared.set_opt("tscale", "oversample");
-        shared.set_opt("tone-mapping", "bt.2446a");
+        shared.set_opt("tone-mapping", HdrToneMapping::Bt2390.mpv_value());
+        shared.set_opt("tone-mapping-desaturate", "0.75");
         shared.set_opt("hdr-compute-peak", "yes");
         shared.set_opt("keep-open", "yes");
         shared.set_opt("osc", "no");
@@ -1058,6 +1259,56 @@ impl LocalMpvPlayer {
         self.hwdec_enabled = enabled;
         self.shared
             .set_prop_str("hwdec", if enabled { "auto-safe" } else { "no" });
+    }
+
+    /// Applies real-time GPU HDR tone-mapping, monitor gamut/ICC management, and picture EQ filters
+    /// directly via libmpv OpenGL shaders (zero restart, zero CPU overhead).
+    pub fn apply_color_settings(&self, cfg: &VideoColorSettings) {
+        self.shared
+            .set_prop_str("tone-mapping", cfg.tone_mapping.mpv_value());
+        self.shared
+            .set_prop_bool("hdr-compute-peak", cfg.hdr_compute_peak);
+        if cfg.target_peak == 0 {
+            self.shared.set_prop_str("target-peak", "auto");
+        } else {
+            self.shared
+                .set_prop_str("target-peak", &cfg.target_peak.clamp(100, 600).to_string());
+        }
+        self.shared
+            .set_prop_f64("tone-mapping-desaturate", cfg.desaturate.clamp(0.0, 1.0) as f64);
+
+        match cfg.target_gamut {
+            TargetGamut::Auto => {
+                self.shared.set_prop_bool("icc-profile-auto", false);
+                self.shared.set_prop_str("target-prim", "auto");
+            }
+            TargetGamut::IccAuto => {
+                self.shared.set_prop_str("target-prim", "auto");
+                self.shared.set_prop_bool("icc-profile-auto", true);
+            }
+            TargetGamut::Srgb709 => {
+                self.shared.set_prop_bool("icc-profile-auto", false);
+                self.shared.set_prop_str("target-prim", "bt.709");
+            }
+            TargetGamut::DciP3 => {
+                self.shared.set_prop_bool("icc-profile-auto", false);
+                self.shared.set_prop_str("target-prim", "dci-p3");
+            }
+        }
+
+        self.shared
+            .set_prop_f64("brightness", cfg.brightness.clamp(-100, 100) as f64);
+        self.shared
+            .set_prop_f64("contrast", cfg.contrast.clamp(-100, 100) as f64);
+        self.shared
+            .set_prop_f64("saturation", cfg.saturation.clamp(-100, 100) as f64);
+        self.shared
+            .set_prop_f64("gamma", cfg.gamma.clamp(-100, 100) as f64);
+        self.shared
+            .set_prop_f64("hue", cfg.hue.clamp(-100, 100) as f64);
+        self.shared
+            .set_prop_f64("sharpen", cfg.sharpen.clamp(0.0, 1.5) as f64);
+        self.shared.set_prop_bool("deband", cfg.deband);
     }
 
     pub fn apply_subtitle_style(&self, style: &SubtitleStyle) {
@@ -1456,6 +1707,29 @@ mod tests {
     fn test_mpv_platform_hints() {
         assert!(!mpv_install_hint_for_os().is_empty());
         assert_eq!(can_auto_download_mpv(), cfg!(windows));
+    }
+
+    #[test]
+    fn test_video_color_settings_defaults_and_presets() {
+        let def = VideoColorSettings::default();
+        assert_eq!(def.tone_mapping, HdrToneMapping::Bt2390);
+        assert_eq!(def.tone_mapping.mpv_value(), "bt.2390");
+        assert!(!def.is_modified());
+
+        let oled = VideoColorSettings::preset_oled_match();
+        assert_eq!(oled.tone_mapping, HdrToneMapping::Mobius);
+        assert_eq!(oled.target_gamut, TargetGamut::IccAuto);
+        assert!(oled.is_modified());
+
+        let json = serde_json::to_string(&oled).unwrap();
+        let parsed: VideoColorSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, oled);
+
+        // Verify all tone-mapping options have valid mpv identifiers
+        for tm in HdrToneMapping::ALL {
+            assert!(!tm.mpv_value().is_empty());
+            assert!(!tm.label().is_empty());
+        }
     }
 
     #[test]

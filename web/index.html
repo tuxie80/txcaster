@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>TxCaster — Native Rust 4K Local Theater Player &amp; Smart TV Caster</title>
 <link rel="icon" type="image/png" href="favicon.png">
-<meta name="description" content="TxCaster v1.2.1 — fast, 100% free portable native Rust 4K local desktop video player (tear-free VSync, GPU libmpv) and DLNA/UPnP Smart TV caster with 1-click bidirectional handoff, instant TV reachability check, pause-safe streaming, 5.1→2.0 Dialogue+ downmix, GPU subtitle &amp; PGS burn-in, RAM read-ahead cache, and zero Registry footprint.">
+<meta name="description" content="TxCaster v1.3.0 — fast, 100% free portable native Rust 4K local desktop video player (tear-free VSync, Color &amp; HDR Studio, GPU libmpv) and DLNA/UPnP Smart TV caster with TV volume control, Auto-Next episode, MKV chapters, HDR→SDR burn-in tone-mapping, 5.1→2.0 Dialogue+ downmix, and zero Registry footprint.">
 <link rel="preload" href="fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
@@ -20,13 +20,14 @@
     <a class="brand" href="#top">
       <span class="brand-mark">Tx</span>
       <span class="brand-name">TxCaster</span>
-      <span class="brand-ver">v1.2.1</span>
+      <span class="brand-ver">v1.3.0</span>
     </a>
     <nav class="nav-links" id="navLinks">
       <a href="#basics">Basics</a>
       <a href="#screenshots">Two Modes</a>
       <a href="#features">Features</a>
       <a href="#install">Download</a>
+      <a href="docs/">Docs</a>
       <a href="https://github.com/tuxie80/txcaster" target="_blank" rel="noopener">GitHub ↗</a>
     </nav>
     <a class="nav-cta" href="https://tuxie.eu" target="_blank" rel="noopener">by Tuxie ↗</a>
@@ -46,8 +47,8 @@
           <strong>1-click timestamp handoff</strong>, <strong>5.1→2.0 Dialogue+ downmix</strong>, and <strong>GPU subtitle burn-in</strong>. Zero installer, zero Registry, zero cloud.
         </p>
         <div class="hero-actions reveal">
-          <a class="btn btn-primary" href="#install">Download v1.2.1</a>
-          <a class="btn btn-ghost" href="#screenshots">See Both Modes</a>
+          <a class="btn btn-primary" href="#install">Download v1.3.0</a>
+          <a class="btn btn-ghost" href="docs/">Documentation</a>
           <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster" target="_blank" rel="noopener">GitHub ↗</a>
         </div>
         <ul class="hero-platforms reveal" aria-label="Platforms">
@@ -92,8 +93,8 @@
     </dl>
 
     <figure class="hero-shot reveal" data-lightbox="img/txcaster-local-theater.jpg?v=120" tabindex="0">
-      <img src="img/txcaster-local-theater.jpg?v=120" width="860" height="835" alt="TxCaster v1.2.1 — Local Desktop Theater Player rendering 4K UHD 60fps video via NVDEC with floating Cinema Amber HUD, Throw to TV handoff, and fullscreen controls">
-      <figcaption>TxCaster v1.2.1 — Local Desktop Theater Player decoding 4K 60&nbsp;fps on GPU (<code>NVDEC</code>) with zero-copy OpenGL FBO rendering, auto-hiding Cinema Amber HUD, live subtitle styling, right-click menu, and 1-click <strong>Throw to TV</strong> handoff. Click to zoom.</figcaption>
+      <img src="img/txcaster-local-theater.jpg?v=120" width="860" height="835" alt="TxCaster v1.3.0 — Local Desktop Theater Player rendering 4K UHD 60fps video via NVDEC with floating Cinema Amber HUD, Color &amp; HDR Studio, Throw to TV handoff, and fullscreen controls">
+      <figcaption>TxCaster v1.3.0 — Local Desktop Theater Player decoding 4K 60&nbsp;fps on GPU (<code>NVDEC</code>) with zero-copy OpenGL FBO rendering, live <strong>Color &amp; HDR Studio</strong>, auto-hiding Cinema Amber HUD, chapter markers, and 1-click <strong>Throw to TV</strong> handoff. Click to zoom.</figcaption>
     </figure>
   </div>
 </section>
@@ -101,8 +102,8 @@
 <!-- ================= TICKER ================= -->
 <div class="ticker" aria-hidden="true">
   <div class="ticker-track">
-    <span>4K 60 fps Local Theater</span><span>Tear-Free Linux X11 / Wayland VSync</span><span>Throw to TV ↔ Pull to PC</span><span>5.1 → 2.0 Dialogue+ Downmix</span><span>Right-Click Context Menu</span><span>Samsung Tizen · LG webOS · Sony</span><span>NVENC · QSV · AMF · VideoToolbox</span><span>MKV &amp; Blu-ray PGS Subtitles</span><span>Custom TTF/OTF Subtitle Studio</span><span>16–256 MB RAM Cache</span><span>Zero Registry · Portable</span>
-    <span>4K 60 fps Local Theater</span><span>Tear-Free Linux X11 / Wayland VSync</span><span>Throw to TV ↔ Pull to PC</span><span>5.1 → 2.0 Dialogue+ Downmix</span><span>Right-Click Context Menu</span><span>Samsung Tizen · LG webOS · Sony</span><span>NVENC · QSV · AMF · VideoToolbox</span><span>MKV &amp; Blu-ray PGS Subtitles</span><span>Custom TTF/OTF Subtitle Studio</span><span>16–256 MB RAM Cache</span><span>Zero Registry · Portable</span>
+    <span>4K 60 fps Local Theater</span><span>Live Color &amp; HDR Studio</span><span>Smart TV Volume &amp; Mute</span><span>Auto-Next Episode &amp; Folder Queue</span><span>MKV Chapters &amp; Skip Intro</span><span>HDR10 → SDR Burn-in Tone-Map</span><span>Throw to TV ↔ Pull to PC</span><span>5.1 → 2.0 Dialogue+ Downmix</span><span>Samsung · LG · TCL · Sony</span><span>NVENC · QSV · AMF · VideoToolbox</span><span>Unified Resume &amp; Recent</span><span>Zero Registry · Portable</span>
+    <span>4K 60 fps Local Theater</span><span>Live Color &amp; HDR Studio</span><span>Smart TV Volume &amp; Mute</span><span>Auto-Next Episode &amp; Folder Queue</span><span>MKV Chapters &amp; Skip Intro</span><span>HDR10 → SDR Burn-in Tone-Map</span><span>Throw to TV ↔ Pull to PC</span><span>5.1 → 2.0 Dialogue+ Downmix</span><span>Samsung · LG · TCL · Sony</span><span>NVENC · QSV · AMF · VideoToolbox</span><span>Unified Resume &amp; Recent</span><span>Zero Registry · Portable</span>
   </div>
 </div>
 
@@ -174,15 +175,15 @@
 
       <div class="tab-pane shot-pane" role="tabpanel" id="shpane-tv" aria-labelledby="sh-tv">
         <figure class="shot-item" data-lightbox="img/txcaster-smart-tv.jpg?v=120" tabindex="0">
-          <img src="img/txcaster-smart-tv.jpg?v=120" width="860" height="835" alt="TxCaster v1.2.1 — Smart TV DLNA Caster mode">
-          <figcaption><strong>Smart TV / DLNA Caster Mode</strong><span>Saved Home TVs with instant Online/Offline check, multi-audio &amp; MKV/SRT/PGS selector, NVENC GPU burn-in, 64&nbsp;MB RAM cache, live bitrate HUD, and 1-click <strong>Pull to PC</strong>.</span></figcaption>
+          <img src="img/txcaster-smart-tv.jpg?v=120" width="860" height="835" alt="TxCaster v1.3.0 — Smart TV DLNA Caster mode">
+          <figcaption><strong>Smart TV / DLNA Caster Mode</strong><span>Saved Home TVs with Online/Offline check, TV volume &amp; mute, Auto-Next episode, MKV chapters &amp; Skip Intro, NVENC HDR→SDR burn-in, 64&nbsp;MB RAM cache, and 1-click <strong>Pull to PC</strong>.</span></figcaption>
         </figure>
       </div>
 
       <div class="tab-pane shot-pane" role="tabpanel" id="shpane-local" aria-labelledby="sh-local" hidden>
         <figure class="shot-item" data-lightbox="img/txcaster-local-theater.jpg?v=120" tabindex="0">
-          <img src="img/txcaster-local-theater.jpg?v=120" width="860" height="835" alt="TxCaster v1.2.1 — Local Desktop Theater Player mode">
-          <figcaption><strong>Local Desktop Theater Mode (4K 60&nbsp;fps NVDEC)</strong><span>Zero-copy OpenGL video surface, tear-free VSync, fullscreen auto-hiding HUD, right-click track/aspect/sync menu, and 1-click <strong>Throw to TV</strong>.</span></figcaption>
+          <img src="img/txcaster-local-theater.jpg?v=120" width="860" height="835" alt="TxCaster v1.3.0 — Local Desktop Theater Player mode">
+          <figcaption><strong>Local Desktop Theater Mode (4K 60&nbsp;fps NVDEC)</strong><span>Zero-copy OpenGL video surface, tear-free VSync, live Color &amp; HDR Studio, chapter markers, right-click menu, and 1-click <strong>Throw to TV</strong>.</span></figcaption>
         </figure>
       </div>
     </div>
@@ -197,26 +198,26 @@
 
     <div class="card-grid overview-grid reveal">
       <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></span><h3>Tear-Free 4K Local Engine</h3></div>
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></span><h3>Tear-Free 4K &amp; Color/HDR Studio</h3></div>
         <ul class="dots">
           <li>Dynamic <code>libmpv</code> v2 FBO blit with <code>NVDEC</code> / <code>D3D11VA</code> / <code>VAAPI</code> / <code>VideoToolbox</code></li>
-          <li>Linux X11 VBlank driver guard (<code>__GL_SYNC_TO_VBLANK=1</code>, <code>vblank_mode=3</code>) + Wayland atomic VSync</li>
-          <li><code>display-resample</code> + <code>oversample</code> frame pacing &amp; BT.2446a HDR→SDR tone-mapping</li>
+          <li>Live GPU HDR tone-mapping (<code>BT.2390</code>, <code>Mobius</code>, <code>Hable</code>, <code>BT.2446a</code>), <code>OS ICC</code> fix &amp; 5 presets</li>
+          <li>Real-time Brightness, Contrast, Saturation, Gamma, Hue, Sharpen &amp; Deband sliders</li>
         </ul>
       </article>
       <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><h3>Right-Click Menu &amp; Ergonomics</h3></div>
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span><h3>Series Binge, Chapters &amp; Resume</h3></div>
         <ul class="dots">
-          <li>Right-click video for Audio, Subtitles, Aspect (<code>16:9</code>/<code>21:9</code>/<code>4:3</code>), GPU hwdec, Deinterlace &amp; Speed</li>
-          <li>Mouse wheel volume (<code>±5%</code>), <code>Ctrl</code>/<code>Shift</code>+Wheel seek, <code>PgUp</code>/<code>PgDn</code> Prev/Next episode (natural sort)</li>
-          <li>Always-on-Top Mini-Player (<code>T</code>), PNG screenshots (<code>S</code>), auto-resume &amp; display sleep guard</li>
+          <li><strong>Auto-Next Episode</strong> &amp; season folder drag-and-drop (natural sort) on both TV &amp; Local</li>
+          <li><strong>MKV Chapter Ticks</strong> on scrubber, chapter jump menu &amp; 1-click <strong>Skip Intro</strong></li>
+          <li>Unified <strong>Resume Memory</strong> &amp; <strong>Recent Videos</strong> synced across Smart TV and PC</li>
         </ul>
       </article>
       <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></span><h3>5.1 → 2.0 Dialogue+ &amp; Night Mode</h3></div>
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></span><h3>5.1 → 2.0 Dialogue+ &amp; TV Volume</h3></div>
         <ul class="dots">
+          <li><strong>Smart TV Volume &amp; Mute</strong> right in the playback bar via UPnP <code>RenderingControl:1</code></li>
           <li>Clip-safe <code>aresample</code> downmix with <strong>+3&nbsp;dB Center boost</strong> &amp; preserved <code>.1</code> LFE bass</li>
-          <li>Smart TV <code>Stereo 2.0+</code> keeps 4K video untouched (<code>-c:v copy</code>) &amp; skips 2.0 sources</li>
           <li>Night Mode (<code>dynaudnorm</code>) composes live with <code>Stereo 2.0+</code> for late-night viewing</li>
         </ul>
       </article>
@@ -229,19 +230,19 @@
         </ul>
       </article>
       <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg></span><h3>4K Copy &amp; TV A/V Sync Guard</h3></div>
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg></span><h3>4K Copy, AVI/XviD &amp; Sync Guard</h3></div>
         <ul class="dots">
-          <li>Lists all embedded audio tracks (language, codec, channels, bitrate)</li>
           <li>4K HEVC/H.264 untouched (<code>-c:v copy</code>) + auto A/V sync remux for <code>HEV1</code>/non-faststart MP4s</li>
+          <li>Auto <code>-fflags +genpts</code> &amp; GPU H.264 transcode for legacy <code>.avi</code> (XviD/DivX/WMV) files</li>
           <li>Live <strong>DTS / TrueHD / Opus / FLAC</strong> → <strong>AC3 5.1 / AAC / Stereo 2.0+</strong></li>
         </ul>
       </article>
       <article class="card overview-card">
-        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg></span><h3>GPU-Accelerated Burn-in</h3></div>
+        <div class="card-head"><span class="ico-box"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg></span><h3>GPU Burn-in &amp; HDR Tone-Map</h3></div>
         <ul class="dots">
           <li>Auto-probes <strong>NVIDIA NVENC</strong>, <strong>Intel QSV</strong>, <strong>AMD AMF</strong> &amp; <strong>Apple VideoToolbox</strong></li>
-          <li>Windows D3D11VA hardware decode for fast 4K burn-in &amp; PGS overlay</li>
-          <li>Automatic CPU <code>libx264</code> fallback (1080p downscale for smooth playback)</li>
+          <li>Auto <strong>HDR10 → Rec.709 SDR</strong> tone-mapping (<code>zscale</code> + <code>tonemap=hable</code>) during burn-in</li>
+          <li>Automatic CPU <code>libx264</code> fallback (1080p downscale for smooth real-time playback)</li>
         </ul>
       </article>
       <article class="card overview-card">
@@ -275,30 +276,30 @@
 <!-- ================= DOWNLOAD ================= -->
 <section class="section section-alt" id="install">
   <div class="section-inner">
-    <p class="kicker reveal">Download · v1.2.1</p>
+    <p class="kicker reveal">Download · v1.3.0</p>
     <h2 class="reveal">Standalone binaries for <span class="acc">Windows, macOS &amp; Linux.</span></h2>
     <div class="install-grid">
       <div class="card install-card reveal">
         <h3>Windows (x64)</h3>
         <div style="display:flex;gap:0.55rem;flex-wrap:wrap">
-          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-windows-x86_64.exe" target="_blank" rel="noopener">Download .exe ↗</a>
-          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-windows-x86_64.zip" target="_blank" rel="noopener">Portable .zip</a>
+          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.3.0/txcaster-v1.3.0-windows-x86_64.exe" target="_blank" rel="noopener">Download .exe ↗</a>
+          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.3.0/txcaster-v1.3.0-windows-x86_64.zip" target="_blank" rel="noopener">Portable .zip</a>
         </div>
         <p>100% portable standalone binary (zero Registry, zero installer) · 1-click FFmpeg &amp; <code>libmpv-2.dll</code> setup.</p>
       </div>
       <div class="card install-card reveal">
         <h3>macOS (Apple Silicon &amp; Intel)</h3>
         <div style="display:flex;gap:0.55rem;flex-wrap:wrap">
-          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-macos-arm64.tar.gz" target="_blank" rel="noopener">Apple Silicon ↗</a>
-          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-macos-x86_64.tar.gz" target="_blank" rel="noopener">Intel x64</a>
+          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.3.0/txcaster-v1.3.0-macos-arm64.tar.gz" target="_blank" rel="noopener">Apple Silicon ↗</a>
+          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.3.0/txcaster-v1.3.0-macos-x86_64.tar.gz" target="_blank" rel="noopener">Intel x64</a>
         </div>
         <p>Native Rust binary · VideoToolbox GPU burn-in · <code>brew install mpv</code> for local 4K theater.</p>
       </div>
       <div class="card install-card reveal">
         <h3>Linux (x86_64)</h3>
         <div style="display:flex;gap:0.55rem;flex-wrap:wrap">
-          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/txcaster-v1.2.1-linux-x86_64.tar.gz" target="_blank" rel="noopener">Download .tar.gz ↗</a>
-          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.2.1/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS</a>
+          <a class="btn btn-primary" href="https://github.com/tuxie80/txcaster/releases/download/v1.3.0/txcaster-v1.3.0-linux-x86_64.tar.gz" target="_blank" rel="noopener">Download .tar.gz ↗</a>
+          <a class="btn btn-ghost" href="https://github.com/tuxie80/txcaster/releases/download/v1.3.0/SHA256SUMS.txt" target="_blank" rel="noopener">SHA256SUMS</a>
         </div>
         <p>X11 &amp; Wayland tear-free binary · install <code>libmpv2</code> / <code>mpv-libs</code> for local 4K theater.</p>
       </div>
@@ -310,12 +311,12 @@
 <footer class="footer">
   <div class="footer-inner">
     <div>
-      <p class="footer-brand">TxCaster <span>v1.2.1</span></p>
+      <p class="footer-brand">TxCaster <span>v1.3.0</span></p>
       <p class="footer-note">100% free, open-source native Rust 4K Local Theater Player &amp; Smart TV Caster · Made with <strong>Gemini 4 Neon</strong>.<br>Sibling of <a href="https://tuxie.eu/txplayer" target="_blank" rel="noopener">TxPlayer</a> &amp; <a href="https://tuxie.eu/txui" target="_blank" rel="noopener">TxUI</a> by <a href="https://tuxie.eu" target="_blank" rel="noopener">Tuxie</a>.</p>
     </div>
     <div class="footer-meta">
       <p>MIT License · Rust Edition 2024 · eframe / egui 0.37</p>
-      <p><a href="https://github.com/tuxie80/txcaster" target="_blank" rel="noopener">github.com/tuxie80/txcaster ↗</a> · <a href="https://github.com/tuxie80/txcaster/releases/latest" target="_blank" rel="noopener">Releases ↗</a></p>
+      <p><a href="docs/">Documentation</a> · <a href="https://github.com/tuxie80/txcaster" target="_blank" rel="noopener">github.com/tuxie80/txcaster ↗</a> · <a href="https://github.com/tuxie80/txcaster/releases/latest" target="_blank" rel="noopener">Releases ↗</a></p>
       <p>Prague, Czechia</p>
     </div>
   </div>

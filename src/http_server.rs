@@ -53,6 +53,7 @@ struct ServerState {
     active_streams: Mutex<Vec<(u64, TcpStream)>>,
     active_caches: Mutex<Vec<ActiveCacheEntry>>,
     next_conn_id: AtomicU64,
+    stream_epoch: AtomicU64,
     active_buffer: RwLock<Option<Arc<BufferTracker>>>,
     running: AtomicBool,
     bytes_sent_media: AtomicU64,
@@ -122,6 +123,9 @@ impl ServerState {
     /// Immediately aborts all active streaming connections, wakes/frees RAM read-ahead buffers,
     /// and reaps any FFmpeg child processes so Stop/Cast/Exit never stall waiting on socket timeouts.
     fn abort_active_streams(&self) {
+        // Kill FFmpeg first so GPU NVENC slots are freed immediately and Windows ffmpeg.exe
+        // does not emit false pipe-broken muxer errors while caches/sockets are torn down.
+        self.kill_all_ffmpeg();
         if let Ok(mut caches) = self.active_caches.lock() {
             for entry in caches.drain(..) {
                 entry.cache.close_and_drain(&entry.tracker);
@@ -132,7 +136,6 @@ impl ServerState {
                 let _ = sock.shutdown(Shutdown::Both);
             }
         }
-        self.kill_all_ffmpeg();
         self.clear_active_buffer();
     }
 
@@ -145,6 +148,18 @@ impl ServerState {
             .ok()
             .and_then(|g| g.as_ref().map(|s| s.token == token))
             .unwrap_or(false)
+    }
+
+    fn is_stream_current(&self, token: &str, expected_epoch: Option<u64>) -> bool {
+        if !self.is_session_active(token) {
+            return false;
+        }
+        if let Some(ep) = expected_epoch
+            && self.stream_epoch.load(Ordering::Acquire) != ep
+        {
+            return false;
+        }
+        true
     }
 
     fn clear_active_buffer(&self) {
@@ -213,6 +228,7 @@ impl DLNAHTTPServer {
             active_streams: Mutex::new(Vec::new()),
             active_caches: Mutex::new(Vec::new()),
             next_conn_id: AtomicU64::new(1),
+            stream_epoch: AtomicU64::new(0),
             active_buffer: RwLock::new(None),
             running: AtomicBool::new(true),
             bytes_sent_media: AtomicU64::new(0),
@@ -250,6 +266,7 @@ impl DLNAHTTPServer {
     }
 
     pub fn set_session(&self, session: StreamSession) {
+        self.state.stream_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.state.session.write() {
             *guard = Some(session);
         }
@@ -280,6 +297,7 @@ impl DLNAHTTPServer {
     }
 
     pub fn kill_all_ffmpeg(&self) {
+        self.state.stream_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.state.session.write() {
             *guard = None;
         }
@@ -294,20 +312,17 @@ impl DLNAHTTPServer {
             .unwrap_or(0)
     }
 
-    pub fn get_video_url(&self, lan_ip: &str, start_sec: f64) -> Option<String> {
+    /// Returns a clean, query-string-free video URL ending in `.mkv`/`.ts`/`.mp4` so Smart TVs
+    /// (TCL, Samsung, LG, Hisense) always detect the container cleanly even when seeking.
+    pub fn get_video_url(&self, lan_ip: &str) -> Option<String> {
         let guard = self.state.session.read().ok()?;
         let sess = guard.as_ref()?;
-        let base = format!(
+        Some(format!(
             "http://{lan_ip}:{}/video/{}{}",
             self.state.port,
             sess.token,
             sess.url_extension()
-        );
-        if start_sec > 0.5 {
-            Some(format!("{base}?start={start_sec:.1}"))
-        } else {
-            Some(base)
-        }
+        ))
     }
 
     pub fn get_subtitle_url(&self, lan_ip: &str) -> Option<String> {
@@ -420,12 +435,12 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     }
 
     if path == format!("/video/{}{}", session.token, session.url_extension()) {
-        let mut start_sec = 0.0f64;
+        let mut start_sec = session.start_sec.max(0.0);
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=')
                 && k == "start"
             {
-                start_sec = v.parse::<f64>().unwrap_or(0.0).max(0.0);
+                start_sec = v.parse::<f64>().unwrap_or(start_sec).max(0.0);
             }
         }
 
@@ -546,8 +561,9 @@ fn write_all_cancellable(
     data: &[u8],
     state: &Arc<ServerState>,
     session_token: &str,
+    expected_epoch: Option<u64>,
     count_media: bool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let mut offset = 0usize;
     while offset < data.len() {
         match stream.write(&data[offset..]) {
@@ -560,7 +576,7 @@ fn write_all_cancellable(
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if !state.is_session_active(session_token) {
+                if !state.is_stream_current(session_token, expected_epoch) {
                     return Err("session cancelled".to_string());
                 }
                 thread::sleep(Duration::from_millis(25));
@@ -568,7 +584,7 @@ fn write_all_cancellable(
             Err(e) => return Err(format!("{e}")),
         }
     }
-    Ok(())
+    Ok(offset)
 }
 
 /// Gracefully finishes the write half of a TCP stream with FIN instead of RST so Smart TVs
@@ -682,6 +698,7 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
     stream: &mut TcpStream,
     state: &Arc<ServerState>,
     session_token: &str,
+    expected_epoch: Option<u64>,
     cache_mb: u32,
     max_bytes: Option<u64>,
     kill_pid_on_finish: Option<(u32, Arc<AtomicBool>)>,
@@ -732,17 +749,24 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
     let _ = stream.set_nonblocking(true);
 
     let mut write_err: Option<String> = None;
+    let mut bytes_written_conn: u64 = 0;
     while let Some(chunk) = cache.pop(&tracker) {
         if chunk.is_empty() {
             continue;
         }
         let res = if chunked {
             let hdr = format!("{:x}\r\n", chunk.len());
-            write_all_cancellable(stream, hdr.as_bytes(), state, session_token, false)
-                .and_then(|()| write_all_cancellable(stream, &chunk, state, session_token, true))
-                .and_then(|()| write_all_cancellable(stream, b"\r\n", state, session_token, false))
+            write_all_cancellable(stream, hdr.as_bytes(), state, session_token, expected_epoch, false)
+                .and_then(|_| write_all_cancellable(stream, &chunk, state, session_token, expected_epoch, true))
+                .and_then(|n| {
+                    bytes_written_conn += n as u64;
+                    write_all_cancellable(stream, b"\r\n", state, session_token, expected_epoch, false)
+                })
         } else {
-            write_all_cancellable(stream, &chunk, state, session_token, true)
+            write_all_cancellable(stream, &chunk, state, session_token, expected_epoch, true)
+                .inspect(|&n| {
+                    bytes_written_conn += n as u64;
+                })
         };
         if let Err(e) = res {
             write_err = Some(e);
@@ -761,8 +785,9 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
     let _ = producer.join();
 
     if let Some(err) = write_err {
-        if state.is_session_active(session_token) {
-            let mb = state.bytes_sent_media.load(Ordering::Relaxed) as f64 / 1_048_576.0;
+        // Only log genuine mid-stream disconnects (skip 0-byte TV probe sockets & superseded connections)
+        if state.is_stream_current(session_token, expected_epoch) && bytes_written_conn > 0 {
+            let mb = bytes_written_conn as f64 / 1_048_576.0;
             (state.log_cb)(format!("HTTP stream closed by TV ({err}) after {mb:.1} MB"));
         }
         let _ = stream.flush();
@@ -770,7 +795,7 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
         // On clean End-of-Stream, write HTTP/1.1 chunked terminator (0\r\n\r\n) and clean TCP FIN
         // so Samsung Tizen & other Smart TVs end playback gracefully without a false network error.
         if chunked {
-            let _ = write_all_cancellable(stream, b"0\r\n\r\n", state, session_token, false);
+            let _ = write_all_cancellable(stream, b"0\r\n\r\n", state, session_token, expected_epoch, false);
         }
         graceful_tcp_eof(stream);
     }
@@ -848,7 +873,7 @@ fn serve_direct_file(
             match file.read(&mut buf[..to_read]) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if write_all_cancellable(stream, &buf[..n], state, &session.token, true).is_err() {
+                    if write_all_cancellable(stream, &buf[..n], state, &session.token, None, true).is_err() {
                         break;
                     }
                     remaining -= n as u64;
@@ -865,6 +890,7 @@ fn serve_direct_file(
         stream,
         state,
         &session.token,
+        None,
         session.stream_cache_mb,
         Some(content_len),
         None,
@@ -901,6 +927,12 @@ fn serve_ffmpeg_stream(
         return;
     };
 
+    // Ensure at most ONE FFmpeg transcode runs at a time: Smart TVs (TCL/Samsung/Android TV)
+    // frequently open a quick probe GET and then immediately open a second playback GET for the
+    // same session token. Reaping the stale probe FFmpeg first prevents GPU NVENC session exhaustion.
+    let my_epoch = state.stream_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    state.abort_active_streams();
+
     let args = session.build_ffmpeg_args(start_sec);
     (state.log_cb)(format!(
         "FFmpeg stream (start={}): {} {}",
@@ -935,10 +967,13 @@ fn serve_ffmpeg_stream(
     if let Some(stderr) = child.stderr.take() {
         let log_cb = Arc::clone(&state.log_cb);
         let stop_flag = Arc::clone(&intentional_stop);
+        let st_err = Arc::clone(state);
         thread::spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok).take(20) {
-                if stop_flag.load(Ordering::Relaxed) {
+                if stop_flag.load(Ordering::Relaxed)
+                    || st_err.stream_epoch.load(Ordering::Acquire) != my_epoch
+                {
                     break;
                 }
                 let trimmed = line.trim();
@@ -960,6 +995,7 @@ fn serve_ffmpeg_stream(
         stream,
         state,
         &session.token,
+        Some(my_epoch),
         session.stream_cache_mb,
         None,
         Some((pid, intentional_stop)),
@@ -1019,6 +1055,7 @@ mod tests {
                 video_codec: "h264".to_string(),
                 video_codec_tag: String::new(),
                 mp4_moov_at_end: false,
+                is_hdr: false,
                 width: 1920,
                 height: 1080,
                 video_bitrate_bps: 8_000_000,
@@ -1028,21 +1065,29 @@ mod tests {
                 file_size: 1024,
                 audio_tracks: Vec::new(),
                 embedded_subtitles: Vec::new(),
+                chapters: Vec::new(),
             },
             subtitle: None,
             embedded_bitmap_sub: None,
             burn_in: false,
+            hdr_tonemap_burn_in: true,
             subtitle_style: SubtitleStyle::default(),
             hw_accel: HwAccel::Cpu,
             selected_audio_index: 0,
             force_ffmpeg: false,
             server_side_seek: false,
+            start_sec: 125.0,
             audio_target: AudioTarget::Ac3,
             container_format: ContainerFormat::Matroska,
             stream_cache_mb: 16,
             ffmpeg_bin: None,
             temp_dir: PathBuf::from("."),
         });
+
+        // Clean query-string-free video URL even when seeking (`start_sec > 0.5`)
+        let url = server.get_video_url("192.168.0.10").unwrap();
+        assert!(url.ends_with("/video/pause-test-1.mkv"), "unexpected url: {url}");
+        assert!(!url.contains('?'), "DLNA URL must not contain query strings: {url}");
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1064,7 +1109,7 @@ mod tests {
         let _ = SockRef::from(&writer).set_send_buffer_size(16 * 1024);
         writer.set_nonblocking(true).unwrap();
 
-        let res = write_all_cancellable(&mut writer, &payload, &server.state, &token, true);
+        let res = write_all_cancellable(&mut writer, &payload, &server.state, &token, None, true);
         assert!(res.is_ok(), "write_all_cancellable failed under pause backpressure: {res:?}");
         graceful_tcp_eof(&mut writer);
 

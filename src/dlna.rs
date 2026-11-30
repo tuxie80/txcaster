@@ -631,6 +631,7 @@ pub struct DLNAController {
 
 impl DLNAController {
     const SERVICE_TYPE: &'static str = "urn:schemas-upnp-org:service:AVTransport:1";
+    const RENDERING_SERVICE_TYPE: &'static str = "urn:schemas-upnp-org:service:RenderingControl:1";
 
     pub fn new(device: TVDevice) -> Self {
         Self {
@@ -643,16 +644,46 @@ impl DLNAController {
     }
 
     fn soap_call(&self, action: &str, body_inner: &str) -> Result<String, String> {
-        self.soap_call_with_client(&self.client, action, body_inner, 1)
+        self.soap_call_service(
+            &self.client,
+            &self.device.av_transport_url,
+            Self::SERVICE_TYPE,
+            action,
+            body_inner,
+            1,
+        )
     }
 
     fn soap_call_poll(&self, action: &str, body_inner: &str) -> Result<String, String> {
-        self.soap_call_with_client(&self.poll_client, action, body_inner, 0)
+        self.soap_call_service(
+            &self.poll_client,
+            &self.device.av_transport_url,
+            Self::SERVICE_TYPE,
+            action,
+            body_inner,
+            0,
+        )
     }
 
-    fn soap_call_with_client(
+    fn soap_call_rendering(&self, action: &str, body_inner: &str) -> Result<String, String> {
+        let Some(rc_url) = self.device.rendering_control_url.as_deref().filter(|s| !s.is_empty()) else {
+            return Err("TV does not expose UPnP RenderingControl".to_string());
+        };
+        self.soap_call_service(
+            &self.poll_client,
+            rc_url,
+            Self::RENDERING_SERVICE_TYPE,
+            action,
+            body_inner,
+            0,
+        )
+    }
+
+    fn soap_call_service(
         &self,
         client: &Client,
+        endpoint_url: &str,
+        service_type: &str,
         action: &str,
         body_inner: &str,
         retries: u32,
@@ -662,10 +693,9 @@ impl DLNAController {
              <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
              s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
              <s:Body>\
-             <u:{action} xmlns:u=\"{svc}\">{body_inner}</u:{action}>\
+             <u:{action} xmlns:u=\"{service_type}\">{body_inner}</u:{action}>\
              </s:Body>\
-             </s:Envelope>",
-            svc = Self::SERVICE_TYPE
+             </s:Envelope>"
         );
 
         let mut last_err = String::new();
@@ -674,9 +704,9 @@ impl DLNAController {
                 thread::sleep(Duration::from_millis(350));
             }
             match client
-                .post(&self.device.av_transport_url)
+                .post(endpoint_url)
                 .header("Content-Type", "text/xml; charset=\"utf-8\"")
-                .header("SOAPACTION", format!("\"{}#{action}\"", Self::SERVICE_TYPE))
+                .header("SOAPACTION", format!("\"{service_type}#{action}\""))
                 .header("Connection", "close")
                 .body(envelope.clone())
                 .send()
@@ -692,8 +722,7 @@ impl DLNAController {
                 }
                 Err(e) => {
                     last_err = format!(
-                        "UPnP SOAP {action} connection error ({}): {}",
-                        self.device.av_transport_url,
+                        "UPnP SOAP {action} connection error ({endpoint_url}): {}",
                         format_reqwest_error(&e)
                     );
                 }
@@ -812,6 +841,73 @@ impl DLNAController {
         }
         Ok("UNKNOWN".to_string())
     }
+
+    pub fn has_rendering_control(&self) -> bool {
+        self.device
+            .rendering_control_url
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn get_volume(&self) -> Result<u8, String> {
+        let xml = self.soap_call_rendering(
+            "GetVolume",
+            "<InstanceID>0</InstanceID><Channel>Master</Channel>",
+        )?;
+        parse_rendering_volume_xml(&xml).ok_or_else(|| "Missing CurrentVolume in SOAP response".to_string())
+    }
+
+    pub fn set_volume(&self, volume: u8) -> Result<(), String> {
+        let v = volume.min(100);
+        let inner = format!(
+            "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{v}</DesiredVolume>"
+        );
+        self.soap_call_rendering("SetVolume", &inner).map(|_| ())
+    }
+
+    pub fn get_mute(&self) -> Result<bool, String> {
+        let xml = self.soap_call_rendering(
+            "GetMute",
+            "<InstanceID>0</InstanceID><Channel>Master</Channel>",
+        )?;
+        parse_rendering_mute_xml(&xml).ok_or_else(|| "Missing CurrentMute in SOAP response".to_string())
+    }
+
+    pub fn set_mute(&self, muted: bool) -> Result<(), String> {
+        let flag = if muted { 1 } else { 0 };
+        let inner = format!(
+            "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>{flag}</DesiredMute>"
+        );
+        self.soap_call_rendering("SetMute", &inner).map(|_| ())
+    }
+}
+
+fn parse_rendering_volume_xml(xml: &str) -> Option<u8> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    for node in doc.descendants() {
+        if node.is_element()
+            && node.tag_name().name() == "CurrentVolume"
+            && let Some(t) = node.text()
+            && let Ok(v) = t.trim().parse::<u16>()
+        {
+            return Some(v.min(100) as u8);
+        }
+    }
+    None
+}
+
+fn parse_rendering_mute_xml(xml: &str) -> Option<bool> {
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    for node in doc.descendants() {
+        if node.is_element()
+            && node.tag_name().name() == "CurrentMute"
+            && let Some(t) = node.text()
+        {
+            let s = t.trim();
+            return Some(s == "1" || s.eq_ignore_ascii_case("true"));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -855,6 +951,18 @@ mod tests {
         let dev = parse_device_description_xml(sample, "http://192.168.0.50:9197/dmr", "").unwrap();
         assert!(dev.is_samsung);
         assert_eq!(dev.av_transport_url, "http://192.168.0.50:9197/upnp/control/AVTransport1");
+    }
+
+    #[test]
+    fn test_parse_rendering_control_volume_and_mute() {
+        let vol_xml = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetVolumeResponse xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1"><CurrentVolume>37</CurrentVolume></u:GetVolumeResponse></s:Body></s:Envelope>"#;
+        assert_eq!(parse_rendering_volume_xml(vol_xml), Some(37));
+
+        let mute_on = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetMuteResponse xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1"><CurrentMute>1</CurrentMute></u:GetMuteResponse></s:Body></s:Envelope>"#;
+        assert_eq!(parse_rendering_mute_xml(mute_on), Some(true));
+
+        let mute_off = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetMuteResponse xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1"><CurrentMute>0</CurrentMute></u:GetMuteResponse></s:Body></s:Envelope>"#;
+        assert_eq!(parse_rendering_mute_xml(mute_off), Some(false));
     }
 
     #[test]
