@@ -16,6 +16,7 @@ use crate::ffmpeg::{
     DIALOGUE_DOWNMIX_AF, SubtitleBgStyle, SubtitleStyle, clean_abs_path, detect_os_and_arch,
     get_ffmpeg_install_dir, get_ffmpeg_user_fallback_dir,
 };
+use crate::upscale::{GpuCapabilities, GpuTier, LocalUpscaleSettings, UpscalePreset, stage_mpv_shaders};
 use serde::{Deserialize, Serialize};
 
 // =============================================================================
@@ -538,6 +539,8 @@ pub struct LocalPlaybackSnapshot {
     pub video_bitrate: f64,
     pub audio_bitrate: f64,
     pub primaries: String,
+    pub video_width: i64,
+    pub video_height: i64,
     pub audio_src_channels: i64,
     pub audio_out_channels: i64,
     pub volume: f64,
@@ -987,6 +990,8 @@ pub struct LocalMpvPlayer {
     pub aspect_override: String,
     pub deinterlace: bool,
     pub hwdec_enabled: bool,
+    pub active_upscale_shaders: usize,
+    pub upscale_auto_skipped_4k: bool,
     pub snapshot: LocalPlaybackSnapshot,
 }
 
@@ -1059,6 +1064,8 @@ impl LocalMpvPlayer {
             aspect_override: "-1".to_string(),
             deinterlace: false,
             hwdec_enabled: true,
+            active_upscale_shaders: 0,
+            upscale_auto_skipped_4k: false,
             snapshot: LocalPlaybackSnapshot {
                 volume: 100.0,
                 ..Default::default()
@@ -1311,6 +1318,110 @@ impl LocalMpvPlayer {
         self.shared.set_prop_bool("deband", cfg.deband);
     }
 
+    /// Applies real-time GPU neural/analytical upscaling (`glsl-shaders`, EWA Lanczos, sigmoid,
+    /// deband, auto-deinterlace) directly via `libmpv` OpenGL shaders — zero playback restart!
+    ///
+    /// When `ab_bypass` is true (user holding/toggling `U` for A/B comparison), all enhancement
+    /// shaders are temporarily bypassed to raw bilinear scaling so the improvement can be verified live.
+    pub fn apply_upscale_settings(
+        &mut self,
+        cfg: &LocalUpscaleSettings,
+        color: &VideoColorSettings,
+        caps: &GpuCapabilities,
+        temp_dir: &Path,
+        ab_bypass: bool,
+        src_w: u32,
+        src_h: u32,
+    ) {
+        let effective_w = if src_w > 0 {
+            src_w
+        } else {
+            self.snapshot.video_width.max(0) as u32
+        };
+        let effective_h = if src_h > 0 {
+            src_h
+        } else {
+            self.snapshot.video_height.max(0) as u32
+        };
+        let is_native_4k = effective_w >= 3760 || effective_h >= 2080;
+        let auto_skip = cfg.smart_auto_skip_4k && is_native_4k && cfg.preset != UpscalePreset::Off;
+        self.upscale_auto_skipped_4k = auto_skip && !ab_bypass;
+
+        // Always clear existing shader chain cleanly via `change-list` (safe with Windows paths)
+        self.shared.command(&["change-list", "glsl-shaders", "clr", ""]);
+        self.active_upscale_shaders = 0;
+
+        if ab_bypass {
+            self.shared.set_prop_str("scale", "bilinear");
+            self.shared.set_prop_str("cscale", "bilinear");
+            self.shared.set_prop_str("dscale", "bilinear");
+            self.shared.set_prop_bool("sigmoid-upscaling", false);
+            self.shared.set_prop_bool("correct-downscaling", false);
+            self.shared.set_prop_bool("deband", false);
+            self.shared.set_prop_f64("sharpen", 0.0);
+            return;
+        }
+
+        if cfg.preset == UpscalePreset::Off || auto_skip {
+            self.shared.set_prop_str("scale", "spline36");
+            self.shared.set_prop_str("cscale", "spline36");
+            self.shared.set_prop_str("dscale", "mitchell");
+            self.shared.set_prop_bool("sigmoid-upscaling", false);
+            self.shared.set_prop_bool("correct-downscaling", true);
+            self.shared.set_prop_bool("deband", color.deband);
+            self.shared
+                .set_prop_f64("sharpen", color.sharpen.clamp(0.0, 1.5) as f64);
+            if !self.deinterlace {
+                self.shared.set_prop_str("deinterlace", "no");
+            }
+            return;
+        }
+
+        // High-precision analytical base (also serves as post-scaler after 2x neural shaders)
+        self.shared.set_prop_str("scale", "ewa_lanczossharp");
+        self.shared.set_prop_str(
+            "cscale",
+            if caps.tier == GpuTier::Low {
+                "spline36"
+            } else {
+                "ewa_lanczos"
+            },
+        );
+        self.shared.set_prop_str("dscale", "mitchell");
+        self.shared.set_prop_bool("correct-downscaling", true);
+        self.shared.set_prop_bool("linear-downscaling", true);
+        self.shared.set_prop_bool("sigmoid-upscaling", true);
+
+        // Stage & append curated neural GLSL shaders (`FSRCNNX` / `ArtCNN` / `KrigBilateral`)
+        let shaders = stage_mpv_shaders(temp_dir, cfg, caps);
+        for shader_path in &shaders {
+            let p_str = shader_path.to_string_lossy().into_owned();
+            if self
+                .shared
+                .command(&["change-list", "glsl-shaders", "append", &p_str])
+            {
+                self.active_upscale_shaders += 1;
+            }
+        }
+
+        // Cinema-grade debanding + combined perceptual sharpen
+        let want_deband = cfg.deband || color.deband;
+        self.shared.set_prop_bool("deband", want_deband);
+        if want_deband {
+            self.shared.set_prop_str("deband-iterations", "2");
+            self.shared.set_prop_str("deband-threshold", "35");
+            self.shared.set_prop_str("deband-range", "20");
+            self.shared.set_prop_str("deband-grain", "6");
+        }
+        let total_sharpen = (color.sharpen + cfg.sharpen).clamp(0.0, 1.5) as f64;
+        self.shared.set_prop_f64("sharpen", total_sharpen);
+
+        if !self.deinterlace {
+            self.shared
+                .set_prop_str("deinterlace", if cfg.auto_deinterlace { "auto" } else { "no" });
+        }
+    }
+
     pub fn apply_subtitle_style(&self, style: &SubtitleStyle) {
         if let Some(parent) = style.custom_font_path.as_ref().and_then(|p| p.parent()) {
             self.shared.set_prop_str("sub-fonts-dir", &parent.to_string_lossy());
@@ -1380,6 +1491,14 @@ impl LocalMpvPlayer {
             .shared
             .get_prop_string("video-params/primaries")
             .unwrap_or_default();
+        self.snapshot.video_width = self
+            .shared
+            .get_prop_i64("video-params/w")
+            .unwrap_or(self.snapshot.video_width);
+        self.snapshot.video_height = self
+            .shared
+            .get_prop_i64("video-params/h")
+            .unwrap_or(self.snapshot.video_height);
         self.snapshot.audio_src_channels = self
             .shared
             .get_prop_i64("audio-params/channel-count")

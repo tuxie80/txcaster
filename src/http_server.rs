@@ -50,7 +50,7 @@ struct ActiveCacheEntry {
 struct ServerState {
     session: RwLock<Option<StreamSession>>,
     active_procs: Mutex<Vec<Child>>,
-    active_streams: Mutex<Vec<(u64, TcpStream)>>,
+    active_streams: Mutex<Vec<(u64, String, TcpStream)>>,
     active_caches: Mutex<Vec<ActiveCacheEntry>>,
     next_conn_id: AtomicU64,
     stream_epoch: AtomicU64,
@@ -91,19 +91,26 @@ impl ServerState {
         }
     }
 
-    fn register_stream(&self, stream: &TcpStream) -> Option<u64> {
+    fn register_stream(&self, stream: &TcpStream, token: &str) -> Option<u64> {
         let cloned = stream.try_clone().ok()?;
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut list) = self.active_streams.lock() {
-            list.push((id, cloned));
+            list.push((id, token.to_string(), cloned));
         }
         Some(id)
     }
 
     fn unregister_stream(&self, id: u64) {
         if let Ok(mut list) = self.active_streams.lock() {
-            list.retain(|(cid, _)| *cid != id);
+            list.retain(|(cid, _, _)| *cid != id);
         }
+    }
+
+    fn active_stream_count_for_token(&self, token: &str) -> usize {
+        self.active_streams
+            .lock()
+            .map(|list| list.iter().filter(|(_, tok, _)| tok == token).count())
+            .unwrap_or(0)
     }
 
     fn register_cache(&self, cache: Arc<ByteRamCache>, tracker: Arc<BufferTracker>) -> u64 {
@@ -132,8 +139,10 @@ impl ServerState {
             }
         }
         if let Ok(mut streams) = self.active_streams.lock() {
-            for (_, sock) in streams.drain(..) {
-                let _ = sock.shutdown(Shutdown::Both);
+            for (_, _, sock) in streams.drain(..) {
+                // Send clean TCP FIN (Shutdown::Write) instead of Shutdown::Both to avoid
+                // triggering Winsock TCP RST packets if the TV is still draining its socket.
+                let _ = sock.shutdown(Shutdown::Write);
             }
         }
         self.clear_active_buffer();
@@ -250,7 +259,7 @@ impl DLNAHTTPServer {
                             thread::spawn(move || handle_connection(stream, st));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(30));
+                            thread::sleep(Duration::from_millis(15));
                         }
                         Err(_) => break,
                     }
@@ -312,19 +321,47 @@ impl DLNAHTTPServer {
             .unwrap_or(0)
     }
 
+    /// Waits up to `max_wait` for the TV to close its active HTTP streaming socket(s) after
+    /// receiving UPnP `Stop`, polling every 20 ms and exiting immediately if `is_cancelled()` fires.
+    pub fn wait_for_streams_to_close(&self, max_wait: Duration, is_cancelled: impl Fn() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        while self.active_stream_count() > 0 && start.elapsed() < max_wait {
+            if is_cancelled() {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.active_stream_count() == 0
+    }
+
+    /// Computes a clean, query-string-free video URL for `session` without mutating server state,
+    /// allowing `cast_to_tv` to keep the previous stream alive until the TV acknowledges UPnP `Stop`.
+    pub fn video_url_for(&self, lan_ip: &str, session: &StreamSession) -> String {
+        format!(
+            "http://{lan_ip}:{}/video/{}{}",
+            self.state.port,
+            session.token,
+            session.url_extension()
+        )
+    }
+
+    pub fn subtitle_url_for(&self, lan_ip: &str, session: &StreamSession) -> Option<String> {
+        if !session.send_external_subtitles() {
+            return None;
+        }
+        Some(format!("http://{lan_ip}:{}/subtitles/{}.srt", self.state.port, session.token))
+    }
+
     /// Returns a clean, query-string-free video URL ending in `.mkv`/`.ts`/`.mp4` so Smart TVs
     /// (TCL, Samsung, LG, Hisense) always detect the container cleanly even when seeking.
+    #[allow(dead_code)]
     pub fn get_video_url(&self, lan_ip: &str) -> Option<String> {
         let guard = self.state.session.read().ok()?;
         let sess = guard.as_ref()?;
-        Some(format!(
-            "http://{lan_ip}:{}/video/{}{}",
-            self.state.port,
-            sess.token,
-            sess.url_extension()
-        ))
+        Some(self.video_url_for(lan_ip, sess))
     }
 
+    #[allow(dead_code)]
     pub fn get_subtitle_url(&self, lan_ip: &str) -> Option<String> {
         self.state.subtitle_url(lan_ip)
     }
@@ -445,7 +482,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
         }
 
         if session.use_ffmpeg() || start_sec > 0.5 {
-            serve_ffmpeg_stream(&mut stream, &state, &session, &lan_ip, start_sec, send_body);
+            serve_ffmpeg_stream(
+                &mut stream,
+                &state,
+                &session,
+                &lan_ip,
+                start_sec,
+                headers.get("range"),
+                send_body,
+            );
         } else {
             serve_direct_file(&mut stream, &state, &session, &lan_ip, headers.get("range"), send_body);
         }
@@ -551,6 +596,26 @@ pub(crate) fn parse_byte_range(range_hdr: &str, total: u64) -> Option<(u64, u64)
         return None;
     }
     Some((start, end))
+}
+
+/// Returns `true` when an HTTP `Range` header asks for a non-zero byte offset (e.g. `bytes=1048576-`)
+/// or a tail suffix range (`bytes=-65536`), which cannot be served by a live chunked FFmpeg pipe.
+/// Normal `bytes=0-` or `bytes=0-65535` requests return `false`.
+pub(crate) fn is_nonzero_byte_range(range_hdr: &str) -> bool {
+    let Some(spec) = range_hdr.trim().strip_prefix("bytes=") else {
+        return false;
+    };
+    let Some(first) = spec.split(',').next().map(str::trim) else {
+        return false;
+    };
+    let Some((s_str, e_str)) = first.split_once('-') else {
+        return false;
+    };
+    if s_str.is_empty() {
+        // Suffix range (bytes=-N) always targets EOF, never byte 0
+        return e_str.parse::<u64>().is_ok_and(|n| n > 0);
+    }
+    s_str.parse::<u64>().is_ok_and(|start| start > 0)
 }
 
 /// Writes an entire buffer to a non-blocking TCP socket without ever using `SO_SNDTIMEO`:
@@ -703,6 +768,7 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
     max_bytes: Option<u64>,
     kill_pid_on_finish: Option<(u32, Arc<AtomicBool>)>,
     chunked: bool,
+    mut deferred_header: Option<String>,
 ) {
     let clamped_mb = cache_mb.clamp(16, 256) as u64;
     let cap_bytes = (clamped_mb * 1024 * 1024) as usize;
@@ -714,7 +780,7 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
 
     let _stream_guard = StreamGuard {
         state: Arc::clone(state),
-        id: state.register_stream(stream),
+        id: state.register_stream(stream, session_token),
     };
     let cache = Arc::new(ByteRamCache::new(cap_bytes));
     let cache_id = state.register_cache(Arc::clone(&cache), Arc::clone(&tracker));
@@ -750,9 +816,21 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
 
     let mut write_err: Option<String> = None;
     let mut bytes_written_conn: u64 = 0;
+    let mut headers_sent = deferred_header.is_none();
     while let Some(chunk) = cache.pop(&tracker) {
         if chunk.is_empty() {
             continue;
+        }
+        if let Some(hdr) = deferred_header.take() {
+            if !state.is_stream_current(session_token, expected_epoch) {
+                write_err = Some("session cancelled".to_string());
+                break;
+            }
+            if let Err(e) = write_all_cancellable(stream, hdr.as_bytes(), state, session_token, expected_epoch, false) {
+                write_err = Some(e);
+                break;
+            }
+            headers_sent = true;
         }
         let res = if chunked {
             let hdr = format!("{:x}\r\n", chunk.len());
@@ -791,7 +869,14 @@ fn stream_through_ram_cache<R: Read + Send + 'static>(
             (state.log_cb)(format!("HTTP stream closed by TV ({err}) after {mb:.1} MB"));
         }
         let _ = stream.flush();
-    } else {
+    } else if state.is_stream_current(session_token, expected_epoch) {
+        if !headers_sent {
+            // FFmpeg exited before producing any media bytes (e.g. seek past EOF or startup error):
+            // return a clean HTTP 503 instead of an empty broken 200 OK chunked body.
+            let _ = stream.set_nonblocking(false);
+            let _ = write_simple_error(stream, "503 Service Unavailable", "Stream produced no data");
+            return;
+        }
         // On clean End-of-Stream, write HTTP/1.1 chunked terminator (0\r\n\r\n) and clean TCP FIN
         // so Samsung Tizen & other Smart TVs end playback gracefully without a false network error.
         if chunked {
@@ -895,6 +980,7 @@ fn serve_direct_file(
         Some(content_len),
         None,
         false,
+        None,
     );
 }
 
@@ -904,6 +990,7 @@ fn serve_ffmpeg_stream(
     session: &StreamSession,
     lan_ip: &str,
     start_sec: f64,
+    range_header: Option<&String>,
     send_body: bool,
 ) {
     let dlna_hdrs = dlna_video_headers(state, session, lan_ip);
@@ -916,14 +1003,27 @@ fn serve_ffmpeg_stream(
          Connection: close\r\n\r\n",
         session.mime_type()
     );
-    if stream.write_all(header.as_bytes()).is_err() || !send_body {
+    if !send_body {
+        let _ = stream.write_all(header.as_bytes());
         let _ = stream.flush();
         return;
     }
-    let _ = stream.flush();
+
+    // Protect an active live playback stream from secondary non-zero byte Range probes (e.g. a
+    // TV demuxer attempting to inspect MKV tail Cues while playback is already streaming).
+    if let Some(rh) = range_header
+        && is_nonzero_byte_range(rh)
+        && state.active_stream_count_for_token(&session.token) > 0
+    {
+        let resp = "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
 
     let Some(ff_bin) = &session.ffmpeg_bin else {
         (state.log_cb)("FFmpeg error: binary not available.".to_string());
+        let _ = write_simple_error(stream, "503 Service Unavailable", "FFmpeg not available");
         return;
     };
 
@@ -932,6 +1032,13 @@ fn serve_ffmpeg_stream(
     // same session token. Reaping the stale probe FFmpeg first prevents GPU NVENC session exhaustion.
     let my_epoch = state.stream_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     state.abort_active_streams();
+
+    #[cfg(windows)]
+    if session.use_hw_vsr_pipeline()
+        && try_serve_hw_vsr_stream(stream, state, session, ff_bin, start_sec, my_epoch, &header)
+    {
+        return;
+    }
 
     let args = session.build_ffmpeg_args(start_sec);
     (state.log_cb)(format!(
@@ -952,6 +1059,7 @@ fn serve_ffmpeg_stream(
         Ok(c) => c,
         Err(e) => {
             (state.log_cb)(format!("Failed to launch FFmpeg: {e}"));
+            let _ = write_simple_error(stream, "503 Service Unavailable", "Failed to launch FFmpeg");
             return;
         }
     };
@@ -959,6 +1067,7 @@ fn serve_ffmpeg_stream(
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
+        let _ = write_simple_error(stream, "503 Service Unavailable", "FFmpeg stdout unavailable");
         return;
     };
 
@@ -990,6 +1099,8 @@ fn serve_ffmpeg_stream(
         pid,
     };
 
+    // Defer sending HTTP 200 OK until FFmpeg emits its first media bytes so seeking into the middle
+    // of large 4K movies never triggers a post-200-OK body-read stall or 0-byte broken response.
     stream_through_ram_cache(
         stdout,
         stream,
@@ -1000,12 +1111,245 @@ fn serve_ffmpeg_stream(
         None,
         Some((pid, intentional_stop)),
         true,
+        Some(header),
     );
+}
+
+/// 3-stage Native Windows Direct3D 11 Hardware VSR (NVIDIA RTX VSR / Intel VSR) live pipeline:
+///   Stage 1: Decoder FFmpeg -> packed NV12 frames
+///   Stage 2: Native Rust `D3D11VsrProcessor` (`VideoProcessorBlt` on RTX Tensor Cores)
+///   Stage 3: Encoder FFmpeg (`hevc_nvenc` / `h264_nvenc` + optional 4K subtitles + original audio)
+/// Returns `true` if handled, or `false` to fall back seamlessly to single-process FFmpeg.
+#[cfg(windows)]
+fn try_serve_hw_vsr_stream(
+    stream: &mut TcpStream,
+    state: &Arc<ServerState>,
+    session: &StreamSession,
+    ff_bin: &std::path::Path,
+    start_sec: f64,
+    my_epoch: u64,
+    http_header: &str,
+) -> bool {
+    let Some((dst_w, dst_h)) = session.active_tv_upscale_dims() else {
+        return false;
+    };
+    let src_w = (session.media.width & !1).max(320);
+    let src_h = (session.media.height & !1).max(240);
+    let fps = session.effective_fps();
+
+    // Construct D3D11VsrProcessor strictly inside its dedicated worker thread (thread-confined COM)
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<
+        Result<(crate::rtx_vsr::HardwareVsrMode, crate::rtx_vsr::VsrOutputFormat), String>,
+    >(1);
+    let (io_tx, io_rx) = std::sync::mpsc::sync_channel::<
+        Option<(std::process::ChildStdout, std::process::ChildStdin)>,
+    >(1);
+
+    let in_frame_bytes = (src_w as usize) * (src_h as usize) * 3 / 2;
+    let intentional_stop = Arc::new(AtomicBool::new(false));
+    let vsr_stop = Arc::clone(&intentional_stop);
+    let vsr_state = Arc::clone(state);
+    let vsr_log = Arc::clone(&state.log_cb);
+
+    let vsr_thread = thread::spawn(move || {
+        let mut vsr = match crate::rtx_vsr::D3D11VsrProcessor::new(src_w, src_h, dst_w, dst_h, fps) {
+            Ok(p) => {
+                let _ = init_tx.send(Ok((p.mode, p.out_fmt)));
+                p
+            }
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        };
+
+        let Ok(Some((mut dec_out, mut enc_in))) = io_rx.recv() else {
+            return;
+        };
+
+        let out_frame_bytes = vsr.out_fmt.frame_bytes(dst_w, dst_h);
+        let mut in_buf = vec![0u8; in_frame_bytes];
+        let mut out_buf = vec![0u8; out_frame_bytes];
+        let mut frames = 0u64;
+        let t_start = std::time::Instant::now();
+        let mut logged_speed = false;
+
+        while !vsr_stop.load(Ordering::Relaxed)
+            && vsr_state.stream_epoch.load(Ordering::Acquire) == my_epoch
+        {
+            if dec_out.read_exact(&mut in_buf).is_err() {
+                break;
+            }
+            if let Err(e) = vsr.process_frame(&in_buf, &mut out_buf) {
+                vsr_log(format!("Hardware VSR frame error: {e}"));
+                break;
+            }
+            if enc_in.write_all(&out_buf).is_err() {
+                break;
+            }
+            frames += 1;
+            if !logged_speed && frames == 24 {
+                logged_speed = true;
+                let elapsed = t_start.elapsed().as_secs_f64().max(0.01);
+                let live_fps = frames as f64 / elapsed;
+                vsr_log(format!(
+                    "{} active: {live_fps:.1} fps ({:.1}× real-time) · Tip: set Quality 4 in NVIDIA App for max crispness",
+                    vsr.mode.label(),
+                    live_fps / fps.max(1.0)
+                ));
+            }
+        }
+        drop(enc_in);
+    });
+
+    let (vsr_mode, out_fmt) = match init_rx.recv() {
+        Ok(Ok(info)) => info,
+        Ok(Err(e)) => {
+            (state.log_cb)(format!(
+                "Hardware VSR init unavailable ({e}), falling back to standard FFmpeg upscaler."
+            ));
+            let _ = vsr_thread.join();
+            return false;
+        }
+        Err(_) => {
+            let _ = vsr_thread.join();
+            return false;
+        }
+    };
+
+    let out_pix_fmt = out_fmt.ffmpeg_pix_fmt();
+    let dec_args = session.build_vsr_decoder_args(start_sec, src_w, src_h, fps);
+    let enc_args = session.build_vsr_encoder_args(start_sec, dst_w, dst_h, fps, out_pix_fmt);
+
+    (state.log_cb)(format!(
+        "{} live pipeline ({src_w}x{src_h} -> {dst_w}x{dst_h} @ {fps:.2} fps · {out_pix_fmt} -> {})",
+        vsr_mode.label(),
+        if session.use_hevc_for_upscale() { "HEVC" } else { "H.264" }
+    ));
+
+    let mut dec_cmd = Command::new(ff_bin);
+    dec_cmd
+        .args(&dec_args)
+        .current_dir(&session.temp_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut dec_cmd);
+    let mut dec_child = match dec_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = io_tx.send(None);
+            let _ = vsr_thread.join();
+            (state.log_cb)(format!("Failed to launch VSR decoder FFmpeg: {e}"));
+            return false;
+        }
+    };
+
+    let mut enc_cmd = Command::new(ff_bin);
+    enc_cmd
+        .args(&enc_args)
+        .current_dir(&session.temp_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut enc_cmd);
+    let mut enc_child = match enc_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = dec_child.kill();
+            let _ = dec_child.wait();
+            let _ = io_tx.send(None);
+            let _ = vsr_thread.join();
+            (state.log_cb)(format!("Failed to launch VSR encoder FFmpeg: {e}"));
+            return false;
+        }
+    };
+
+    let (Some(dec_out), Some(enc_in), Some(enc_out)) = (
+        dec_child.stdout.take(),
+        enc_child.stdin.take(),
+        enc_child.stdout.take(),
+    ) else {
+        let _ = dec_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.kill();
+        let _ = enc_child.wait();
+        let _ = io_tx.send(None);
+        let _ = vsr_thread.join();
+        return false;
+    };
+
+    for (tag, err_opt) in [
+        ("VSR-Dec", dec_child.stderr.take()),
+        ("VSR-Enc", enc_child.stderr.take()),
+    ] {
+        if let Some(stderr) = err_opt {
+            let log_cb = Arc::clone(&state.log_cb);
+            let stop_flag = Arc::clone(&intentional_stop);
+            let st_err = Arc::clone(state);
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok).take(20) {
+                    if stop_flag.load(Ordering::Relaxed)
+                        || st_err.stream_epoch.load(Ordering::Acquire) != my_epoch
+                    {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        log_cb(format!("{tag}: {trimmed}"));
+                    }
+                }
+            });
+        }
+    }
+
+    let dec_pid = state.register_proc(dec_child);
+    let enc_pid = state.register_proc(enc_child);
+    let _dec_guard = ProcGuard {
+        state: Arc::clone(state),
+        pid: dec_pid,
+    };
+    let _enc_guard = ProcGuard {
+        state: Arc::clone(state),
+        pid: enc_pid,
+    };
+
+    let _ = io_tx.send(Some((dec_out, enc_in)));
+
+    stream_through_ram_cache(
+        enc_out,
+        stream,
+        state,
+        &session.token,
+        Some(my_epoch),
+        session.stream_cache_mb,
+        None,
+        Some((enc_pid, Arc::clone(&intentional_stop))),
+        true,
+        Some(http_header.to_string()),
+    );
+
+    intentional_stop.store(true, Ordering::Relaxed);
+    state.terminate_proc(dec_pid);
+    state.terminate_proc(enc_pid);
+    let _ = vsr_thread.join();
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_nonzero_byte_range() {
+        assert!(!is_nonzero_byte_range("bytes=0-"));
+        assert!(!is_nonzero_byte_range("bytes=0-65535"));
+        assert!(is_nonzero_byte_range("bytes=1-"));
+        assert!(is_nonzero_byte_range("bytes=1048576-2097151"));
+        assert!(is_nonzero_byte_range("bytes=-65536"));
+        assert!(!is_nonzero_byte_range("bytes=-0"));
+        assert!(!is_nonzero_byte_range("invalid"));
+    }
 
     #[test]
     fn test_parse_byte_range() {
@@ -1058,6 +1402,7 @@ mod tests {
                 is_hdr: false,
                 width: 1920,
                 height: 1080,
+                fps: 24.0,
                 video_bitrate_bps: 8_000_000,
                 audio_codec: "ac3".to_string(),
                 audio_channels: 2,
@@ -1073,6 +1418,8 @@ mod tests {
             hdr_tonemap_burn_in: true,
             subtitle_style: SubtitleStyle::default(),
             hw_accel: HwAccel::Cpu,
+            gpu_caps: crate::upscale::GpuCapabilities::default(),
+            tv_upscale: crate::upscale::TvUpscaleSettings::default(),
             selected_audio_index: 0,
             force_ffmpeg: false,
             server_side_seek: false,

@@ -1,0 +1,18 @@
+Curated Open-Source GLSL Neural Upscaling & Sharpening Shaders bundled with TxCaster
+====================================================================================
+
+1. FSRCNNX (FSRCNNX_x2_8-0-4-1.glsl, FSRCNNX_x2_16-0-4-1.glsl)
+   Upstream: https://github.com/igv/FSRCNN-TensorFlow
+   License:  LGPL-3.0-or-later (Copyright (C) 2017-2021 igv)
+
+2. ArtCNN (ArtCNN_C4F16.glsl, ArtCNN_C4F32.glsl, ArtCNN_C4F32_DN.glsl, ArtCNN_C4F32_DS.glsl)
+   Upstream: https://github.com/Artoriuz/ArtCNN
+   License:  MIT License (Copyright (c) 2024 Joao Chrisostomo, Kacper Michajlow)
+
+3. KrigBilateral (KrigBilateral.glsl)
+   Upstream: https://gist.github.com/igv/a015fc885d5c22e6891820ad89555637
+   License:  LGPL-3.0-or-later (by Shiandow)
+
+4. Adaptive Sharpen (adaptive-sharpen.glsl)
+   Upstream: https://gist.github.com/igv/8a77e4eb8276753b54bb94c1c50c317e
+   License:  BSD-2-Clause (Copyright (c) 2015-2021 bacondither)

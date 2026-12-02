@@ -9,6 +9,7 @@ use crate::ffmpeg::{AudioTarget, ContainerFormat, SubtitleStyle};
 use crate::i18n::Lang;
 use crate::mpv_player::{AudioMixMode, VideoColorSettings};
 use crate::theme::ThemeId;
+use crate::upscale::{LocalUpscaleSettings, TvUpscaleSettings};
 
 pub const PORTABLE_PREFS_FILE: &str = "txcaster-preferences.json";
 
@@ -35,6 +36,8 @@ pub struct Preferences {
     pub local_audio_mix: AudioMixMode,
     pub local_night_mode: bool,
     pub local_color: VideoColorSettings,
+    pub local_upscale: LocalUpscaleSettings,
+    pub tv_upscale: TvUpscaleSettings,
     pub resume_positions: HashMap<String, f64>,
     pub recent_files: Vec<String>,
 }
@@ -62,6 +65,8 @@ impl Default for Preferences {
             local_audio_mix: AudioMixMode::Auto,
             local_night_mode: false,
             local_color: VideoColorSettings::default(),
+            local_upscale: LocalUpscaleSettings::default(),
+            tv_upscale: TvUpscaleSettings::default(),
             resume_positions: HashMap::new(),
             recent_files: Vec::new(),
         }

@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 <img src="assets/AppIcon.png" alt="TxCaster Icon" width="96" height="96" />
 
@@ -7,7 +7,7 @@
 **Native Rust 4K Local Desktop Theater Player &amp; Smart TV (DLNA / UPnP) Video Caster.**  
 Drop any video, play tear-free in 4K HDR on your monitor, or cast to any Smart TV — with 1-click bidirectional handoff at the exact timestamp.
 
-[![Version](https://img.shields.io/badge/version-1.3.0-f59e0b)](https://github.com/tuxie80/txcaster/releases/latest) [![License](https://img.shields.io/badge/license-MIT-b45309)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Languages](https://img.shields.io/badge/UI-EN%20%C2%B7%20CS%20%C2%B7%20DE-d97706)](#interface--footprint)
+[![Version](https://img.shields.io/badge/version-1.4.0-f59e0b)](https://github.com/tuxie80/txcaster/releases/latest) [![License](https://img.shields.io/badge/license-MIT-b45309)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Languages](https://img.shields.io/badge/UI-EN%20%C2%B7%20CS%20%C2%B7%20DE-d97706)](#interface--footprint)
 
 **[Website (tuxie.eu/txcaster)](https://tuxie.eu/txcaster)** · **[Documentation](https://tuxie.eu/txcaster/docs/)** · **[GitHub Releases](https://github.com/tuxie80/txcaster/releases/latest)** · **[Sibling: TxPlayer](https://github.com/tuxie80/txplayer)**
 
@@ -119,14 +119,14 @@ Drop any video, play tear-free in 4K HDR on your monitor, or cast to any Smart T
 
 ## Download
 
-Grab standalone portable binaries from **[GitHub Releases (`v1.3.0`)](https://github.com/tuxie80/txcaster/releases/latest)**:
+Grab standalone portable binaries from **[GitHub Releases (`v1.4.0`)](https://github.com/tuxie80/txcaster/releases/latest)**:
 
 | Platform | Binary | Notes |
 | :--- | :--- | :--- |
-| **Windows (x64)** | [`txcaster-v1.3.0-windows-x86_64.exe`](https://github.com/tuxie80/txcaster/releases/download/v1.3.0/txcaster-v1.3.0-windows-x86_64.exe) · [`.zip`](https://github.com/tuxie80/txcaster/releases/download/v1.3.0/txcaster-v1.3.0-windows-x86_64.zip) | Standalone `.exe`; 1-click portable FFmpeg & `libmpv-2.dll` setup |
-| **macOS (Apple Silicon)** | [`txcaster-v1.3.0-macos-arm64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.3.0/txcaster-v1.3.0-macos-arm64.tar.gz) | Native `arm64`, VideoToolbox GPU burn-in; `brew install mpv` for local player |
-| **macOS (Intel)** | [`txcaster-v1.3.0-macos-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.3.0/txcaster-v1.3.0-macos-x86_64.tar.gz) | Native `x86_64`; `brew install mpv` for local player |
-| **Linux (x86_64)** | [`txcaster-v1.3.0-linux-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.3.0/txcaster-v1.3.0-linux-x86_64.tar.gz) | Native ELF (X11/Wayland); `libmpv2` / `mpv-libs` for local player |
+| **Windows (x64)** | [`txcaster-v1.4.0-windows-x86_64.exe`](https://github.com/tuxie80/txcaster/releases/download/v1.4.0/txcaster-v1.4.0-windows-x86_64.exe) · [`.zip`](https://github.com/tuxie80/txcaster/releases/download/v1.4.0/txcaster-v1.4.0-windows-x86_64.zip) | Standalone `.exe`; 1-click portable FFmpeg & `libmpv-2.dll` setup |
+| **macOS (Apple Silicon)** | [`txcaster-v1.4.0-macos-arm64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.4.0/txcaster-v1.4.0-macos-arm64.tar.gz) | Native `arm64`, VideoToolbox GPU burn-in; `brew install mpv` for local player |
+| **macOS (Intel)** | [`txcaster-v1.4.0-macos-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.4.0/txcaster-v1.4.0-macos-x86_64.tar.gz) | Native `x86_64`; `brew install mpv` for local player |
+| **Linux (x86_64)** | [`txcaster-v1.4.0-linux-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.4.0/txcaster-v1.4.0-linux-x86_64.tar.gz) | Native ELF (X11/Wayland); `libmpv2` / `mpv-libs` for local player |
 
 ---
 

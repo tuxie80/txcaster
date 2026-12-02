@@ -9,8 +9,10 @@ mod icons;
 mod mpv_player;
 mod net_utils;
 mod prefs;
+mod rtx_vsr;
 mod subtitles;
 mod theme;
+mod upscale;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,8 +75,8 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("TxCaster v{APP_VERSION}"))
-        .with_inner_size([860.0, 835.0])
-        .with_min_inner_size([720.0, 640.0])
+        .with_inner_size([1020.0, 900.0])
+        .with_min_inner_size([840.0, 680.0])
         .with_drag_and_drop(true)
         .with_app_id("eu.tuxie.txcaster");
 

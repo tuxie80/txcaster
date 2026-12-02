@@ -15,6 +15,10 @@ use uuid::Uuid;
 use crate::APP_VERSION;
 use crate::net_utils::format_hms;
 use crate::subtitles::PreparedSubtitle;
+use crate::upscale::{
+    GpuCapabilities, TvUpscaleBackend, TvUpscaleQuality, TvUpscaleSettings,
+    compute_tv_upscale_dims, stage_tv_libplacebo_shader,
+};
 
 /// Fast slice-threaded HDR10/HLG -> Rec.709 SDR tone-mapping chain used during Smart TV
 /// Subtitle Burn-in so 4K HDR movies keep rich contrast & colors instead of washing out to grey.
@@ -362,6 +366,7 @@ pub struct MediaInfo {
     pub is_hdr: bool,
     pub width: u32,
     pub height: u32,
+    pub fps: f64,
     pub video_bitrate_bps: u64,
     pub audio_codec: String,
     pub audio_channels: u32,
@@ -576,6 +581,8 @@ pub struct StreamSession {
     pub hdr_tonemap_burn_in: bool,
     pub subtitle_style: SubtitleStyle,
     pub hw_accel: HwAccel,
+    pub gpu_caps: GpuCapabilities,
+    pub tv_upscale: TvUpscaleSettings,
     pub selected_audio_index: usize,
     pub force_ffmpeg: bool,
     /// Set when resuming a Direct Play file from `start_sec > 0.5` via server-side FFmpeg `-ss`:
@@ -622,11 +629,43 @@ impl StreamSession {
             .unwrap_or(self.media.audio_bitrate_bps)
     }
 
+    pub fn active_tv_upscale_dims(&self) -> Option<(u32, u32)> {
+        compute_tv_upscale_dims(self.media.width, self.media.height, self.tv_upscale.target)
+    }
+
+    pub fn use_hevc_for_upscale(&self) -> bool {
+        self.active_tv_upscale_dims().is_some()
+            && self.tv_upscale.prefer_hevc
+            && self.gpu_caps.hevc_encoder().is_some()
+    }
+
+    /// True when Windows native Direct3D 11 Hardware VSR (NVIDIA RTX VSR / Intel VSR) should
+    /// run as the real-time 3-stage streaming pipeline (Decoder -> D3D11 Tensor VSR -> Encoder).
+    pub fn use_hw_vsr_pipeline(&self) -> bool {
+        cfg!(windows)
+            && self.active_tv_upscale_dims().is_some()
+            && self.embedded_bitmap_sub.is_none()
+            && self.media.width >= 320
+            && self.media.height >= 240
+            && self.gpu_caps.best_tv_backend(self.tv_upscale.quality) == TvUpscaleBackend::HardwareVsr
+    }
+
+    pub fn effective_fps(&self) -> f64 {
+        if self.media.fps >= 10.0 && self.media.fps <= 120.0 {
+            self.media.fps
+        } else {
+            25.0
+        }
+    }
+
     pub fn use_ffmpeg(&self) -> bool {
         if self.embedded_bitmap_sub.is_some() {
             return true;
         }
         if self.burn_in && self.subtitle.is_some() {
+            return true;
+        }
+        if self.active_tv_upscale_dims().is_some() {
             return true;
         }
         if self.force_ffmpeg
@@ -883,6 +922,506 @@ impl StreamSession {
         }
     }
 
+    /// High-quality GPU encoder settings for upscaled 1080p/4K Smart TV streams:
+    /// prefers hardware HEVC (`hevc_nvenc` / `hevc_qsv` / `hevc_amf` / `hevc_videotoolbox`) when
+    /// enabled and supported so reconstructed neural detail is not crushed by low-bitrate H.264.
+    fn push_upscale_video_encode_args(&self, args: &mut Vec<String>) {
+        if self.use_hevc_for_upscale() {
+            match self.hw_accel {
+                HwAccel::NvencCuda => {
+                    args.extend([
+                        "-c:v".to_string(),
+                        "hevc_nvenc".to_string(),
+                        "-profile:v".to_string(),
+                        "main".to_string(),
+                        "-tier".to_string(),
+                        "high".to_string(),
+                        "-g".to_string(),
+                        "48".to_string(),
+                        "-bf".to_string(),
+                        "0".to_string(),
+                        "-preset".to_string(),
+                        "p4".to_string(),
+                        "-rc".to_string(),
+                        "vbr".to_string(),
+                        "-cq".to_string(),
+                        "19".to_string(),
+                        "-maxrate".to_string(),
+                        "35M".to_string(),
+                        "-bufsize".to_string(),
+                        "70M".to_string(),
+                        "-pix_fmt".to_string(),
+                        "nv12".to_string(),
+                    ]);
+                    return;
+                }
+                HwAccel::Qsv => {
+                    args.extend([
+                        "-c:v".to_string(),
+                        "hevc_qsv".to_string(),
+                        "-profile:v".to_string(),
+                        "main".to_string(),
+                        "-g".to_string(),
+                        "48".to_string(),
+                        "-bf".to_string(),
+                        "0".to_string(),
+                        "-preset".to_string(),
+                        "faster".to_string(),
+                        "-global_quality".to_string(),
+                        "20".to_string(),
+                        "-maxrate".to_string(),
+                        "35M".to_string(),
+                        "-bufsize".to_string(),
+                        "70M".to_string(),
+                        "-pix_fmt".to_string(),
+                        "nv12".to_string(),
+                    ]);
+                    return;
+                }
+                HwAccel::Amf => {
+                    args.extend([
+                        "-c:v".to_string(),
+                        "hevc_amf".to_string(),
+                        "-profile:v".to_string(),
+                        "main".to_string(),
+                        "-g".to_string(),
+                        "48".to_string(),
+                        "-bf".to_string(),
+                        "0".to_string(),
+                        "-quality".to_string(),
+                        "balanced".to_string(),
+                        "-rc".to_string(),
+                        "cqp".to_string(),
+                        "-qp_i".to_string(),
+                        "20".to_string(),
+                        "-qp_p".to_string(),
+                        "20".to_string(),
+                        "-maxrate".to_string(),
+                        "35M".to_string(),
+                        "-bufsize".to_string(),
+                        "70M".to_string(),
+                        "-pix_fmt".to_string(),
+                        "nv12".to_string(),
+                    ]);
+                    return;
+                }
+                HwAccel::VideoToolbox => {
+                    args.extend([
+                        "-c:v".to_string(),
+                        "hevc_videotoolbox".to_string(),
+                        "-tag:v".to_string(),
+                        "hvc1".to_string(),
+                        "-g".to_string(),
+                        "48".to_string(),
+                        "-b:v".to_string(),
+                        "24M".to_string(),
+                        "-maxrate".to_string(),
+                        "35M".to_string(),
+                        "-bufsize".to_string(),
+                        "70M".to_string(),
+                        "-pix_fmt".to_string(),
+                        "yuv420p".to_string(),
+                    ]);
+                    return;
+                }
+                HwAccel::Cpu => {}
+            }
+        }
+
+        // High-quality H.264 fallback (compatible with every TV, including pre-2016 models)
+        match self.hw_accel {
+            HwAccel::NvencCuda => {
+                args.extend([
+                    "-c:v".to_string(),
+                    "h264_nvenc".to_string(),
+                    "-profile:v".to_string(),
+                    "high".to_string(),
+                    "-level:v".to_string(),
+                    "5.1".to_string(),
+                    "-g".to_string(),
+                    "48".to_string(),
+                    "-bf".to_string(),
+                    "0".to_string(),
+                    "-preset".to_string(),
+                    "p4".to_string(),
+                    "-rc".to_string(),
+                    "vbr".to_string(),
+                    "-cq".to_string(),
+                    "19".to_string(),
+                    "-maxrate".to_string(),
+                    "32M".to_string(),
+                    "-bufsize".to_string(),
+                    "64M".to_string(),
+                    "-pix_fmt".to_string(),
+                    "nv12".to_string(),
+                ]);
+            }
+            _ => Self::push_video_encode_args(args, self.hw_accel, false),
+        }
+    }
+
+    /// Builds `(extra_init_hw_args, filter_chain)` for real-time Smart TV upscaling based on the
+    /// dynamically probed `GpuCapabilities` (Vulkan `libplacebo` AI shaders, AMD `sr_amf`, Intel
+    /// `vpp_qsv`, CUDA Lanczos, or ZScale Lanczos + CAS + deband).
+    fn build_tv_upscale_filter(&self, dst_w: u32, dst_h: u32) -> (Vec<String>, String) {
+        let mut init_args = Vec::new();
+        let mut steps = Vec::new();
+
+        // Automatically deinterlace interlaced DVD/MPEG-2 frames while leaving progressive untouched
+        let maybe_interlaced = matches!(
+            self.media.video_codec.as_str(),
+            "mpeg2video" | "mpeg1video" | "vc1" | "wmv3"
+        ) || matches!(
+            self.media
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref(),
+            Some("vob" | "mpg" | "mpeg" | "ts" | "m2ts")
+        );
+        if maybe_interlaced && self.gpu_caps.has_bwdif {
+            steps.push("bwdif=mode=send_frame:parity=auto:deint=interlaced".to_string());
+        }
+
+        let backend = self.gpu_caps.best_tv_backend(self.tv_upscale.quality);
+        match backend {
+            TvUpscaleBackend::HardwareVsr | TvUpscaleBackend::VulkanLibplacebo
+                if self.gpu_caps.vulkan_libplacebo_ok =>
+            {
+                init_args.extend(["-init_hw_device".to_string(), "vulkan=vk:0".to_string()]);
+                let shader_opt = stage_tv_libplacebo_shader(
+                    &self.temp_dir,
+                    self.tv_upscale.quality,
+                    &self.gpu_caps,
+                )
+                .map(|p| format!(":custom_shader_path={p}"))
+                .unwrap_or_default();
+                steps.push(format!(
+                    "format=yuv420p,hwupload,libplacebo=w={dst_w}:h={dst_h}:upscaler=ewa_lanczossharp:deband=true{shader_opt},hwdownload,format=yuv420p"
+                ));
+            }
+            TvUpscaleBackend::HardwareVsr | TvUpscaleBackend::VulkanLibplacebo => {
+                // Single-process fallback (e.g. PGS bitmap burn-in) when Vulkan libplacebo is absent
+                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
+                    steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
+                }
+                if self.gpu_caps.has_zscale {
+                    steps.push(format!("zscale=w={dst_w}:h={dst_h}:f=lanczos"));
+                } else {
+                    steps.push(format!("scale={dst_w}:{dst_h}:flags=lanczos"));
+                }
+                if self.gpu_caps.has_cas {
+                    steps.push("cas=strength=0.45".to_string());
+                }
+                if self.gpu_caps.has_deband {
+                    steps.push("gradfun=strength=1.1:radius=16".to_string());
+                }
+            }
+            TvUpscaleBackend::AmdSrAmf => {
+                init_args.extend(["-init_hw_device".to_string(), "amf=amf:0".to_string()]);
+                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
+                    steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
+                }
+                let sharp = match self.tv_upscale.quality {
+                    TvUpscaleQuality::OldRipRescue => "0.35",
+                    TvUpscaleQuality::CinemaNeural => "0.20",
+                    TvUpscaleQuality::FastClean => "0.10",
+                };
+                steps.push(format!(
+                    "format=nv12,hwupload,sr_amf=w={dst_w}:h={dst_h}:algorithm=sr1-1:sharpness={sharp},hwdownload,format=yuv420p"
+                ));
+                if self.gpu_caps.has_deband {
+                    steps.push("gradfun=strength=1.0:radius=16".to_string());
+                }
+            }
+            TvUpscaleBackend::IntelQsvVpp => {
+                init_args.extend(["-init_hw_device".to_string(), "qsv=qsv:hw".to_string()]);
+                let denoise = if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
+                    ":denoise=20"
+                } else {
+                    ""
+                };
+                steps.push(format!(
+                    "format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=w={dst_w}:h={dst_h}:scale_mode=hq:detail=20{denoise},hwdownload,format=yuv420p"
+                ));
+            }
+            TvUpscaleBackend::CudaLanczos => {
+                init_args.extend(["-init_hw_device".to_string(), "cuda=cu:0".to_string()]);
+                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
+                    steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
+                }
+                steps.push(format!(
+                    "format=nv12,hwupload_cuda,scale_cuda=w={dst_w}:h={dst_h}:interp_algo=lanczos,hwdownload,format=yuv420p"
+                ));
+                if self.gpu_caps.has_cas {
+                    steps.push("cas=strength=0.30".to_string());
+                }
+            }
+            TvUpscaleBackend::ZscaleLanczos => {
+                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
+                    steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
+                }
+                steps.push(format!("zscale=w={dst_w}:h={dst_h}:f=lanczos"));
+                if self.gpu_caps.has_cas {
+                    let cas_str = match self.tv_upscale.quality {
+                        TvUpscaleQuality::OldRipRescue => "0.55",
+                        TvUpscaleQuality::CinemaNeural => "0.42",
+                        TvUpscaleQuality::FastClean => "0.30",
+                    };
+                    steps.push(format!("cas=strength={cas_str}"));
+                }
+                if self.gpu_caps.has_deband {
+                    steps.push("gradfun=strength=1.1:radius=16".to_string());
+                }
+            }
+            TvUpscaleBackend::SwscaleLanczos => {
+                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
+                    steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
+                }
+                steps.push(format!("scale={dst_w}:{dst_h}:flags=lanczos"));
+            }
+        }
+
+        (init_args, steps.join(","))
+    }
+
+    /// Stage 1 FFmpeg arguments for the Native Windows Direct3D 11 RTX VSR / Intel VSR pipeline:
+    /// decodes source video at exact CFR frame rate into packed `nv12` rawvideo frames on stdout.
+    pub fn build_vsr_decoder_args(
+        &self,
+        start_seconds: f64,
+        src_w: u32,
+        src_h: u32,
+        fps: f64,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "-hide_banner".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+        ];
+        if self.media.needs_genpts() {
+            args.extend(["-fflags".to_string(), "+genpts".to_string()]);
+        }
+        if start_seconds > 0.5 {
+            args.extend(["-ss".to_string(), format!("{start_seconds:.2}")]);
+        }
+        if !self.media.video_needs_transcode() && self.hw_accel.is_gpu() {
+            #[cfg(windows)]
+            args.extend(["-hwaccel".to_string(), "d3d11va".to_string()]);
+        }
+        args.extend([
+            "-i".to_string(),
+            self.media.path.to_string_lossy().into_owned(),
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-an".to_string(),
+            "-sn".to_string(),
+        ]);
+
+        let mut vf_steps = Vec::new();
+        let maybe_interlaced = matches!(
+            self.media.video_codec.as_str(),
+            "mpeg2video" | "mpeg1video" | "vc1" | "wmv3"
+        ) || matches!(
+            self.media
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref(),
+            Some("vob" | "mpg" | "mpeg" | "ts" | "m2ts")
+        );
+        if maybe_interlaced && self.gpu_caps.has_bwdif {
+            vf_steps.push("bwdif=mode=send_frame:parity=auto:deint=interlaced".to_string());
+        }
+        if self.media.width != src_w || self.media.height != src_h {
+            vf_steps.push(format!("scale={src_w}:{src_h}:flags=lanczos"));
+        }
+        vf_steps.push("format=nv12".to_string());
+        args.extend(["-vf".to_string(), vf_steps.join(",")]);
+
+        args.extend([
+            "-fps_mode".to_string(),
+            "cfr".to_string(),
+            "-r".to_string(),
+            format!("{fps:.6}"),
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "-pix_fmt".to_string(),
+            "nv12".to_string(),
+            "pipe:1".to_string(),
+        ]);
+        args
+    }
+
+    /// Stage 3 FFmpeg arguments for the Native Windows Direct3D 11 RTX VSR / Intel VSR pipeline:
+    /// reads Tensor-Core upscaled frames from `pipe:0`, optionally applies crisp CAS + 4K text
+    /// subtitle burn-in, encodes with GPU HEVC/H.264, and muxes original audio from Input 1.
+    pub fn build_vsr_encoder_args(
+        &self,
+        start_seconds: f64,
+        dst_w: u32,
+        dst_h: u32,
+        fps: f64,
+        in_pix_fmt: &str,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "-hide_banner".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "-pix_fmt".to_string(),
+            in_pix_fmt.to_string(),
+            "-s".to_string(),
+            format!("{dst_w}x{dst_h}"),
+            "-framerate".to_string(),
+            format!("{fps:.6}"),
+            "-i".to_string(),
+            "pipe:0".to_string(),
+        ];
+
+        if self.media.needs_genpts() {
+            args.extend(["-fflags".to_string(), "+genpts".to_string()]);
+        }
+        if start_seconds > 0.5 {
+            args.extend(["-ss".to_string(), format!("{start_seconds:.2}")]);
+        }
+        args.extend([
+            "-i".to_string(),
+            self.media.path.to_string_lossy().into_owned(),
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-map".to_string(),
+            format!("1:a:{}?", self.selected_audio_index),
+        ]);
+
+        let mut vf_steps = Vec::new();
+        // Subtle post-VSR Contrast Adaptive Sharpening adds crisp micro-contrast on soft 90s TV / DVDs
+        if self.gpu_caps.has_cas {
+            let cas = match self.tv_upscale.quality {
+                TvUpscaleQuality::OldRipRescue => "0.35",
+                TvUpscaleQuality::CinemaNeural => "0.22",
+                TvUpscaleQuality::FastClean => "0.15",
+            };
+            vf_steps.push(format!("cas=strength={cas}"));
+        }
+        if self.burn_in
+            && let Some(sub) = &self.subtitle
+        {
+            let sub_name = sub
+                .utf8_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "subs.srt".to_string());
+            let fonts_opt = if self.subtitle_style.stage_custom_font(&self.temp_dir) {
+                ":fontsdir=fonts"
+            } else {
+                ""
+            };
+            let force_style = self.subtitle_style.to_ass_force_style();
+            let sub_filter = format!(
+                "subtitles={sub_name}:charenc=UTF-8{fonts_opt}:force_style='{force_style}'"
+            );
+            if start_seconds > 0.5 {
+                vf_steps.push(format!("setpts=PTS+{start_seconds:.2}/TB"));
+                vf_steps.push(sub_filter);
+                vf_steps.push("setpts=PTS-STARTPTS".to_string());
+            } else {
+                vf_steps.push(sub_filter);
+            }
+        }
+        if !vf_steps.is_empty() || in_pix_fmt != "nv12" {
+            vf_steps.push("format=nv12".to_string());
+            args.extend(["-vf".to_string(), vf_steps.join(",")]);
+        }
+
+        self.push_upscale_video_encode_args(&mut args);
+        self.push_audio_and_mux_args(&mut args, true);
+        args
+    }
+
+    fn push_audio_and_mux_args(&self, args: &mut Vec<String>, add_shortest: bool) {
+        if self.selected_audio_needs_transcode()
+            || self.selected_audio_codec() == "unknown"
+            || self.force_ffmpeg
+            || self.needs_stereo_downmix()
+        {
+            let channels = self.selected_audio_channels().clamp(2, 6);
+            match self.audio_target {
+                AudioTarget::Ac3 => {
+                    let br = if channels >= 6 { "640k" } else { "384k" };
+                    args.extend([
+                        "-c:a".to_string(),
+                        "ac3".to_string(),
+                        "-ac".to_string(),
+                        channels.to_string(),
+                        "-b:a".to_string(),
+                        br.to_string(),
+                    ]);
+                }
+                AudioTarget::Aac => {
+                    let br = if channels >= 6 { "384k" } else { "192k" };
+                    args.extend([
+                        "-c:a".to_string(),
+                        "aac".to_string(),
+                        "-ac".to_string(),
+                        channels.to_string(),
+                        "-b:a".to_string(),
+                        br.to_string(),
+                    ]);
+                }
+                AudioTarget::Stereo20 => {
+                    if self.selected_audio_channels() > 2 {
+                        args.extend([
+                            "-af".to_string(),
+                            DIALOGUE_DOWNMIX_AF.to_string(),
+                            "-c:a".to_string(),
+                            "aac".to_string(),
+                            "-ac".to_string(),
+                            "2".to_string(),
+                            "-b:a".to_string(),
+                            "256k".to_string(),
+                        ]);
+                    } else {
+                        args.extend([
+                            "-c:a".to_string(),
+                            "aac".to_string(),
+                            "-ac".to_string(),
+                            "2".to_string(),
+                            "-b:a".to_string(),
+                            "192k".to_string(),
+                        ]);
+                    }
+                }
+            }
+        } else {
+            args.extend(["-c:a".to_string(), "copy".to_string()]);
+        }
+
+        args.extend([
+            "-avoid_negative_ts".to_string(),
+            "make_zero".to_string(),
+            "-max_muxing_queue_size".to_string(),
+            "1024".to_string(),
+            "-sn".to_string(),
+        ]);
+        if add_shortest {
+            args.push("-shortest".to_string());
+        }
+        match self.container_format {
+            ContainerFormat::MpegTs => args.extend(["-f".to_string(), "mpegts".to_string(), "pipe:1".to_string()]),
+            ContainerFormat::Matroska => args.extend([
+                "-live".to_string(),
+                "1".to_string(),
+                "-f".to_string(),
+                "matroska".to_string(),
+                "pipe:1".to_string(),
+            ]),
+        }
+    }
+
     pub fn build_ffmpeg_args(&self, start_seconds: f64) -> Vec<String> {
         let mut args = vec![
             "-hide_banner".to_string(),
@@ -890,6 +1429,14 @@ impl StreamSession {
             "error".to_string(),
         ];
         let media_str = self.media.path.to_string_lossy().into_owned();
+        let upscale_dims = self.active_tv_upscale_dims();
+        let upscale_plan = upscale_dims.map(|(uw, uh)| {
+            let (init_hw, vf) = self.build_tv_upscale_filter(uw, uh);
+            (uw, uh, init_hw, vf)
+        });
+        if let Some((_, _, ref init_hw, _)) = upscale_plan {
+            args.extend(init_hw.iter().cloned());
+        }
 
         if let Some(sub_idx) = self.embedded_bitmap_sub {
             // Bitmap subtitles (Blu-ray PGS / DVD / DVB) use TWO-INPUT ISOLATION:
@@ -943,7 +1490,9 @@ impl StreamSession {
             } else {
                 ",format=yuv420p".to_string()
             };
-            let (dst_w, dst_h, vid_chain) = if self.hw_accel == HwAccel::Cpu && src_w > 1920 {
+            let (dst_w, dst_h, vid_chain) = if let Some((uw, uh, _, ref up_vf)) = upscale_plan {
+                (uw, uh, format!("[0:v:0]{up_vf}{tonemap_step}[vid]"))
+            } else if self.hw_accel == HwAccel::Cpu && src_w > 1920 {
                 // CPU-only fallback: downscale 4K burn-in to 1080p BEFORE tonemapping so encoding stays > 1.0x real-time
                 let dw = 1920u32;
                 let dh = (((src_h as f64 * 1920.0 / src_w as f64).round() as u32) & !1).max(240);
@@ -1003,7 +1552,11 @@ impl StreamSession {
                 "-map".to_string(),
                 audio_map,
             ]);
-            Self::push_video_encode_args(&mut args, self.hw_accel, false);
+            if upscale_plan.is_some() {
+                self.push_upscale_video_encode_args(&mut args);
+            } else {
+                Self::push_video_encode_args(&mut args, self.hw_accel, false);
+            }
             if self.media.is_hdr && self.hdr_tonemap_burn_in {
                 args.extend([
                     "-color_primaries".to_string(),
@@ -1017,13 +1570,14 @@ impl StreamSession {
         } else {
             let doing_text_burn_in = self.burn_in && self.subtitle.is_some();
             let transcode_legacy_video = self.media.video_needs_transcode();
+            let doing_upscale = upscale_plan.is_some();
 
             if self.media.needs_genpts() {
                 args.extend(["-fflags".to_string(), "+genpts".to_string()]);
             }
 
             if start_seconds > 0.5 {
-                if !doing_text_burn_in && !transcode_legacy_video {
+                if !doing_text_burn_in && !transcode_legacy_video && !doing_upscale {
                     // For -c:v copy seeks, snap video & audio together to the exact same keyframe
                     // so audio never lags behind video across GOP boundaries.
                     args.push("-noaccurate_seek".to_string());
@@ -1031,7 +1585,7 @@ impl StreamSession {
                 args.push("-ss".to_string());
                 args.push(format!("{start_seconds:.2}"));
             }
-            if doing_text_burn_in && !transcode_legacy_video && self.hw_accel.is_gpu() {
+            if (doing_text_burn_in || doing_upscale) && !transcode_legacy_video && self.hw_accel.is_gpu() {
                 #[cfg(windows)]
                 args.extend(["-hwaccel".to_string(), "d3d11va".to_string()]);
                 #[cfg(not(windows))]
@@ -1058,12 +1612,14 @@ impl StreamSession {
                     let sub_filter = format!(
                         "subtitles={sub_name}:charenc=UTF-8{fonts_opt}:force_style='{force_style}'"
                     );
-                    let scale_prefix = if self.hw_accel == HwAccel::Cpu && self.media.width > 1920 {
-                        "scale=1920:-2:flags=fast_bilinear,"
+                    let scale_prefix = if let Some((_, _, _, ref up_vf)) = upscale_plan {
+                        format!("{up_vf},")
+                    } else if self.hw_accel == HwAccel::Cpu && self.media.width > 1920 {
+                        "scale=1920:-2:flags=fast_bilinear,".to_string()
                     } else if !self.media.width.is_multiple_of(2) || !self.media.height.is_multiple_of(2) {
-                        "scale=trunc(iw/2)*2:trunc(ih/2)*2,"
+                        "scale=trunc(iw/2)*2:trunc(ih/2)*2,".to_string()
                     } else {
-                        ""
+                        String::new()
                     };
                     let tonemap_prefix = if self.media.is_hdr && self.hdr_tonemap_burn_in {
                         format!("{HDR_TO_SDR_TONEMAP_VF},")
@@ -1081,7 +1637,11 @@ impl StreamSession {
                         format!("{scale_prefix}{tonemap_prefix}{sub_filter}")
                     };
                     args.extend(["-vf".to_string(), vf]);
-                    Self::push_video_encode_args(&mut args, self.hw_accel, false);
+                    if doing_upscale {
+                        self.push_upscale_video_encode_args(&mut args);
+                    } else {
+                        Self::push_video_encode_args(&mut args, self.hw_accel, false);
+                    }
                     if self.media.is_hdr && self.hdr_tonemap_burn_in {
                         args.extend([
                             "-color_primaries".to_string(),
@@ -1093,6 +1653,9 @@ impl StreamSession {
                         ]);
                     }
                 }
+            } else if let Some((_, _, _, ref up_vf)) = upscale_plan {
+                args.extend(["-vf".to_string(), up_vf.clone()]);
+                self.push_upscale_video_encode_args(&mut args);
             } else if transcode_legacy_video {
                 if !self.media.width.is_multiple_of(2) || !self.media.height.is_multiple_of(2) {
                     args.extend([
@@ -1384,8 +1947,10 @@ pub fn find_ffmpeg_binaries() -> (Option<PathBuf>, Option<PathBuf>) {
 pub fn get_ffmpeg_download_plans(os_key: &str, arch_key: &str) -> Vec<Vec<&'static str>> {
     match (os_key, arch_key) {
         ("windows", "amd64") => vec![
-            vec!["https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"],
+            // Full build includes `libplacebo` + `vulkan` for neural GLSL shader TV upscaling!
+            vec!["https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.zip"],
             vec!["https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"],
+            vec!["https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"],
         ],
         ("windows", "arm64") => vec![
             vec!["https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-winarm64-gpl.zip"],
@@ -1695,6 +2260,8 @@ struct FfprobeStream {
     color_primaries: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
     channels: Option<u32>,
     bit_rate: Option<String>,
     tags: Option<HashMap<String, String>>,
@@ -1757,6 +2324,25 @@ pub fn detect_mp4_moov_at_end(path: &Path) -> bool {
         pos = next;
     }
     false
+}
+
+fn parse_ffprobe_fps(rate: Option<&str>) -> Option<f64> {
+    let s = rate?.trim();
+    if let Some((num_s, den_s)) = s.split_once('/') {
+        let num = num_s.parse::<f64>().ok()?;
+        let den = den_s.parse::<f64>().ok()?;
+        if num > 0.0 && den > 0.0 {
+            let v = num / den;
+            if (5.0..=240.0).contains(&v) {
+                return Some(v);
+            }
+        }
+    } else if let Ok(v) = s.parse::<f64>()
+        && (5.0..=240.0).contains(&v)
+    {
+        return Some(v);
+    }
+    None
 }
 
 fn parse_stream_bitrate(bit_rate: Option<&str>, tags: Option<&HashMap<String, String>>) -> u64 {
@@ -1870,6 +2456,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         is_hdr: false,
         width: 0,
         height: 0,
+        fps: 0.0,
         video_bitrate_bps: 0,
         audio_codec: "unknown".to_string(),
         audio_channels: 2,
@@ -1935,6 +2522,9 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                         || prim.contains("2020");
                     info.width = s.width.unwrap_or(0);
                     info.height = s.height.unwrap_or(0);
+                    info.fps = parse_ffprobe_fps(s.avg_frame_rate.as_deref())
+                        .or_else(|| parse_ffprobe_fps(s.r_frame_rate.as_deref()))
+                        .unwrap_or(0.0);
                     info.video_bitrate_bps =
                         parse_stream_bitrate(s.bit_rate.as_deref(), s.tags.as_ref());
                 }
@@ -2160,6 +2750,7 @@ mod tests {
                 is_hdr: false,
                 width: 3840,
                 height: 2160,
+                fps: 24.0,
                 video_bitrate_bps: 18_500_000,
                 audio_codec: "dts".into(),
                 audio_channels: 6,
@@ -2187,6 +2778,8 @@ mod tests {
             hdr_tonemap_burn_in: true,
             subtitle_style: SubtitleStyle::default(),
             hw_accel: HwAccel::Cpu,
+            gpu_caps: GpuCapabilities::default(),
+            tv_upscale: TvUpscaleSettings::default(),
             selected_audio_index: 0,
             force_ffmpeg: false,
             server_side_seek: false,
@@ -2297,6 +2890,7 @@ mod tests {
                 is_hdr: false,
                 width: 320,
                 height: 180,
+                fps: 10.0,
                 video_bitrate_bps: 500_000,
                 audio_codec: "unknown".into(),
                 audio_channels: 2,
@@ -2325,6 +2919,8 @@ mod tests {
                 margin_v: 24,
             },
             hw_accel: HwAccel::Cpu,
+            gpu_caps: GpuCapabilities::default(),
+            tv_upscale: TvUpscaleSettings::default(),
             selected_audio_index: 0,
             force_ffmpeg: false,
             server_side_seek: false,
@@ -2677,6 +3273,7 @@ mod tests {
                 is_hdr: false,
                 width: 3840,
                 height: 2160,
+                fps: 24.0,
                 video_bitrate_bps: 20_000_000,
                 audio_codec: "ac3".to_string(),
                 audio_channels: 6,
@@ -2692,6 +3289,8 @@ mod tests {
             hdr_tonemap_burn_in: true,
             subtitle_style: SubtitleStyle::default(),
             hw_accel: HwAccel::Cpu,
+            gpu_caps: GpuCapabilities::default(),
+            tv_upscale: TvUpscaleSettings::default(),
             selected_audio_index: 0,
             force_ffmpeg: false,
             server_side_seek: false,
@@ -2762,5 +3361,69 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-fflags", "+genpts"]));
         assert!(args.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
         assert!(!args.windows(2).any(|w| w == ["-hwaccel", "d3d11va"]));
+    }
+
+    #[test]
+    fn test_smart_tv_upscale_vulkan_zscale_and_4k_guard() {
+        use crate::upscale::{GpuTier, TvUpscaleTarget};
+
+        let dir = std::env::temp_dir().join(format!("txcaster_tv_up_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut sess = sample_session(false);
+        sess.temp_dir = dir.clone();
+        sess.hw_accel = HwAccel::NvencCuda;
+        sess.gpu_caps.hw_accel = HwAccel::NvencCuda;
+        sess.gpu_caps.has_hevc_nvenc = true;
+        sess.gpu_caps.has_libplacebo = true;
+        sess.gpu_caps.vulkan_libplacebo_ok = true;
+        sess.gpu_caps.has_zscale = true;
+        sess.gpu_caps.has_cas = true;
+        sess.gpu_caps.has_deband = true;
+        sess.gpu_caps.tier = GpuTier::Ultra;
+        sess.media.audio_codec = "aac".to_string();
+        sess.media.audio_channels = 2;
+        sess.media.audio_tracks[0].codec_name = "aac".to_string();
+
+        // 1) Native 4K movie with AutoLowRes4K stays -c:v copy (zero unnecessary re-encoding!)
+        sess.media.width = 3840;
+        sess.media.height = 2160;
+        sess.tv_upscale = TvUpscaleSettings {
+            target: TvUpscaleTarget::AutoLowRes4K,
+            quality: TvUpscaleQuality::CinemaNeural,
+            prefer_hevc: true,
+        };
+        assert_eq!(sess.active_tv_upscale_dims(), None);
+        let args_4k = sess.build_ffmpeg_args(0.0);
+        assert!(args_4k.windows(2).any(|w| w == ["-c:v", "copy"]));
+
+        // 2) 720p movie with Vulkan libplacebo -> neural GLSL shader + hevc_nvenc at 3840x2160!
+        sess.media.width = 1280;
+        sess.media.height = 720;
+        assert_eq!(sess.active_tv_upscale_dims(), Some((3840, 2160)));
+        assert!(sess.use_ffmpeg());
+        let args_vk = sess.build_ffmpeg_args(0.0);
+        assert!(args_vk.windows(2).any(|w| w == ["-init_hw_device", "vulkan=vk:0"]));
+        let vf_vk = args_vk.windows(2).find(|w| w[0] == "-vf").unwrap()[1].clone();
+        assert!(vf_vk.contains("libplacebo=w=3840:h=2160"), "Got: {vf_vk}");
+        assert!(vf_vk.contains("custom_shader_path=shaders/tv_cinema_neural.glsl"), "Got: {vf_vk}");
+        assert!(args_vk.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+
+        // 3) Without libplacebo (essentials FFmpeg) + OldRipRescue -> hqdn3d + zscale + cas + gradfun
+        sess.gpu_caps.vulkan_libplacebo_ok = false;
+        sess.tv_upscale.quality = TvUpscaleQuality::OldRipRescue;
+        sess.tv_upscale.target = TvUpscaleTarget::AutoLowRes1080p;
+        sess.media.width = 640;
+        sess.media.height = 360;
+        let args_zs = sess.build_ffmpeg_args(0.0);
+        let vf_zs = args_zs.windows(2).find(|w| w[0] == "-vf").unwrap()[1].clone();
+        assert!(vf_zs.contains("hqdn3d="), "Got: {vf_zs}");
+        assert!(vf_zs.contains("zscale=w=1920:h=1080:f=lanczos"), "Got: {vf_zs}");
+        assert!(vf_zs.contains("cas=strength=0.55"), "Got: {vf_zs}");
+        assert!(vf_zs.contains("gradfun="), "Got: {vf_zs}");
+        assert!(args_zs.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -12,6 +12,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin, Pos2,
     Rect, ResizeDirection, RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
+use eframe::glow::{self, HasContext as _};
 use uuid::Uuid;
 
 use crate::{APP_VERSION, OUTRO_CARD_JPG};
@@ -21,9 +22,9 @@ use crate::dlna::{
 };
 use crate::ffmpeg::{
     AudioTarget, AudioTrack, ContainerFormat, EmbeddedSubtitle, HwAccel, MediaInfo, StreamSession,
-    SubtitleBgStyle, SubtitleStyle, detect_hw_accel, detect_os_and_arch,
-    download_and_install_ffmpeg, extract_embedded_subtitle_to_srt, find_ffmpeg_binaries,
-    get_ffmpeg_download_plans, get_ffmpeg_install_dir, probe_media, read_ttf_family_name,
+    SubtitleBgStyle, SubtitleStyle, detect_os_and_arch, download_and_install_ffmpeg,
+    extract_embedded_subtitle_to_srt, find_ffmpeg_binaries, get_ffmpeg_download_plans,
+    get_ffmpeg_install_dir, probe_media, read_ttf_family_name,
 };
 use crate::http_server::{DEFAULT_HTTP_PORT, DLNAHTTPServer};
 use crate::i18n::{self, Lang};
@@ -37,6 +38,10 @@ use crate::net_utils::{format_hms, get_local_lan_ip};
 use crate::prefs::Preferences;
 use crate::subtitles::{PreparedSubtitle, convert_srt_to_utf8, find_matching_subtitle};
 use crate::theme::{self, Palette, ThemeId};
+use crate::upscale::{
+    GpuCapabilities, LocalUpscaleSettings, TvUpscaleQuality, TvUpscaleTarget, UpscalePreset,
+    compute_tv_upscale_dims, probe_gpu_capabilities,
+};
 
 const VIDEO_EXTS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "mov", "ts", "m2ts", "webm", "wmv", "mpg", "mpeg",
@@ -70,6 +75,7 @@ enum AppEvent {
         host: String,
     },
     PlaybackStatus {
+        cast_gen: u64,
         state: String,
         rel_time: f64,
         tv_duration: f64,
@@ -91,7 +97,7 @@ enum AppEvent {
         total: u64,
     },
     MpvDownloadDone(Result<PathBuf, String>),
-    HwAccelDetected(HwAccel),
+    GpuCapabilitiesDetected(GpuCapabilities),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -176,6 +182,7 @@ pub struct TxCasterApp {
     ffmpeg_bin: Option<PathBuf>,
     ffprobe_bin: Option<PathBuf>,
     hw_accel: HwAccel,
+    gpu_caps: GpuCapabilities,
     ffmpeg_modal: FfmpegModal,
     show_sub_style_modal: bool,
 
@@ -191,6 +198,9 @@ pub struct TxCasterApp {
     local_slider_dragging: bool,
     show_sync_popover: bool,
     show_color_popover: bool,
+    show_upscale_popover: bool,
+    upscale_ab_bypass: bool,
+    dismissed_upscale_prompt_path: Option<PathBuf>,
     context_menu_open: bool,
     sleep_inhibited: bool,
     local_eof_handled: bool,
@@ -223,6 +233,7 @@ pub struct TxCasterApp {
     tv_cmd_lock: Arc<Mutex<()>>,
     pending_seek: Option<(f64, Instant)>,
     active_cast_path: Option<PathBuf>,
+    active_cast_uses_ffmpeg: bool,
     was_playing_movie: bool,
     user_stopped_cast: bool,
     outro_cast_sent: bool,
@@ -387,6 +398,28 @@ impl TxCasterApp {
                 .or(Some(0))
         };
 
+        let (gl_vendor, gl_renderer, gl_version, gl_has_compute_ext) = cc
+            .gl
+            .as_ref()
+            .map(|gl| unsafe {
+                let exts = gl.supported_extensions();
+                let has_compute = exts.contains("GL_ARB_compute_shader")
+                    || exts.contains("ARB_compute_shader");
+                (
+                    gl.get_parameter_string(glow::VENDOR),
+                    gl.get_parameter_string(glow::RENDERER),
+                    gl.get_parameter_string(glow::VERSION),
+                    has_compute,
+                )
+            })
+            .unwrap_or_default();
+        let initial_gpu_caps = GpuCapabilities::from_gl_strings(
+            gl_vendor,
+            gl_renderer,
+            gl_version,
+            gl_has_compute_ext,
+        );
+
         let mut app = Self {
             tx,
             rx,
@@ -400,6 +433,7 @@ impl TxCasterApp {
             ffmpeg_bin,
             ffprobe_bin,
             hw_accel: HwAccel::Cpu,
+            gpu_caps: initial_gpu_caps,
             ffmpeg_modal: FfmpegModal::None,
             show_sub_style_modal: false,
             mpv_lib_path,
@@ -413,6 +447,9 @@ impl TxCasterApp {
             local_slider_dragging: false,
             show_sync_popover: false,
             show_color_popover: false,
+            show_upscale_popover: false,
+            upscale_ab_bypass: false,
+            dismissed_upscale_prompt_path: None,
             context_menu_open: false,
             sleep_inhibited: false,
             local_eof_handled: false,
@@ -442,6 +479,7 @@ impl TxCasterApp {
             tv_cmd_lock: Arc::new(Mutex::new(())),
             pending_seek: None,
             active_cast_path: None,
+            active_cast_uses_ffmpeg: false,
             was_playing_movie: false,
             user_stopped_cast: false,
             outro_cast_sent: false,
@@ -559,6 +597,7 @@ impl TxCasterApp {
             is_hdr: false,
             width: 3840,
             height: 2160,
+            fps: 60.0,
             video_bitrate_bps: 25_096_386,
             audio_codec: "aac".to_string(),
             audio_channels: 2,
@@ -612,10 +651,39 @@ impl TxCasterApp {
     fn detect_hw_accel_async(&self, ffmpeg_bin: PathBuf) {
         let tx = self.tx.clone();
         let ctx = self.ctx_ref.clone();
+        let gl_vendor = self.gpu_caps.gl_vendor.clone();
+        let gl_renderer = self.gpu_caps.gl_renderer.clone();
+        let gl_version = self.gpu_caps.gl_version.clone();
+        let gl_has_compute = self.gpu_caps.gl_supports_compute;
         thread::spawn(move || {
-            let accel = detect_hw_accel(&ffmpeg_bin);
-            Self::send_event_bg(&tx, &ctx, AppEvent::HwAccelDetected(accel));
+            let caps = probe_gpu_capabilities(
+                Some(&ffmpeg_bin),
+                gl_vendor,
+                gl_renderer,
+                gl_version,
+                gl_has_compute,
+            );
+            Self::send_event_bg(&tx, &ctx, AppEvent::GpuCapabilitiesDetected(caps));
         });
+    }
+
+    fn apply_local_upscale(&mut self) {
+        let (src_w, src_h) = self
+            .current_media
+            .as_ref()
+            .map(|m| (m.width, m.height))
+            .unwrap_or((0, 0));
+        if let Some(mpv) = &mut self.mpv {
+            mpv.apply_upscale_settings(
+                &self.prefs.local_upscale,
+                &self.prefs.local_color,
+                &self.gpu_caps,
+                &self.temp_dir,
+                self.upscale_ab_bypass,
+                src_w,
+                src_h,
+            );
+        }
     }
 
     fn push_log(&mut self, msg: String) {
@@ -662,6 +730,23 @@ impl TxCasterApp {
         self.ffmpeg_modal = FfmpegModal::Confirm {
             os_human,
             missing,
+            install_dir,
+        };
+    }
+
+    fn open_ffmpeg_upgrade_modal(&mut self) {
+        let (os_key, arch_key, os_human) = detect_os_and_arch();
+        if get_ffmpeg_download_plans(os_key, arch_key).is_empty() {
+            return;
+        }
+        let install_dir = self
+            .ffmpeg_bin
+            .as_ref()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(get_ffmpeg_install_dir);
+        self.ffmpeg_modal = FfmpegModal::Confirm {
+            os_human,
+            missing: vec!["FFmpeg Full (Vulkan + libplacebo AI shaders)".to_string()],
             install_dir,
         };
     }
@@ -779,6 +864,20 @@ impl TxCasterApp {
                 player.set_night_mode(self.prefs.local_night_mode);
                 player.apply_color_settings(&self.prefs.local_color);
                 player.apply_subtitle_style(&self.prefs.subtitle_style);
+                let (src_w, src_h) = self
+                    .current_media
+                    .as_ref()
+                    .map(|m| (m.width, m.height))
+                    .unwrap_or((0, 0));
+                player.apply_upscale_settings(
+                    &self.prefs.local_upscale,
+                    &self.prefs.local_color,
+                    &self.gpu_caps,
+                    &self.temp_dir,
+                    self.upscale_ab_bypass,
+                    src_w,
+                    src_h,
+                );
                 self.push_log(format!("Local Theater Player initialized ({})", lib_path.display()));
                 self.mpv = Some(player);
                 true
@@ -913,6 +1012,7 @@ impl TxCasterApp {
             }
             mpv.snapshot.paused = false;
         }
+        self.apply_local_upscale();
         self.current_pos_sec = start_sec;
         self.local_eof_handled = false;
         self.last_mouse_move = Instant::now();
@@ -1096,23 +1196,62 @@ impl TxCasterApp {
         self.mode = AppMode::SmartTv;
         self.show_sync_popover = false;
         self.show_color_popover = false;
+        self.show_upscale_popover = false;
     }
 
-    fn stop_tv_for_handoff(&mut self) {
+    /// Stops Smart TV playback gracefully: sends UPnP `Stop` FIRST while the HTTP stream is still
+    /// alive, waits briefly for the TV to close its own socket cleanly, and only then reaps FFmpeg.
+    fn stop_tv_gracefully(&mut self, label: &'static str, reset_position: bool) {
         self.save_tv_resume_position();
-        self.cast_gen.fetch_add(1, Ordering::AcqRel);
+        let my_gen = self.cast_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.pending_seek = None;
-        if let Some(srv) = &self.server {
-            srv.kill_all_ffmpeg();
-        }
         self.user_stopped_cast = true;
         self.was_playing_movie = false;
         self.playback_state = "STOPPED".to_string();
+        if reset_position {
+            self.current_pos_sec = 0.0;
+            self.stream_offset_sec = 0.0;
+        }
         self.active_cast_path = None;
+        self.active_cast_uses_ffmpeg = false;
         self.pending_stream_apply = false;
         self.pending_resume_after_extract = None;
         self.telemetry.reset();
-        self.send_simple_cmd("Stop (Handoff)", |c| c.stop());
+
+        let Some(ctrl) = self.controller.clone() else {
+            if let Some(srv) = &self.server {
+                srv.kill_all_ffmpeg();
+            }
+            return;
+        };
+        let srv_opt = self.server.clone();
+        let cast_gen = Arc::clone(&self.cast_gen);
+        let tv_lock = Arc::clone(&self.tv_cmd_lock);
+        let tx = self.tx.clone();
+        let ctx = self.ctx_ref.clone();
+        thread::spawn(move || {
+            let _guard = tv_lock.lock();
+            if cast_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            let msg = match ctrl.stop() {
+                Ok(()) => format!("{label} OK"),
+                Err(e) => format!("{label} error: {e}"),
+            };
+            if let Some(srv) = srv_opt {
+                srv.wait_for_streams_to_close(Duration::from_millis(300), || {
+                    cast_gen.load(Ordering::Acquire) != my_gen
+                });
+                if cast_gen.load(Ordering::Acquire) == my_gen {
+                    srv.kill_all_ffmpeg();
+                }
+            }
+            Self::send_event_bg(&tx, &ctx, AppEvent::Log(msg));
+        });
+    }
+
+    fn stop_tv_for_handoff(&mut self) {
+        self.stop_tv_gracefully("Stop (Handoff)", false);
     }
 
     fn throw_to_tv(&mut self, ctx: &egui::Context) {
@@ -1130,6 +1269,7 @@ impl TxCasterApp {
         self.mode = AppMode::SmartTv;
         self.show_sync_popover = false;
         self.show_color_popover = false;
+        self.show_upscale_popover = false;
         self.current_pos_sec = local_pos;
         if self.selected_tv.is_some() && self.current_media.is_some() {
             self.push_log(format!("Handoff PC -> Smart TV at {}", format_hms(local_pos)));
@@ -1222,6 +1362,7 @@ impl TxCasterApp {
             key_m,
             key_t,
             key_n,
+            key_u,
             key_s,
             key_period,
             key_comma,
@@ -1242,6 +1383,7 @@ impl TxCasterApp {
                 i.key_pressed(egui::Key::M),
                 i.key_pressed(egui::Key::T),
                 i.key_pressed(egui::Key::N),
+                i.key_pressed(egui::Key::U),
                 i.key_pressed(egui::Key::S),
                 i.key_pressed(egui::Key::Period),
                 i.key_pressed(egui::Key::Comma),
@@ -1254,7 +1396,9 @@ impl TxCasterApp {
         });
 
         if key_esc {
-            if self.show_color_popover {
+            if self.show_upscale_popover {
+                self.show_upscale_popover = false;
+            } else if self.show_color_popover {
                 self.show_color_popover = false;
             } else if self.show_sync_popover {
                 self.show_sync_popover = false;
@@ -1314,6 +1458,29 @@ impl TxCasterApp {
             self.prefs.local_night_mode = next;
             self.save_prefs();
             self.show_osd_toast(if next { "Night Mode ON" } else { "Night Mode OFF" });
+        }
+        if key_u {
+            if self.prefs.local_upscale.preset == UpscalePreset::Off {
+                let rec = self.gpu_caps.recommended_local_preset();
+                if rec != UpscalePreset::Off {
+                    self.prefs.local_upscale = LocalUpscaleSettings::for_preset(rec);
+                    self.upscale_ab_bypass = false;
+                    self.apply_local_upscale();
+                    self.save_prefs();
+                    self.show_osd_toast(format!("AI Upscale: {}", rec.label()));
+                }
+            } else {
+                self.upscale_ab_bypass = !self.upscale_ab_bypass;
+                self.apply_local_upscale();
+                if self.upscale_ab_bypass {
+                    self.show_osd_toast("A/B Compare: ORIGINAL (Bypass)");
+                } else {
+                    self.show_osd_toast(format!(
+                        "A/B Compare: {}",
+                        self.prefs.local_upscale.preset.label()
+                    ));
+                }
+            }
         }
         if key_s {
             self.take_local_screenshot();
@@ -1464,18 +1631,38 @@ impl TxCasterApp {
         self.outro_cast_sent = true;
         self.push_log("Movie finished — showing TxCaster 'Thank you' card briefly on TV...".to_string());
 
+        let my_gen = self.cast_gen.load(Ordering::Acquire);
+        let cast_gen = Arc::clone(&self.cast_gen);
+        let tv_lock = Arc::clone(&self.tv_cmd_lock);
         let tx = self.tx.clone();
         let ctx = self.ctx_ref.clone();
         thread::spawn(move || {
+            let _guard = tv_lock.lock();
+            if cast_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
             if let Err(e) = ctrl.set_av_transport_uri(&outro_url, &didl) {
                 Self::send_event_bg(&tx, &ctx, AppEvent::Log(format!("Outro card skipped ({e})")));
                 return;
             }
+            if cast_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
             if ctrl.play().is_ok() {
+                drop(_guard);
                 // Display the Cinema Amber "Thank you" card briefly (~1.5s visible after TV decode),
                 // then send Stop so the TV ends playback cleanly instead of staying stuck on the photo.
-                thread::sleep(Duration::from_millis(1800));
-                let _ = ctrl.stop();
+                let wait_start = Instant::now();
+                while wait_start.elapsed() < Duration::from_millis(1800) {
+                    if cast_gen.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let _stop_guard = tv_lock.lock();
+                if cast_gen.load(Ordering::Acquire) == my_gen {
+                    let _ = ctrl.stop();
+                }
             }
         });
     }
@@ -1855,6 +2042,8 @@ impl TxCasterApp {
             hdr_tonemap_burn_in: self.prefs.hdr_tonemap_burn_in,
             subtitle_style: self.prefs.subtitle_style.clone(),
             hw_accel: self.hw_accel,
+            gpu_caps: self.gpu_caps.clone(),
+            tv_upscale: self.prefs.tv_upscale.clone(),
             selected_audio_index: self.selected_audio,
             force_ffmpeg: self.prefs.force_ffmpeg,
             server_side_seek: effective_start > 0.5,
@@ -1889,7 +2078,6 @@ impl TxCasterApp {
         self.pending_seek = None;
         let my_gen = self.cast_gen.fetch_add(1, Ordering::AcqRel) + 1;
 
-        server.set_session(session.clone());
         self.telemetry.reset();
         self.telemetry.live_audio_bps = session.effective_audio_bitrate_bps();
         if session.embedded_bitmap_sub.is_some() {
@@ -1913,17 +2101,38 @@ impl TxCasterApp {
         self.controller = Some(controller.clone());
         self.stream_offset_sec = if use_ff { effective_start } else { 0.0 };
         self.current_pos_sec = effective_start;
+        self.active_cast_uses_ffmpeg = use_ff;
 
+        // Compute URLs without mutating the HTTP server yet: keeping the old stream alive until
+        // the TV acknowledges UPnP Stop prevents mid-chunk TCP drops and transient TV network errors.
         let lan_ip = get_local_lan_ip(&device.host).to_string();
-        let Some(video_url) = server.get_video_url(&lan_ip) else {
-            return;
-        };
-        let sub_url = server.get_subtitle_url(&lan_ip);
+        let video_url = server.video_url_for(&lan_ip, &session);
+        let sub_url = server.subtitle_url_for(&lan_ip, &session);
+
+        let upscale_tag = session.active_tv_upscale_dims().map(|(uw, uh)| {
+            let backend = self.gpu_caps.best_tv_backend_label(session.tv_upscale.quality);
+            let enc = if session.use_hevc_for_upscale() {
+                self.gpu_caps.hevc_encoder().unwrap_or("HEVC")
+            } else {
+                self.hw_accel.label()
+            };
+            format!("Upscale {}x{} -> {}x{} ({backend} · {enc})", media.width, media.height, uw, uh)
+        });
 
         let mode_desc = if session.embedded_bitmap_sub.is_some() {
-            "FFmpeg Bitmap Subtitle Overlay Burn-in".to_string()
+            if let Some(u) = &upscale_tag {
+                format!("FFmpeg Bitmap Burn-in + {u}")
+            } else {
+                "FFmpeg Bitmap Subtitle Overlay Burn-in".to_string()
+            }
         } else if session.burn_in && session.subtitle.is_some() {
-            "FFmpeg Burn-in".to_string()
+            if let Some(u) = &upscale_tag {
+                format!("FFmpeg Burn-in + {u}")
+            } else {
+                "FFmpeg Burn-in".to_string()
+            }
+        } else if let Some(u) = upscale_tag {
+            format!("FFmpeg {u}")
         } else if media.video_needs_transcode() {
             format!("FFmpeg Video Transcode ({} -> H.264)", media.video_codec.to_uppercase())
         } else if session.needs_stereo_downmix() {
@@ -2000,10 +2209,33 @@ impl TxCasterApp {
                 );
                 return;
             }
-            if controller.stop().is_ok() {
-                // Give Samsung Tizen / TCL / LG webOS DMR a brief settle window after Stop so the
-                // previous decoder pipeline finishes tearing down before SetAVTransportURI.
-                thread::sleep(Duration::from_millis(320));
+            let had_active_streams = srv_check.active_stream_count() > 0;
+            // Send UPnP Stop BEFORE swapping/tearing down the HTTP session so Samsung Tizen /
+            // Smart TV AVPlay exits playback cleanly instead of seeing an aborted mid-chunk TCP drop.
+            let stop_ok = controller.stop().is_ok();
+            let stopped_at = Instant::now();
+            if stop_ok || had_active_streams {
+                // Give the TV's media pipeline a brief window to close its own old HTTP socket
+                // cleanly after Stop returns before we reap any lingering FFmpeg/cache state.
+                srv_check.wait_for_streams_to_close(Duration::from_millis(300), || {
+                    cast_gen.load(Ordering::Acquire) != my_gen
+                });
+            }
+            if cast_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            // Activate the new session strictly inside `tv_cmd_lock` AFTER Stop, so rapid seeks
+            // never overwrite an in-flight `SetAVTransportURI`'s URL token with a 404.
+            srv_check.set_session(session);
+            if stop_ok {
+                // Ensure Smart TV DMR finishes tearing down the old decoder (~380 ms post-Stop)
+                // while checking `cast_gen` in 25 ms slices so rapid skips abort immediately.
+                while stopped_at.elapsed() < Duration::from_millis(380) {
+                    if cast_gen.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
             }
             if cast_gen.load(Ordering::Acquire) != my_gen {
                 return;
@@ -2050,7 +2282,7 @@ impl TxCasterApp {
         });
     }
 
-    /// Debounces rapid scrubber clicks / drags / ±30s taps (280 ms window) so clicking multiple
+    /// Debounces rapid scrubber clicks / drags / ±30s taps (380 ms window) so clicking multiple
     /// times in a row smoothly updates the scrubber and sends only ONE clean seek to the TV.
     fn cmd_seek_absolute(&mut self, target_sec: f64) {
         if self.controller.is_none() {
@@ -2069,7 +2301,7 @@ impl TxCasterApp {
         let Some((target_sec, queued_at)) = self.pending_seek else {
             return;
         };
-        if self.slider_dragging || queued_at.elapsed() < Duration::from_millis(280) {
+        if self.slider_dragging || queued_at.elapsed() < Duration::from_millis(380) {
             return;
         }
         self.pending_seek = None;
@@ -2080,12 +2312,17 @@ impl TxCasterApp {
         let Some(ctrl) = self.controller.clone() else {
             return;
         };
-        let Some(sess) = self.server.as_ref().and_then(|s| s.current_session()) else {
-            return;
-        };
         self.current_pos_sec = clamped;
 
-        if sess.use_ffmpeg() {
+        let use_ff = self.playback_state == "CONNECTING"
+            || self.active_cast_uses_ffmpeg
+            || self
+                .server
+                .as_ref()
+                .and_then(|s| s.current_session())
+                .map(|s| s.use_ffmpeg())
+                .unwrap_or(true);
+        if use_ff {
             self.push_log(format!("FFmpeg seek -> {}", format_hms(clamped)));
             self.cast_to_tv(clamped);
             return;
@@ -2358,7 +2595,7 @@ impl TxCasterApp {
     }
 
     fn maybe_poll_tv(&mut self) {
-        if self.ephemeral {
+        if self.ephemeral || self.slider_dragging || self.pending_seek.is_some() {
             return;
         }
         let active = matches!(
@@ -2374,21 +2611,44 @@ impl TxCasterApp {
         self.poll_in_flight = true;
         self.last_poll = Instant::now();
 
+        let my_gen = self.cast_gen.load(Ordering::Acquire);
+        let cast_gen = Arc::clone(&self.cast_gen);
+        let tv_lock = Arc::clone(&self.tv_cmd_lock);
         let tx = self.tx.clone();
         let ctx = self.ctx_ref.clone();
         thread::spawn(move || {
+            // Skip polling if a Cast / Seek / Stop SOAP command is currently in flight so we never
+            // contend with Samsung Tizen's UPnP daemon during stream transitions.
+            if tv_lock.try_lock().is_err() || cast_gen.load(Ordering::Acquire) != my_gen {
+                Self::send_event_bg(
+                    &tx,
+                    &ctx,
+                    AppEvent::PlaybackStatus {
+                        cast_gen: my_gen,
+                        state: "SKIPPED".to_string(),
+                        rel_time: 0.0,
+                        tv_duration: 0.0,
+                    },
+                );
+                return;
+            }
             let state = ctrl.get_transport_state().unwrap_or_else(|_| "UNKNOWN".to_string());
-            let (rel_time, tv_duration) = ctrl.get_position_info().unwrap_or((0.0, 0.0));
+            let (rel_time, tv_duration) = if cast_gen.load(Ordering::Acquire) == my_gen {
+                ctrl.get_position_info().unwrap_or((0.0, 0.0))
+            } else {
+                (0.0, 0.0)
+            };
             Self::send_event_bg(
                 &tx,
                 &ctx,
                 AppEvent::PlaybackStatus {
+                    cast_gen: my_gen,
                     state,
                     rel_time,
                     tv_duration,
                 },
             );
-            if ctrl.has_rendering_control() {
+            if cast_gen.load(Ordering::Acquire) == my_gen && ctrl.has_rendering_control() {
                 let volume = ctrl.get_volume().ok();
                 let muted = ctrl.get_mute().ok();
                 if volume.is_some() || muted.is_some() {
@@ -2598,7 +2858,6 @@ impl TxCasterApp {
                     self.playback_state = "PLAYING".to_string();
                     self.tv_online_state = Some(true);
                     self.tv_offline_banner = None;
-                    self.was_playing_movie = true;
                     self.last_poll = Instant::now();
                     let s = i18n::strings(self.prefs.lang);
                     self.push_log(s.log_playback_started.to_string());
@@ -2648,11 +2907,15 @@ impl TxCasterApp {
                     }
                 }
                 AppEvent::PlaybackStatus {
+                    cast_gen: ev_gen,
                     state,
                     rel_time,
                     tv_duration,
                 } => {
                     self.poll_in_flight = false;
+                    if ev_gen != self.cast_gen.load(Ordering::Acquire) || state == "SKIPPED" {
+                        continue;
+                    }
                     let mut trigger_outro = false;
                     let mut auto_next_path: Option<PathBuf> = None;
                     let prev_state = self.playback_state.clone();
@@ -2833,9 +3096,13 @@ impl TxCasterApp {
                         }
                     }
                 },
-                AppEvent::HwAccelDetected(accel) => {
-                    self.hw_accel = accel;
-                    self.push_log(format!("Video encoder: {}", accel.label()));
+                AppEvent::GpuCapabilitiesDetected(caps) => {
+                    self.hw_accel = caps.hw_accel;
+                    self.gpu_caps = caps;
+                    self.push_log(self.gpu_caps.log_summary());
+                    if self.mpv.is_some() {
+                        self.apply_local_upscale();
+                    }
                 }
             }
         }
@@ -3262,6 +3529,7 @@ impl TxCasterApp {
             || self.local_slider_dragging
             || self.show_sync_popover
             || self.show_color_popover
+            || self.show_upscale_popover
             || self.show_sub_style_modal
             || self.context_menu_open
             || egui::Popup::is_any_open(ctx)
@@ -3325,6 +3593,7 @@ impl TxCasterApp {
                         && !self.show_sub_style_modal
                         && !self.show_sync_popover
                         && !self.show_color_popover
+                        && !self.show_upscale_popover
                         && !egui::Popup::is_any_open(ctx)
                     {
                         let (scroll_y, seek_mod) = ctx.input(|i| {
@@ -3678,14 +3947,24 @@ impl TxCasterApp {
                             }
                         });
 
-                        // Video & Display (Color & HDR, Aspect Ratio, GPU hwdec, Deinterlace, Screenshot)
+                        // Video & Display (Upscale Studio, Color & HDR, Aspect Ratio, GPU hwdec, Deinterlace, Screenshot)
                         ui.menu_button(s.ctx_video, |ui| {
                             ui.set_min_width(220.0);
+                            if ui
+                                .button(RichText::new(s.ctx_upscale_studio).strong().color(p.accent))
+                                .clicked()
+                            {
+                                self.show_upscale_popover = true;
+                                self.show_color_popover = false;
+                                self.show_sync_popover = false;
+                                ui.close();
+                            }
                             if ui
                                 .button(RichText::new(s.ctx_color_studio).strong().color(p.accent))
                                 .clicked()
                             {
                                 self.show_color_popover = true;
+                                self.show_upscale_popover = false;
                                 self.show_sync_popover = false;
                                 ui.close();
                             }
@@ -4555,10 +4834,429 @@ impl TxCasterApp {
                             if let Some(mpv) = &self.mpv {
                                 mpv.apply_color_settings(&self.prefs.local_color);
                             }
+                            if self.prefs.local_upscale.is_active() || self.upscale_ab_bypass {
+                                self.apply_local_upscale();
+                            }
                             self.save_prefs();
                         }
                         if let Some(msg) = toast_msg {
                             self.show_osd_toast(msg);
+                        }
+                    }
+
+                    // 5c) Floating GPU Upscale Studio Popover (live neural GLSL shaders & A/B compare)
+                    if self.show_upscale_popover {
+                        let panel_w = 356.0;
+                        let panel_h_est = 370.0;
+                        let up_pos = pos2(
+                            (canvas_rect.right() - panel_w - 14.0).max(canvas_rect.left() + 12.0),
+                            (canvas_rect.bottom() - panel_h_est - 104.0).max(canvas_rect.top() + 48.0),
+                        );
+                        let mut up_changed = false;
+                        let mut close_up = false;
+                        let mut up_toast: Option<String> = None;
+
+                        let src_dims = self
+                            .current_media
+                            .as_ref()
+                            .filter(|m| m.width > 0 && m.height > 0)
+                            .map(|m| (m.width, m.height))
+                            .or_else(|| {
+                                self.mpv
+                                    .as_ref()
+                                    .filter(|m| m.snapshot.video_width > 0 && m.snapshot.video_height > 0)
+                                    .map(|m| (m.snapshot.video_width as u32, m.snapshot.video_height as u32))
+                            });
+                        let skipped_4k = self
+                            .mpv
+                            .as_ref()
+                            .map(|m| m.upscale_auto_skipped_4k)
+                            .unwrap_or(false);
+                        let active_shaders = self
+                            .mpv
+                            .as_ref()
+                            .map(|m| m.active_upscale_shaders)
+                            .unwrap_or(0);
+
+                        let up_area = egui::Area::new(egui::Id::unique("local_upscale_popover"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(up_pos)
+                            .show(ctx, |ui| {
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(18, 16, 15, 240))
+                                    .stroke(Stroke::new(1.0, p.accent))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(panel_w - 24.0);
+                                        ui.set_max_width(panel_w - 24.0);
+                                        ui.spacing_mut().slider_width = 165.0;
+
+                                        // Header + live status badge + close
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(s.upscale_studio_title)
+                                                    .strong()
+                                                    .size(13.0)
+                                                    .color(Color32::WHITE),
+                                            );
+                                            if self.upscale_ab_bypass {
+                                                Self::pill(
+                                                    ui,
+                                                    "A/B ORIGINAL",
+                                                    p.gold,
+                                                    p.gold_bg,
+                                                    p.gold_border,
+                                                );
+                                            } else if skipped_4k {
+                                                Self::pill(
+                                                    ui,
+                                                    "4K · Auto-Skip",
+                                                    p.text_secondary,
+                                                    Color32::from_rgba_unmultiplied(45, 42, 38, 200),
+                                                    p.border,
+                                                );
+                                            } else if self.prefs.local_upscale.is_active() {
+                                                let badge = if active_shaders > 0 {
+                                                    format!("{} · {} shader", self.prefs.local_upscale.preset.short_badge(), active_shaders)
+                                                } else {
+                                                    self.prefs.local_upscale.preset.short_badge().to_string()
+                                                };
+                                                Self::pill(
+                                                    ui,
+                                                    &badge,
+                                                    p.accent,
+                                                    Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 30),
+                                                    p.selected_border,
+                                                );
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    close_up = true;
+                                                }
+                                            });
+                                        });
+
+                                        // Detected GPU & source info line
+                                        ui.add_space(3.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let gpu_txt = format!(
+                                                "GPU: {} [{}]",
+                                                self.gpu_caps.short_gpu_name(),
+                                                self.gpu_caps.tier.label()
+                                            );
+                                            ui.label(RichText::new(gpu_txt).size(10.5).color(p.text_secondary));
+                                            if let Some((sw, sh)) = src_dims {
+                                                ui.label(
+                                                    RichText::new(format!("· Source {sw}×{sh}"))
+                                                        .size(10.5)
+                                                        .color(p.muted),
+                                                );
+                                            }
+                                        });
+
+                                        ui.add_space(6.0);
+
+                                        // Preset buttons + Auto-Best button
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                            let rec_preset = self.gpu_caps.recommended_local_preset();
+                                            let auto_btn = egui::Button::new(
+                                                RichText::new(format!("★ {}", s.upscale_recommended_btn))
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(p.accent),
+                                            )
+                                            .fill(Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 28))
+                                            .stroke(Stroke::new(1.0, p.selected_border))
+                                            .corner_radius(CornerRadius::same(5));
+                                            if ui
+                                                .add(auto_btn)
+                                                .on_hover_text(format!("Recommended for your GPU: {}", rec_preset.label()))
+                                                .clicked()
+                                            {
+                                                self.prefs.local_upscale = LocalUpscaleSettings::for_preset(rec_preset);
+                                                self.upscale_ab_bypass = false;
+                                                up_changed = true;
+                                                up_toast = Some(format!("AI Upscale: {}", rec_preset.label()));
+                                            }
+
+                                            for &preset in UpscalePreset::ALL {
+                                                let active = self.prefs.local_upscale.preset == preset;
+                                                let btn = egui::Button::new(
+                                                    RichText::new(preset.short_badge())
+                                                        .size(10.5)
+                                                        .color(if active { p.on_accent() } else { Color32::WHITE }),
+                                                )
+                                                .fill(if active { p.accent } else { Color32::from_rgba_unmultiplied(42, 38, 34, 220) })
+                                                .stroke(Stroke::new(1.0, if active { p.accent } else { p.border_strong }))
+                                                .corner_radius(CornerRadius::same(5));
+                                                if ui
+                                                    .add(btn)
+                                                    .on_hover_text(format!("{}\n{}", preset.label(), preset.description()))
+                                                    .clicked()
+                                                {
+                                                    self.prefs.local_upscale = LocalUpscaleSettings::for_preset(preset);
+                                                    self.upscale_ab_bypass = false;
+                                                    up_changed = true;
+                                                    up_toast = Some(format!("Upscale: {}", preset.label()));
+                                                }
+                                            }
+                                        });
+
+                                        ui.add_space(5.0);
+
+                                        // Full Preset Selector ComboBox + Description
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(s.upscale_preset_label).small().color(Color32::from_rgb(220, 214, 204)));
+                                            let mut close_cb = false;
+                                            egui::ComboBox::from_id_salt("local_upscale_preset_cb")
+                                                .selected_text(self.prefs.local_upscale.preset.label())
+                                                .width(230.0)
+                                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                                .show_ui(ui, |ui| {
+                                                    for &preset in UpscalePreset::ALL {
+                                                        let warn_tier = self.gpu_caps.tier != crate::upscale::GpuTier::Unknown
+                                                            && self.gpu_caps.tier < preset.min_recommended_tier();
+                                                        let lbl = if warn_tier {
+                                                            format!("{} (Heavy)", preset.label())
+                                                        } else {
+                                                            preset.label().to_string()
+                                                        };
+                                                        if ui
+                                                            .selectable_value(&mut self.prefs.local_upscale.preset, preset, lbl)
+                                                            .clicked()
+                                                        {
+                                                            self.prefs.local_upscale = LocalUpscaleSettings::for_preset(preset);
+                                                            self.upscale_ab_bypass = false;
+                                                            up_changed = true;
+                                                            close_cb = true;
+                                                        }
+                                                    }
+                                                });
+                                            if close_cb {
+                                                egui::Popup::close_all(ui.ctx());
+                                            }
+                                        });
+
+                                        ui.label(
+                                            RichText::new(self.prefs.local_upscale.preset.description())
+                                                .size(10.5)
+                                                .color(p.muted),
+                                        );
+
+                                        ui.add_space(4.0);
+                                        ui.separator();
+
+                                        // Enhancement toggles
+                                        if ui
+                                            .checkbox(&mut self.prefs.local_upscale.chroma_upscale, s.upscale_chroma_label)
+                                            .changed()
+                                        {
+                                            up_changed = true;
+                                        }
+                                        if ui
+                                            .checkbox(&mut self.prefs.local_upscale.deband, s.upscale_deband_label)
+                                            .changed()
+                                        {
+                                            up_changed = true;
+                                        }
+                                        if ui
+                                            .checkbox(&mut self.prefs.local_upscale.auto_deinterlace, s.upscale_deint_label)
+                                            .changed()
+                                        {
+                                            up_changed = true;
+                                        }
+                                        if ui
+                                            .checkbox(&mut self.prefs.local_upscale.smart_auto_skip_4k, s.upscale_skip_4k_label)
+                                            .changed()
+                                        {
+                                            up_changed = true;
+                                        }
+
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(s.upscale_crispness_label)
+                                                    .small()
+                                                    .color(Color32::from_rgb(220, 214, 204)),
+                                            );
+                                            let r = ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut self.prefs.local_upscale.adaptive_sharpen,
+                                                        0.0..=1.5,
+                                                    )
+                                                    .step_by(0.05)
+                                                    .fixed_decimals(2),
+                                                )
+                                                .on_hover_text(
+                                                    "Halo-free Adaptive Sharpen shader (0.65 = Cinema, 0.90–1.20 = Extra Crisp for soft 90s TV / DVDs). Double-click to reset.",
+                                                );
+                                            if r.changed() {
+                                                up_changed = true;
+                                            }
+                                            if r.double_clicked() {
+                                                self.prefs.local_upscale.adaptive_sharpen = 0.65;
+                                                up_changed = true;
+                                            }
+                                        });
+
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(s.color_sharpen).small().color(Color32::from_rgb(220, 214, 204)));
+                                            let r = ui.add(
+                                                egui::Slider::new(&mut self.prefs.local_upscale.sharpen, 0.0..=1.0)
+                                                    .step_by(0.05)
+                                                    .fixed_decimals(2),
+                                            );
+                                            if r.changed() {
+                                                up_changed = true;
+                                            }
+                                            if r.double_clicked() {
+                                                self.prefs.local_upscale.sharpen = 0.0;
+                                                up_changed = true;
+                                            }
+                                        });
+
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            let ab_active = self.upscale_ab_bypass;
+                                            let ab_btn = egui::Button::new(
+                                                RichText::new(if ab_active {
+                                                    "● Showing Original (U)"
+                                                } else {
+                                                    s.upscale_ab_btn
+                                                })
+                                                .size(11.0)
+                                                .strong()
+                                                .color(if ab_active { p.on_accent() } else { Color32::WHITE }),
+                                            )
+                                            .fill(if ab_active { p.gold } else { Color32::from_rgba_unmultiplied(45, 42, 38, 220) })
+                                            .stroke(Stroke::new(1.0, if ab_active { p.gold_border } else { p.border_strong }))
+                                            .corner_radius(CornerRadius::same(6));
+                                            if ui
+                                                .add_enabled(self.prefs.local_upscale.is_active(), ab_btn)
+                                                .on_hover_text(s.upscale_ab_tip)
+                                                .clicked()
+                                            {
+                                                self.upscale_ab_bypass = !self.upscale_ab_bypass;
+                                                up_changed = true;
+                                                up_toast = Some(if self.upscale_ab_bypass {
+                                                    "A/B Compare: ORIGINAL".to_string()
+                                                } else {
+                                                    format!("A/B Compare: {}", self.prefs.local_upscale.preset.label())
+                                                });
+                                            }
+
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if ui.small_button(s.color_reset_all).clicked() {
+                                                    self.prefs.local_upscale = LocalUpscaleSettings::default();
+                                                    self.upscale_ab_bypass = false;
+                                                    up_changed = true;
+                                                    up_toast = Some("Upscale: Off".to_string());
+                                                }
+                                            });
+                                        });
+                                    });
+                            });
+
+                        if up_area.response.hovered() {
+                            any_hud_hovered = true;
+                        }
+                        if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos())
+                            && up_area.response.rect.expand(8.0).contains(ptr)
+                        {
+                            any_hud_hovered = true;
+                        }
+                        if close_up {
+                            self.show_upscale_popover = false;
+                        }
+                        if up_changed {
+                            self.apply_local_upscale();
+                            self.save_prefs();
+                        }
+                        if let Some(msg) = up_toast {
+                            self.show_osd_toast(msg);
+                        }
+                    }
+
+                    // 5d) Contextual 1-Click Low-Res Upscale Decision Banner (Local Player)
+                    if !self.prefs.local_upscale.is_active()
+                        && !self.show_upscale_popover
+                        && let Some(m) = self.current_media.clone()
+                        && m.width >= 160
+                        && m.height >= 120
+                        && m.width <= 1360
+                        && m.height <= 768
+                        && self.dismissed_upscale_prompt_path.as_ref() != Some(&m.path)
+                    {
+                        let mut chosen_preset: Option<UpscalePreset> = None;
+                        let mut dismiss_prompt = false;
+                        let bar_w = 510.0f32.min((canvas_rect.width() - 28.0).max(300.0));
+                        let bar_pos = pos2(
+                            canvas_rect.center().x - bar_w * 0.5,
+                            canvas_rect.top() + if self.is_fullscreen { 54.0 } else { 14.0 },
+                        );
+                        let banner_area = egui::Area::new(egui::Id::unique("local_lowres_upscale_prompt"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(bar_pos)
+                            .show(ctx, |ui| {
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(20, 18, 16, 232))
+                                    .stroke(Stroke::new(1.0, p.accent))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(12, 7))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "✨ {}×{} · {}",
+                                                    m.width, m.height, s.upscale_prompt_lowres
+                                                ))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                            );
+                                            let rec = self.gpu_caps.recommended_local_preset();
+                                            let btn_ai = egui::Button::new(
+                                                RichText::new(format!("★ {}", rec.short_badge()))
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(p.on_accent()),
+                                            )
+                                            .fill(p.accent)
+                                            .corner_radius(CornerRadius::same(5));
+                                            if ui.add(btn_ai).clicked() {
+                                                chosen_preset = Some(rec);
+                                            }
+                                            let btn_crisp = egui::Button::new(
+                                                RichText::new(s.upscale_prompt_crisp_dvd)
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(p.gold),
+                                            )
+                                            .fill(p.gold_bg)
+                                            .stroke(Stroke::new(1.0, p.gold_border))
+                                            .corner_radius(CornerRadius::same(5));
+                                            if ui.add(btn_crisp).clicked() {
+                                                chosen_preset = Some(UpscalePreset::OldRipRescue);
+                                            }
+                                            if ui.small_button(s.upscale_prompt_no).clicked() {
+                                                dismiss_prompt = true;
+                                            }
+                                        });
+                                    });
+                            });
+                        if banner_area.response.hovered() {
+                            any_hud_hovered = true;
+                        }
+                        if let Some(preset) = chosen_preset {
+                            self.prefs.local_upscale = LocalUpscaleSettings::for_preset(preset);
+                            self.upscale_ab_bypass = false;
+                            self.apply_local_upscale();
+                            self.save_prefs();
+                            self.show_osd_toast(format!("AI Upscale: {} (Press U for A/B)", preset.label()));
+                        } else if dismiss_prompt {
+                            self.dismissed_upscale_prompt_path = Some(m.path);
                         }
                     }
 
@@ -4762,7 +5460,7 @@ impl TxCasterApp {
 
                                         ui.add_space(4.0);
 
-                                        // Volume Mute + Slider (0..=150%)
+                                        // Precision Volume: Mute + [−] + 115px Slider + [+] + Readout (wheel-scrollable)
                                         let (cur_vol, cur_muted, cur_speed, cur_night) = self
                                             .mpv
                                             .as_ref()
@@ -4786,22 +5484,99 @@ impl TxCasterApp {
                                             mpv.set_muted(!cur_muted);
                                         }
 
-                                        let mut vol_f32 = cur_vol as f32;
-                                        ui.spacing_mut().slider_width = 74.0;
+                                        let mut new_local_vol: Option<f64> = None;
+                                        let shift_held = ctx.input(|i| i.modifiers.shift);
+                                        let step_btn = if shift_held { 1.0 } else { 5.0 };
+
                                         if ui
                                             .add(
+                                                egui::Button::new(RichText::new("−").strong().size(12.0).color(Color32::WHITE))
+                                                    .fill(btn_bg)
+                                                    .stroke(Stroke::new(1.0, btn_border))
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .min_size(vec2(22.0, 24.0)),
+                                            )
+                                            .on_hover_text("Volume −5% (Shift: −1%)")
+                                            .clicked()
+                                        {
+                                            new_local_vol = Some((cur_vol - step_btn).clamp(0.0, 150.0));
+                                        }
+
+                                        let mut vol_f32 = cur_vol as f32;
+                                        ui.spacing_mut().slider_width = 115.0;
+                                        let vol_resp = ui
+                                            .add(
                                                 egui::Slider::new(&mut vol_f32, 0.0..=150.0)
+                                                    .step_by(1.0)
                                                     .show_value(false),
                                             )
-                                            .on_hover_text(format!("{:.0}%", vol_f32))
-                                            .changed()
+                                            .on_hover_text(format!("Volume: {:.0}% (scroll for ±2%, double-click for 100%)", vol_f32));
+                                        if vol_resp.changed() {
+                                            new_local_vol = Some(vol_f32.round() as f64);
+                                        }
+                                        if vol_resp.double_clicked() {
+                                            new_local_vol = Some(100.0);
+                                        }
+                                        if vol_resp.hovered() {
+                                            let wheel: f32 = ctx.input(|i| {
+                                                i.events
+                                                    .iter()
+                                                    .filter_map(|ev| match ev {
+                                                        egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                                                        _ => None,
+                                                    })
+                                                    .sum()
+                                            });
+                                            if wheel.abs() > 0.01 {
+                                                let dir = if wheel > 0.0 { 1.0 } else { -1.0 };
+                                                let w_step = if shift_held { 1.0 } else { 2.0 };
+                                                new_local_vol = Some((cur_vol + dir * w_step).clamp(0.0, 150.0));
+                                            }
+                                        }
+
+                                        if ui
+                                            .add(
+                                                egui::Button::new(RichText::new("+").strong().size(12.0).color(Color32::WHITE))
+                                                    .fill(btn_bg)
+                                                    .stroke(Stroke::new(1.0, btn_border))
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .min_size(vec2(22.0, 24.0)),
+                                            )
+                                            .on_hover_text("Volume +5% (Shift: +1%)")
+                                            .clicked()
+                                        {
+                                            new_local_vol = Some((cur_vol + step_btn).clamp(0.0, 150.0));
+                                        }
+
+                                        let vol_lbl = if cur_muted {
+                                            "MUTE".to_string()
+                                        } else {
+                                            format!("{:.0}%", cur_vol)
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(vol_lbl)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(if cur_muted { p.danger } else { Color32::from_rgb(225, 220, 212) }),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_text("Click to reset to 100%")
+                                            .clicked()
+                                        {
+                                            new_local_vol = Some(100.0);
+                                        }
+
+                                        if let Some(nv) = new_local_vol
                                             && let Some(mpv) = &mut self.mpv
                                         {
-                                            mpv.set_volume(vol_f32 as f64);
-                                            if cur_muted && vol_f32 > 0.0 {
+                                            mpv.set_volume(nv);
+                                            if cur_muted && nv > 0.0 {
                                                 mpv.set_muted(false);
                                             }
-                                            self.prefs.local_volume = vol_f32 as f64;
+                                            self.prefs.local_volume = nv;
                                             self.save_prefs();
                                         }
 
@@ -4909,6 +5684,51 @@ impl TxCasterApp {
                                                 self.show_osd_toast(if next { "Night Mode ON" } else { "Night Mode OFF" });
                                             }
 
+                                            // GPU Upscale Studio popover toggle (live neural GLSL shaders)
+                                            let up_skipped_4k = self
+                                                .mpv
+                                                .as_ref()
+                                                .map(|m| m.upscale_auto_skipped_4k)
+                                                .unwrap_or(false);
+                                            let up_active = self.show_upscale_popover
+                                                || (self.prefs.local_upscale.is_active() && !up_skipped_4k);
+                                            let up_col = if self.upscale_ab_bypass {
+                                                p.gold
+                                            } else if up_skipped_4k && !self.show_upscale_popover {
+                                                p.muted
+                                            } else if up_active {
+                                                p.accent
+                                            } else {
+                                                Color32::WHITE
+                                            };
+                                            let up_tip = if up_skipped_4k {
+                                                "GPU Upscale Studio — Auto-skipped on native 4K video"
+                                            } else {
+                                                s.tip_upscale_btn
+                                            };
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(s.local_upscale_btn)
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(up_col),
+                                                    )
+                                                    .fill(if up_active { p.accent_subtle } else { btn_bg })
+                                                    .stroke(Stroke::new(1.0, if up_active { up_col } else { btn_border }))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .min_size(vec2(30.0, 26.0)),
+                                                )
+                                                .on_hover_text(up_tip)
+                                                .clicked()
+                                            {
+                                                self.show_upscale_popover = !self.show_upscale_popover;
+                                                if self.show_upscale_popover {
+                                                    self.show_color_popover = false;
+                                                    self.show_sync_popover = false;
+                                                }
+                                            }
+
                                             // Color & HDR Studio popover toggle (live GPU shaders)
                                             let color_active = self.show_color_popover
                                                 || self.prefs.local_color.is_modified();
@@ -4930,6 +5750,7 @@ impl TxCasterApp {
                                             {
                                                 self.show_color_popover = !self.show_color_popover;
                                                 if self.show_color_popover {
+                                                    self.show_upscale_popover = false;
                                                     self.show_sync_popover = false;
                                                 }
                                             }
@@ -4955,6 +5776,7 @@ impl TxCasterApp {
                                                 self.show_sync_popover = !self.show_sync_popover;
                                                 if self.show_sync_popover {
                                                     self.show_color_popover = false;
+                                                    self.show_upscale_popover = false;
                                                 }
                                             }
 
@@ -5963,28 +6785,14 @@ impl eframe::App for TxCasterApp {
                         self.send_simple_cmd("Pause", |c| c.pause());
                     }
                     if icons::icon_button(ui, Icon::Stop, s.tip_stop, 32.0, p.danger, p.surface, p.hover, p.border).clicked() {
-                        self.save_tv_resume_position();
-                        self.cast_gen.fetch_add(1, Ordering::AcqRel);
-                        self.pending_seek = None;
-                        if let Some(srv) = &self.server {
-                            srv.kill_all_ffmpeg();
-                        }
-                        self.user_stopped_cast = true;
-                        self.was_playing_movie = false;
-                        self.playback_state = "STOPPED".to_string();
-                        self.current_pos_sec = 0.0;
-                        self.stream_offset_sec = 0.0;
-                        self.active_cast_path = None;
-                        self.pending_stream_apply = false;
-                        self.pending_resume_after_extract = None;
-                        self.telemetry.reset();
-                        self.send_simple_cmd("Stop", |c| c.stop());
+                        self.stop_tv_gracefully("Stop", true);
                     }
                     if icons::icon_button(ui, Icon::Forward, s.tip_fwd, 32.0, p.text, p.surface, p.hover, p.border).clicked() {
                         self.cmd_seek_absolute(self.current_pos_sec + 30.0);
                     }
 
-                    // Smart TV Volume & Mute (UPnP RenderingControl:1)
+                    // Smart TV Precision Volume & Mute (UPnP RenderingControl:1)
+                    // Mute + [−] + 130px Slider + [+] + Live Numeric Readout + Scroll Wheel ±1
                     let tv_has_vol = self
                         .selected_tv
                         .and_then(|i| self.devices.get(i))
@@ -5992,8 +6800,9 @@ impl eframe::App for TxCasterApp {
                         .is_some_and(|s| !s.is_empty())
                         || self.tv_volume.is_some();
                     if tv_has_vol {
-                        ui.add_space(4.0);
-                        let vol_ic = if self.tv_muted || self.tv_volume == Some(0) {
+                        ui.add_space(6.0);
+                        let cur_tv_vol = self.tv_volume.unwrap_or(20);
+                        let vol_ic = if self.tv_muted || cur_tv_vol == 0 {
                             Icon::VolumeMute
                         } else {
                             Icon::Audio
@@ -6012,14 +6821,82 @@ impl eframe::App for TxCasterApp {
                         {
                             self.toggle_tv_mute();
                         }
-                        let mut vol_val = self.tv_volume.unwrap_or(20) as f32;
-                        ui.spacing_mut().slider_width = 62.0;
+
+                        let shift_held = ctx.input(|i| i.modifiers.shift);
+                        let step: i16 = if shift_held { 5 } else { 1 };
+                        let mut next_tv_vol: Option<u8> = None;
+
                         if ui
-                            .add(egui::Slider::new(&mut vol_val, 0.0..=100.0).show_value(false))
-                            .on_hover_text(format!("{}: {:.0}%", s.tip_tv_volume, vol_val))
-                            .changed()
+                            .add(
+                                egui::Button::new(RichText::new("−").strong().size(13.0).color(p.text))
+                                    .fill(p.surface)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(vec2(24.0, 26.0)),
+                            )
+                            .on_hover_text("TV Volume −1 (Shift: −5)")
+                            .clicked()
                         {
-                            self.queue_tv_volume(vol_val.round().clamp(0.0, 100.0) as u8);
+                            next_tv_vol = Some((cur_tv_vol as i16 - step).clamp(0, 100) as u8);
+                        }
+
+                        let mut vol_val = cur_tv_vol as f32;
+                        ui.spacing_mut().slider_width = 132.0;
+                        let tv_vol_resp = ui
+                            .add(
+                                egui::Slider::new(&mut vol_val, 0.0..=100.0)
+                                    .step_by(1.0)
+                                    .show_value(false),
+                            )
+                            .on_hover_text(format!("{}: {} (scroll wheel for ±1, Shift+scroll ±5)", s.tip_tv_volume, cur_tv_vol));
+                        if tv_vol_resp.changed() {
+                            next_tv_vol = Some(vol_val.round().clamp(0.0, 100.0) as u8);
+                        }
+                        if tv_vol_resp.hovered() {
+                            let wheel: f32 = ctx.input(|i| {
+                                i.events
+                                    .iter()
+                                    .filter_map(|ev| match ev {
+                                        egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                                        _ => None,
+                                    })
+                                    .sum()
+                            });
+                            if wheel.abs() > 0.01 {
+                                let dir: i16 = if wheel > 0.0 { 1 } else { -1 };
+                                next_tv_vol = Some((cur_tv_vol as i16 + dir * step).clamp(0, 100) as u8);
+                            }
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("+").strong().size(13.0).color(p.text))
+                                    .fill(p.surface)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(vec2(24.0, 26.0)),
+                            )
+                            .on_hover_text("TV Volume +1 (Shift: +5)")
+                            .clicked()
+                        {
+                            next_tv_vol = Some((cur_tv_vol as i16 + step).clamp(0, 100) as u8);
+                        }
+
+                        let tv_vol_txt = if self.tv_muted {
+                            "MUTE".to_string()
+                        } else {
+                            format!("{cur_tv_vol:>2}")
+                        };
+                        ui.label(
+                            RichText::new(tv_vol_txt)
+                                .monospace()
+                                .strong()
+                                .size(11.5)
+                                .color(if self.tv_muted { p.danger } else { p.text_secondary }),
+                        );
+
+                        if let Some(nv) = next_tv_vol {
+                            self.queue_tv_volume(nv);
                         }
                     }
 
@@ -6444,25 +7321,119 @@ impl eframe::App for TxCasterApp {
                                     p.selected_border,
                                 );
                             }
-                            let mode_pill = if self.active_bitmap_sub_index().is_some() {
-                                s.subs_bitmap_badge
-                            } else if self.prefs.burn_in && self.active_prepared_subtitle().is_some() {
-                                s.burn_in_badge
-                            } else if self.prefs.audio_target == AudioTarget::Stereo20 && audio_ch > 2 {
-                                s.stereo_downmix_badge
-                            } else if self.prefs.force_ffmpeg
-                                || audio_transcode
-                                || (self.ffmpeg_bin.is_some()
-                                    && (!m.embedded_subtitles.is_empty()
-                                        || self.selected_audio > 0
-                                        || m.mp4_needs_safe_remux().is_some()))
-                            {
-                                s.remux_copy_badge
+                            let active_up_dims = compute_tv_upscale_dims(
+                                m.width,
+                                m.height,
+                                self.prefs.tv_upscale.target,
+                            );
+                            if let Some((uw, uh)) = active_up_dims {
+                                let up_lbl = format!(
+                                    "★ {} → {uw}×{uh}",
+                                    self.gpu_caps.best_tv_backend_label(self.prefs.tv_upscale.quality)
+                                );
+                                Self::pill(ui, &up_lbl, p.gold, p.gold_bg, p.gold_border);
                             } else {
-                                s.direct_play_badge
-                            };
-                            Self::pill(ui, mode_pill, p.accent_secondary, p.surface, p.border_strong);
+                                let mode_pill = if self.active_bitmap_sub_index().is_some() {
+                                    s.subs_bitmap_badge
+                                } else if self.prefs.burn_in && self.active_prepared_subtitle().is_some() {
+                                    s.burn_in_badge
+                                } else if self.prefs.audio_target == AudioTarget::Stereo20 && audio_ch > 2 {
+                                    s.stereo_downmix_badge
+                                } else if self.prefs.force_ffmpeg
+                                    || audio_transcode
+                                    || (self.ffmpeg_bin.is_some()
+                                        && (!m.embedded_subtitles.is_empty()
+                                            || self.selected_audio > 0
+                                            || m.mp4_needs_safe_remux().is_some()))
+                                {
+                                    s.remux_copy_badge
+                                } else {
+                                    s.direct_play_badge
+                                };
+                                Self::pill(ui, mode_pill, p.accent_secondary, p.surface, p.border_strong);
+                            }
                         });
+
+                        // Contextual 1-Click Low-Res Upscale Decision Banner (Smart TV mode)
+                        let m_low_res = m.width >= 160 && m.height >= 120 && m.width <= 1360 && m.height <= 768;
+                        let m_path_clone = m.path.clone();
+                        let m_w = m.width;
+                        let m_h = m.height;
+                        if m_low_res
+                            && self.prefs.tv_upscale.target == TvUpscaleTarget::Off
+                            && self.dismissed_upscale_prompt_path.as_ref() != Some(&m_path_clone)
+                        {
+                            let mut pick_target: Option<(TvUpscaleTarget, TvUpscaleQuality)> = None;
+                            let mut dismiss_tv_prompt = false;
+                            ui.add_space(6.0);
+                            Frame::new()
+                                .fill(p.gold_bg)
+                                .stroke(Stroke::new(1.0, p.gold_border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let eng = self.gpu_caps.best_tv_backend_label(TvUpscaleQuality::OldRipRescue);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "✨ {m_w}×{m_h} · {} ({eng})",
+                                                s.upscale_prompt_lowres
+                                            ))
+                                            .small()
+                                            .strong()
+                                            .color(p.gold),
+                                        );
+                                        let btn_4k = egui::Button::new(
+                                            RichText::new(s.upscale_prompt_yes_4k)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(p.on_accent()),
+                                        )
+                                        .fill(p.accent)
+                                        .corner_radius(CornerRadius::same(5));
+                                        if ui.add(btn_4k).clicked() {
+                                            pick_target = Some((
+                                                TvUpscaleTarget::AutoLowRes4K,
+                                                TvUpscaleQuality::OldRipRescue,
+                                            ));
+                                        }
+                                        let btn_1080 = egui::Button::new(
+                                            RichText::new(s.upscale_prompt_yes_1080)
+                                                .size(11.0)
+                                                .color(p.text),
+                                        )
+                                        .fill(p.surface_elevated)
+                                        .stroke(Stroke::new(1.0, p.border_strong))
+                                        .corner_radius(CornerRadius::same(5));
+                                        if ui.add(btn_1080).clicked() {
+                                            pick_target = Some((
+                                                TvUpscaleTarget::AutoLowRes1080p,
+                                                TvUpscaleQuality::OldRipRescue,
+                                            ));
+                                        }
+                                        if ui.small_button(s.upscale_prompt_no).clicked() {
+                                            dismiss_tv_prompt = true;
+                                        }
+                                    });
+                                });
+                            if let Some((tgt, qual)) = pick_target {
+                                self.prefs.tv_upscale.target = tgt;
+                                self.prefs.tv_upscale.quality = qual;
+                                self.prefs.tv_upscale.prefer_hevc = self.gpu_caps.hevc_encoder().is_some();
+                                self.save_prefs();
+                                self.push_log(format!(
+                                    "Smart TV Upscale enabled: {} · {} ({})",
+                                    tgt.label(),
+                                    qual.label(),
+                                    self.gpu_caps.best_tv_backend_label(qual)
+                                ));
+                                if self.is_playback_active() {
+                                    self.pending_stream_apply = true;
+                                }
+                            } else if dismiss_tv_prompt {
+                                self.dismissed_upscale_prompt_path = Some(m_path_clone);
+                            }
+                        }
                     } else {
                         ui.label(RichText::new(s.no_file_selected).small().color(p.muted));
                     }
@@ -6784,6 +7755,139 @@ impl eframe::App for TxCasterApp {
                             .changed()
                         {
                             changed = true;
+                        }
+                    });
+                    // Smart TV AI / GPU Upscaling row (probed dynamically per GPU & FFmpeg build;
+                    // automatically grayed out when the loaded video is already native 4K or skipped by rule)
+                    ui.add_space(2.0);
+                    let loaded_dims = self
+                        .current_media
+                        .as_ref()
+                        .filter(|m| m.width > 0 && m.height > 0)
+                        .map(|m| (m.width, m.height));
+                    let is_native_4k_loaded = loaded_dims.is_some_and(|(w, h)| w >= 3760 || h >= 2080);
+                    let active_upscale_dims = loaded_dims
+                        .and_then(|(w, h)| compute_tv_upscale_dims(w, h, self.prefs.tv_upscale.target));
+                    let engine_controls_enabled = !is_native_4k_loaded
+                        && (loaded_dims.is_none() || active_upscale_dims.is_some());
+
+                    ui.horizontal_wrapped(|ui| {
+                        // Target selector: disabled (grayed out) when loaded video is already native 4K
+                        ui.add_enabled_ui(!is_native_4k_loaded, |ui| {
+                            ui.label(RichText::new(s.tv_upscale_label).small().color(p.muted));
+                            let prev_t = self.prefs.tv_upscale.target;
+                            egui::ComboBox::from_id_salt("tv_upscale_target_cb")
+                                .selected_text(self.prefs.tv_upscale.target.label())
+                                .width(142.0)
+                                .show_ui(ui, |ui| {
+                                    for &t in TvUpscaleTarget::ALL {
+                                        ui.selectable_value(&mut self.prefs.tv_upscale.target, t, t.label());
+                                    }
+                                });
+                            if self.prefs.tv_upscale.target != prev_t {
+                                changed = true;
+                            }
+                        });
+
+                        if self.prefs.tv_upscale.target != TvUpscaleTarget::Off {
+                            // Engine & HEVC controls: grayed out whenever upscaling is bypassed for current file
+                            ui.add_enabled_ui(engine_controls_enabled, |ui| {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(s.tv_upscale_quality_label).small().color(p.muted));
+                                let prev_q = self.prefs.tv_upscale.quality;
+                                egui::ComboBox::from_id_salt("tv_upscale_quality_cb")
+                                    .selected_text(self.prefs.tv_upscale.quality.label())
+                                    .width(172.0)
+                                    .show_ui(ui, |ui| {
+                                        for &q in TvUpscaleQuality::ALL {
+                                            ui.selectable_value(&mut self.prefs.tv_upscale.quality, q, q.label());
+                                        }
+                                    });
+                                if self.prefs.tv_upscale.quality != prev_q {
+                                    changed = true;
+                                }
+
+                                let hevc_enc = self.gpu_caps.hevc_encoder();
+                                let hevc_tip = if let Some(enc) = hevc_enc {
+                                    format!("Hardware HEVC encoder detected: {enc} (crisper 4K upscaled detail)")
+                                } else {
+                                    "No hardware HEVC encoder detected — will use H.264 automatically.".to_string()
+                                };
+                                if ui
+                                    .add_enabled(
+                                        hevc_enc.is_some(),
+                                        egui::Checkbox::new(
+                                            &mut self.prefs.tv_upscale.prefer_hevc,
+                                            s.tv_upscale_hevc_label,
+                                        ),
+                                    )
+                                    .on_hover_text(hevc_tip)
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+
+                            let backend = self.gpu_caps.best_tv_backend(self.prefs.tv_upscale.quality);
+                            let backend_lbl = self.gpu_caps.best_tv_backend_label(self.prefs.tv_upscale.quality);
+
+                            if is_native_4k_loaded {
+                                Self::pill(
+                                    ui,
+                                    "Skipped · Native 4K (Untouched)",
+                                    p.muted,
+                                    p.surface,
+                                    p.border,
+                                );
+                            } else if let Some((uw, uh)) = active_upscale_dims {
+                                let active_preview = format!("★ ACTIVE · {backend_lbl} → {uw}×{uh}");
+                                Self::pill(
+                                    ui,
+                                    &active_preview,
+                                    if backend.is_neural_or_hw_sr() { p.gold } else { p.accent },
+                                    if backend.is_neural_or_hw_sr() { p.gold_bg } else { p.accent_subtle },
+                                    if backend.is_neural_or_hw_sr() { p.gold_border } else { p.selected_border },
+                                );
+                            } else if let Some((sw, sh)) = loaded_dims {
+                                let standby_lbl = format!("Standby · {sw}×{sh} (Skipped by rule)");
+                                Self::pill(
+                                    ui,
+                                    &standby_lbl,
+                                    p.muted,
+                                    p.surface,
+                                    p.border,
+                                );
+                            } else {
+                                let ready_lbl = format!("Ready · {backend_lbl}");
+                                Self::pill(
+                                    ui,
+                                    &ready_lbl,
+                                    p.text_secondary,
+                                    p.surface_elevated,
+                                    p.border,
+                                );
+                            }
+
+                            if cfg!(windows)
+                                && engine_controls_enabled
+                                && self.gpu_caps.can_upgrade_ffmpeg_for_vulkan_ai()
+                            {
+                                if ui
+                                    .small_button(RichText::new(s.tv_upscale_upgrade_ffmpeg).color(p.accent))
+                                    .on_hover_text("Downloads FFmpeg Full (with libplacebo + Vulkan) to unlock real-time FSRCNNX / ArtCNN neural shaders for Smart TV casting.")
+                                    .clicked()
+                                {
+                                    self.open_ffmpeg_upgrade_modal();
+                                }
+                            }
+                        } else if is_native_4k_loaded {
+                            Self::pill(
+                                ui,
+                                "Native 4K (No upscale needed)",
+                                p.muted,
+                                p.surface,
+                                p.border,
+                            );
                         }
                     });
                     if changed {

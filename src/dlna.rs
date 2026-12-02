@@ -699,9 +699,10 @@ impl DLNAController {
         );
 
         let mut last_err = String::new();
+        let mut retry_delay_ms = 350u64;
         for attempt in 0..=retries {
             if attempt > 0 {
-                thread::sleep(Duration::from_millis(350));
+                thread::sleep(Duration::from_millis(retry_delay_ms));
             }
             match client
                 .post(endpoint_url)
@@ -716,11 +717,17 @@ impl DLNAController {
                     let text = resp.text().unwrap_or_default();
                     if !status.is_success() {
                         let preview: String = text.chars().take(250).collect();
-                        return Err(format!("UPnP SOAP {action} HTTP {status}: {preview}"));
+                        last_err = format!("UPnP SOAP {action} HTTP {status}: {preview}");
+                        if attempt < retries && is_transient_transition_fault(action, &text) {
+                            retry_delay_ms = 450;
+                            continue;
+                        }
+                        return Err(last_err);
                     }
                     return Ok(text);
                 }
                 Err(e) => {
+                    retry_delay_ms = 350;
                     last_err = format!(
                         "UPnP SOAP {action} connection error ({endpoint_url}): {}",
                         format_reqwest_error(&e)
@@ -882,6 +889,19 @@ impl DLNAController {
     }
 }
 
+/// Detects transient UPnP AVTransport state-transition faults (701 Transition not available,
+/// 705 Transport is locked) that Smart TVs occasionally emit right after `Stop` during rapid seeks.
+fn is_transient_transition_fault(action: &str, body: &str) -> bool {
+    if !matches!(action, "SetAVTransportURI" | "Play") {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains(">701<")
+        || lower.contains(">705<")
+        || lower.contains("transition not available")
+        || lower.contains("transport is locked")
+}
+
 fn parse_rendering_volume_xml(xml: &str) -> Option<u8> {
     let doc = roxmltree::Document::parse(xml).ok()?;
     for node in doc.descendants() {
@@ -913,6 +933,17 @@ fn parse_rendering_mute_xml(xml: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_transient_transition_fault() {
+        let fault_701 = "<UPnPError><errorCode>701</errorCode><errorDescription>Transition not available</errorDescription></UPnPError>";
+        let fault_705 = "<UPnPError><errorCode>705</errorCode><errorDescription>Transport is locked</errorDescription></UPnPError>";
+        let fault_714 = "<UPnPError><errorCode>714</errorCode><errorDescription>Illegal MIME-type</errorDescription></UPnPError>";
+        assert!(is_transient_transition_fault("SetAVTransportURI", fault_701));
+        assert!(is_transient_transition_fault("Play", fault_705));
+        assert!(!is_transient_transition_fault("Stop", fault_701));
+        assert!(!is_transient_transition_fault("SetAVTransportURI", fault_714));
+    }
 
     #[test]
     fn test_didl_lite_valid_xml() {
