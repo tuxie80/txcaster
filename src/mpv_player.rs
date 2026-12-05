@@ -17,6 +17,7 @@ use crate::ffmpeg::{
     get_ffmpeg_install_dir, get_ffmpeg_user_fallback_dir,
 };
 use crate::upscale::{GpuCapabilities, GpuTier, LocalUpscaleSettings, UpscalePreset, stage_mpv_shaders};
+use crate::web_stream::NetworkStreamInfo;
 use serde::{Deserialize, Serialize};
 
 // =============================================================================
@@ -969,6 +970,7 @@ impl MpvShared {
 
 struct PendingLoad {
     path: PathBuf,
+    network: Option<NetworkStreamInfo>,
     start_sec: f64,
     audio_index_0based: usize,
     external_sub: Option<PathBuf>,
@@ -1077,9 +1079,11 @@ impl LocalMpvPlayer {
         Arc::clone(&self.shared)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn load_file(
         &mut self,
         path: &Path,
+        network: Option<&NetworkStreamInfo>,
         start_sec: f64,
         audio_index_0based: usize,
         external_sub: Option<&Path>,
@@ -1089,6 +1093,7 @@ impl LocalMpvPlayer {
         self.loaded_path = Some(path.to_path_buf());
         let req = PendingLoad {
             path: path.to_path_buf(),
+            network: network.cloned(),
             start_sec,
             audio_index_0based,
             external_sub: external_sub.map(Path::to_path_buf),
@@ -1119,8 +1124,20 @@ impl LocalMpvPlayer {
         self.shared.set_prop_f64("speed", self.speed);
         self.shared.set_prop_f64("audio-delay", self.audio_delay_ms as f64 / 1000.0);
         self.shared.set_prop_f64("sub-delay", self.sub_delay_ms as f64 / 1000.0);
-        self.shared
-            .set_prop_str("aid", &(req.audio_index_0based + 1).to_string());
+        self.shared.command(&["change-list", "http-header-fields", "clr", ""]);
+        if let Some(net) = &req.network {
+            if let Some(ua) = net.user_agent() {
+                self.shared.set_prop_str("user-agent", &ua);
+            }
+            for hdr in net.mpv_header_list() {
+                self.shared
+                    .command(&["change-list", "http-header-fields", "append", &hdr]);
+            }
+            self.shared.set_prop_str("aid", "auto");
+        } else {
+            self.shared
+                .set_prop_str("aid", &(req.audio_index_0based + 1).to_string());
+        }
         self.shared.command(&["change-list", "sub-files", "clr", ""]);
         if let Some(ext) = &req.external_sub {
             self.shared.set_prop_str("sub-files", &ext.to_string_lossy());
@@ -1130,14 +1147,19 @@ impl LocalMpvPlayer {
         } else {
             self.shared.set_prop_str("sid", "no");
         }
-        if req.start_sec > 0.5 {
+        let is_live = req.network.as_ref().is_some_and(|n| n.is_live);
+        if !is_live && req.start_sec > 0.5 {
             self.shared.set_prop_str("start", &format!("{:.2}", req.start_sec));
         } else {
             self.shared.set_prop_str("start", "0");
         }
         self.shared.set_prop_bool("pause", false);
-        let p_str = req.path.to_string_lossy().into_owned();
-        self.shared.command(&["loadfile", &p_str, "replace"]);
+        let target = req
+            .network
+            .as_ref()
+            .map(|n| n.url.clone())
+            .unwrap_or_else(|| req.path.to_string_lossy().into_owned());
+        self.shared.command(&["loadfile", &target, "replace"]);
     }
 
     pub fn toggle_pause(&self) {

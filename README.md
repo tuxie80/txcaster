@@ -7,7 +7,7 @@
 **Native Rust 4K Local Desktop Theater Player &amp; Smart TV (DLNA / UPnP) Video Caster.**  
 Drop any video, play tear-free in 4K HDR on your monitor, or cast to any Smart TV — with 1-click bidirectional handoff at the exact timestamp.
 
-[![Version](https://img.shields.io/badge/version-1.4.0-f59e0b)](https://github.com/tuxie80/txcaster/releases/latest) [![License](https://img.shields.io/badge/license-MIT-b45309)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Languages](https://img.shields.io/badge/UI-EN%20%C2%B7%20CS%20%C2%B7%20DE-d97706)](#interface--footprint)
+[![Version](https://img.shields.io/badge/version-1.5.0-f59e0b)](https://github.com/tuxie80/txcaster/releases/latest) [![License](https://img.shields.io/badge/license-MIT-b45309)](LICENSE) [![Platforms](https://img.shields.io/badge/platforms-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-lightgrey)](#download) [![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust&logoColor=white)](Cargo.toml) [![Languages](https://img.shields.io/badge/UI-EN%20%C2%B7%20CS%20%C2%B7%20DE-d97706)](#interface--footprint)
 
 **[Website (tuxie.eu/txcaster)](https://tuxie.eu/txcaster)** · **[Documentation](https://tuxie.eu/txcaster/docs/)** · **[GitHub Releases](https://github.com/tuxie80/txcaster/releases/latest)** · **[Sibling: TxPlayer](https://github.com/tuxie80/txplayer)**
 
@@ -93,6 +93,12 @@ Drop any video, play tear-free in 4K HDR on your monitor, or cast to any Smart T
   - **Subtitle Style Studio:** Pick system fonts or load custom **`.ttf` / `.otf`** fonts, tune size, bold, color, outline/dark box, and bottom margin — applies **live in real time** in Local mode or via **Apply & Resume** for TV burn-in.
 - **RAM Read-Ahead Cache, Debounced Seeking, Pause-Safe Streaming & Outro Card:** Byte-accurate `16–256 MB` RAM buffer (default `64 MB`) over non-blocking TCP prevents stream corruption during long TV remote pauses (with automatic resume recovery if the TV drops an idle socket); serialized UPnP casting + 280 ms scrubber debounce + single-FFmpeg-process guard keep rapid seeking rock-solid. Live HUD displays video bitrate (`Mb/s`), audio bitrate (`kb/s`), subtitle rate/mode, and cache fill `%`. Optionally auto-plays the next episode or displays a brief Cinema Amber *"Thank you"* outro card at natural end-of-movie before ending cleanly.
 
+### Web & Browser Stream Casting (`Ctrl+U` & TxCaster Bridge Extension)
+- **Universal Browser-to-TV Relay (Zero Smart TV Browser Needed):** Cast live broadcasts and VOD replays from browser-based platforms (**volej.tv**, sports portals, news streams, HLS `.m3u8`, DASH `.mpd`, MP4, or optional `yt-dlp` URLs) directly into your Smart TV's native hardware DLNA decoder at full 1080p/4K 50–60 fps — or play locally in TxCaster's 4K GPU theater player with 1-click **Throw to TV**.
+- **TxCaster Bridge Companion Extension ([`extension/`](extension/README.md)):** Lightweight zero-dependency Manifest V3 extension for **Chrome, Edge, Brave, Firefox, and Waterfox** (includes ready-to-install `txcaster-bridge-firefox-waterfox.xpi`). Passively detects HLS/DASH streams in your logged-in browser tab along with `Referer`, `Origin`, `Cookie`, `User-Agent`, and `Authorization` headers, highlights `MASTER` vs `VARIANT` playlists, and sends 1-click **Cast to TV** / **Play Local** commands to TxCaster's localhost-only Bridge API (`127.0.0.1:8200/api/*`).
+- **Single-Variant HLS Lock & Seamless Live Auto-Reconnect:** Parses `#EXT-X-STREAM-INF` directly to lock onto the single highest-resolution/bitrate variant (avoiding 4-variant parallel download storms), uses resilient non-persistent HLS sockets (`-http_persistent 0 -seg_max_retry 10`), and automatically reconnects live MPEG-TS relays with monotonic `-output_ts_offset` if a CDN drops or rotates the session.
+- **Automatic DRM Detection & Zero-Leak Process Cleanup:** Flags Widevine/PlayReady/FairPlay DRM manifests immediately, caps live relay buffers to 4 MB with a 25 s dead-TV stall timeout, enforces atomic epoch-checked FFmpeg registration, reaps active relays immediately on TV Stop/Error, and attaches every child process to a Windows Kernel Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+
 ### Interface & Footprint
 - **Portable-First Storage:** Zero Windows Registry reads/writes. When run from any writable directory, `txcaster-preferences.json`, `ffmpeg`/`ffprobe`, and `libmpv-2.dll` live directly next to the executable (falls back to OS user config dirs only if installed in a read-only system path). Temp files (`%TEMP%\txcaster_*`) are deleted automatically on exit.
 - **Borderless Native UI:** Frameless window with drag titlebar, cross-platform Drag & Drop, collapsible selectable Event Log (`Ctrl+C` / `Ctrl+A` / `Copy All` / `Clear`), scrollable multi-track subtitle menus, 10 built-in themes (default: **Cinema Amber**), and instant **EN / CS / DE** localization.
@@ -119,14 +125,14 @@ Drop any video, play tear-free in 4K HDR on your monitor, or cast to any Smart T
 
 ## Download
 
-Grab standalone portable binaries from **[GitHub Releases (`v1.4.0`)](https://github.com/tuxie80/txcaster/releases/latest)**:
+Grab standalone portable binaries from **[GitHub Releases (`v1.5.0`)](https://github.com/tuxie80/txcaster/releases/latest)**:
 
 | Platform | Binary | Notes |
 | :--- | :--- | :--- |
-| **Windows (x64)** | [`txcaster-v1.4.0-windows-x86_64.exe`](https://github.com/tuxie80/txcaster/releases/download/v1.4.0/txcaster-v1.4.0-windows-x86_64.exe) · [`.zip`](https://github.com/tuxie80/txcaster/releases/download/v1.4.0/txcaster-v1.4.0-windows-x86_64.zip) | Standalone `.exe`; 1-click portable FFmpeg & `libmpv-2.dll` setup |
-| **macOS (Apple Silicon)** | [`txcaster-v1.4.0-macos-arm64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.4.0/txcaster-v1.4.0-macos-arm64.tar.gz) | Native `arm64`, VideoToolbox GPU burn-in; `brew install mpv` for local player |
-| **macOS (Intel)** | [`txcaster-v1.4.0-macos-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.4.0/txcaster-v1.4.0-macos-x86_64.tar.gz) | Native `x86_64`; `brew install mpv` for local player |
-| **Linux (x86_64)** | [`txcaster-v1.4.0-linux-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.4.0/txcaster-v1.4.0-linux-x86_64.tar.gz) | Native ELF (X11/Wayland); `libmpv2` / `mpv-libs` for local player |
+| **Windows (x64)** | [`txcaster-v1.5.0-windows-x86_64.exe`](https://github.com/tuxie80/txcaster/releases/download/v1.5.0/txcaster-v1.5.0-windows-x86_64.exe) · [`.zip`](https://github.com/tuxie80/txcaster/releases/download/v1.5.0/txcaster-v1.5.0-windows-x86_64.zip) | Standalone `.exe`; 1-click portable FFmpeg & `libmpv-2.dll` setup |
+| **macOS (Apple Silicon)** | [`txcaster-v1.5.0-macos-arm64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.5.0/txcaster-v1.5.0-macos-arm64.tar.gz) | Native `arm64`, VideoToolbox GPU burn-in; `brew install mpv` for local player |
+| **macOS (Intel)** | [`txcaster-v1.5.0-macos-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.5.0/txcaster-v1.5.0-macos-x86_64.tar.gz) | Native `x86_64`; `brew install mpv` for local player |
+| **Linux (x86_64)** | [`txcaster-v1.5.0-linux-x86_64.tar.gz`](https://github.com/tuxie80/txcaster/releases/download/v1.5.0/txcaster-v1.5.0-linux-x86_64.tar.gz) | Native ELF (X11/Wayland); `libmpv2` / `mpv-libs` for local player |
 
 ---
 

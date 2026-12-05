@@ -84,7 +84,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-out, stage | Out-Null
           $bin = "target\${{ matrix.target }}\release\txcaster.exe"
           Copy-Item $bin "release-out\txcaster-$($env:REL_TAG)-windows-x86_64.exe"
+          Copy-Item "extension\txcaster-bridge-firefox-waterfox.xpi" "release-out\txcaster-bridge-$($env:REL_TAG)-firefox-waterfox.xpi"
           Copy-Item $bin, "README.md", "LICENSE" "stage\"
+          Copy-Item -Recurse "extension" "stage\extension"
           Compress-Archive -Path "stage\*" -DestinationPath "release-out\txcaster-$($env:REL_TAG)-windows-x86_64.zip"
 
       - name: Package macOS tar.gz
@@ -93,6 +95,7 @@ jobs:
         run: |
           mkdir -p release-out stage
           cp "target/${{ matrix.target }}/release/txcaster" README.md LICENSE stage/
+          cp -r extension stage/extension
           tar -czf "release-out/txcaster-${REL_TAG}-${{ matrix.name }}.tar.gz" -C stage .
 
       - name: Package Linux tar.gz
@@ -101,6 +104,7 @@ jobs:
         run: |
           mkdir -p release-out stage
           cp "target/${{ matrix.target }}/release/txcaster" README.md LICENSE stage/
+          cp -r extension stage/extension
           tar -czf "release-out/txcaster-${REL_TAG}-${{ matrix.name }}.tar.gz" -C stage .
 
       - name: Upload release assets

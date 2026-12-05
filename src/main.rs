@@ -13,6 +13,7 @@ mod rtx_vsr;
 mod subtitles;
 mod theme;
 mod upscale;
+mod web_stream;
 
 use std::path::PathBuf;
 use std::sync::Arc;

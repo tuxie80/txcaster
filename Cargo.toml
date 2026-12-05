@@ -1,6 +1,6 @@
 ﻿[package]
 name = "txcaster"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.95"
 description = "TxCaster — Fast, 100% free portable native Rust 4K Local Theater Player & DLNA/UPnP Smart TV video/subtitle caster"
@@ -39,6 +39,9 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
 ] }
 
 [profile.release]

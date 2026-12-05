@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>TxCaster Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="icon48.png" alt="TxCaster" class="logo" />
+      <div>
+        <div class="brand-title">TxCaster Bridge</div>
+        <div id="status-line" class="status-line status-checking">Checking TxCaster…</div>
+      </div>
+    </div>
+    <div class="port-wrap" title="TxCaster local HTTP port (default 8200)">
+      <span class="port-prefix">:</span>
+      <input id="port-input" type="number" min="1024" max="65535" value="8200" />
+    </div>
+  </header>
+
+  <section id="perm-banner" class="perm-banner hidden">
+    <div class="perm-text">
+      <strong>Firefox / Waterfox:</strong> Grant host permission once so TxCaster Bridge can detect video streams on pages you open.
+    </div>
+    <button id="grant-perm-btn" class="btn btn-primary btn-sm">Grant Permission</button>
+  </section>
+
+  <section id="now-playing" class="now-playing hidden">
+    <div class="np-info">
+      <span class="np-dot"></span>
+      <span id="np-text" class="np-text"></span>
+    </div>
+    <button id="stop-btn" class="btn btn-danger btn-sm">Stop</button>
+  </section>
+
+  <main class="content">
+    <div class="section-head">
+      <span class="section-label">Detected Streams on This Tab</span>
+      <div class="section-actions">
+        <button id="refresh-btn" class="link-btn" title="Refresh TxCaster status & detected streams">↻ Refresh</button>
+        <button id="clear-btn" class="link-btn" title="Clear list">Clear</button>
+      </div>
+    </div>
+
+    <div id="stream-list" class="stream-list"></div>
+
+    <div id="empty-state" class="empty-state hidden">
+      <div class="empty-title">No video streams detected yet</div>
+      <div class="empty-hint">
+        Press <strong>Play</strong> on the video in this tab (e.g. <code>volej.tv</code>, sports stream, live broadcast) — HLS <code>.m3u8</code> / DASH <code>.mpd</code> streams will appear here automatically.
+      </div>
+    </div>
+  </main>
+
+  <footer id="toast" class="toast hidden"></footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

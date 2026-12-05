@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "TxCaster Bridge — Web Stream to Smart TV",
+  "version": "1.0.2",
+  "description": "Detects HLS (.m3u8), DASH (.mpd), and web video streams (volej.tv, sports portals, live broadcasts) and casts them 1-click to TxCaster & your Smart TV.",
+  "permissions": [
+    "webRequest",
+    "tabs",
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "TxCaster Bridge",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "bridge@txcaster.tuxie.eu",
+      "strict_min_version": "109.0"
+    }
+  }
+}

@@ -24,6 +24,7 @@ pub enum Icon {
     Pin,
     Moon,
     Camera,
+    Globe,
 }
 
 fn snap_px(v: f32, ppp: f32) -> f32 {
@@ -317,6 +318,27 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 ],
                 stroke,
             );
+        }
+        Icon::Globe => {
+            let r = s * 0.38;
+            painter.circle_stroke(c, r, stroke);
+            // Horizontal equator line
+            painter.line_segment([pos2(c.x - r, c.y), pos2(c.x + r, c.y)], stroke);
+            // Vertical meridian
+            painter.line_segment([pos2(c.x, c.y - r), pos2(c.x, c.y + r)], stroke);
+            // Subtle curved meridian arcs (left & right)
+            let mx = r * 0.48;
+            let mut left_arc = Vec::with_capacity(9);
+            let mut right_arc = Vec::with_capacity(9);
+            for i in 0..=8 {
+                let t = -std::f32::consts::FRAC_PI_2 + (i as f32 / 8.0) * std::f32::consts::PI;
+                let y = c.y + r * t.sin();
+                let dx = mx * t.cos();
+                left_arc.push(pos2(c.x - dx, y));
+                right_arc.push(pos2(c.x + dx, y));
+            }
+            painter.add(Shape::line(left_arc, stroke));
+            painter.add(Shape::line(right_arc, stroke));
         }
     }
 }

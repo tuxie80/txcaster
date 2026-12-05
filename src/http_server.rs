@@ -3,21 +3,33 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use socket2::{SockRef, TcpKeepalive};
 
 use crate::OUTRO_CARD_JPG;
-use crate::ffmpeg::{StreamSession, apply_no_window};
+use crate::ffmpeg::{StreamSession, apply_no_window, assign_child_to_kill_job};
 use crate::net_utils::format_hms;
+use crate::web_stream::{ExternalCastRequest, is_supported_stream_url, resolve_hls_single_variant};
 
 pub const DEFAULT_HTTP_PORT: u16 = 8200;
 const MAX_HEADER_LINE_BYTES: u64 = 8_192;
 const MAX_HEADER_COUNT: usize = 64;
+const MAX_API_BODY_BYTES: usize = 65_536;
 const CACHE_READ_BYTES: usize = 65_536; // 64 KB reads match Windows pipe & TCP write granularity
+const LIVE_STREAM_CACHE_BYTES: usize = 4 * 1024 * 1024; // 4 MB cap prevents WAN burst-download storms on live/DVR HLS
+const LIVE_TV_STALL_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Localhost-only callbacks allowing the TxCaster Companion Browser Extension (or local scripts)
+/// to inspect status, cast sniffed browser streams, and stop playback over `127.0.0.1:<port>/api/*`.
+pub struct BridgeHooks {
+    pub status: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
+    pub cast: Arc<dyn Fn(ExternalCastRequest) + Send + Sync>,
+    pub stop: Arc<dyn Fn() + Send + Sync>,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamStats {
@@ -61,15 +73,31 @@ struct ServerState {
     sub_served: AtomicBool,
     port: u16,
     log_cb: Arc<dyn Fn(String) + Send + Sync>,
+    bridge: RwLock<Option<BridgeHooks>>,
 }
 
 impl ServerState {
-    fn register_proc(&self, child: Child) -> u32 {
+    /// Atomically registers a newly spawned FFmpeg child ONLY if `expected_epoch` is still current
+    /// and the server is running. If another request, Stop, or Exit superseded `expected_epoch`
+    /// while FFmpeg was spawning (or while HLS was resolving), the child is IMMEDIATELY killed
+    /// inside the mutex so zero orphaned background streams can ever leak.
+    fn register_proc_for_epoch(&self, mut child: Child, expected_epoch: u64) -> Option<u32> {
+        assign_child_to_kill_job(&child);
         let pid = child.id();
         if let Ok(mut procs) = self.active_procs.lock() {
+            if !self.running.load(Ordering::Relaxed)
+                || self.stream_epoch.load(Ordering::Acquire) != expected_epoch
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
             procs.push(child);
+            return Some(pid);
         }
-        pid
+        let _ = child.kill();
+        let _ = child.wait();
+        None
     }
 
     fn terminate_proc(&self, pid: u32) {
@@ -82,13 +110,16 @@ impl ServerState {
         }
     }
 
-    fn kill_all_ffmpeg(&self) {
+    fn kill_all_ffmpeg(&self) -> usize {
+        let mut killed = 0usize;
         if let Ok(mut procs) = self.active_procs.lock() {
             for mut child in procs.drain(..) {
                 let _ = child.kill();
                 let _ = child.wait();
+                killed += 1;
             }
         }
+        killed
     }
 
     fn register_stream(&self, stream: &TcpStream, token: &str) -> Option<u64> {
@@ -129,10 +160,10 @@ impl ServerState {
 
     /// Immediately aborts all active streaming connections, wakes/frees RAM read-ahead buffers,
     /// and reaps any FFmpeg child processes so Stop/Cast/Exit never stall waiting on socket timeouts.
-    fn abort_active_streams(&self) {
-        // Kill FFmpeg first so GPU NVENC slots are freed immediately and Windows ffmpeg.exe
-        // does not emit false pipe-broken muxer errors while caches/sockets are torn down.
-        self.kill_all_ffmpeg();
+    fn abort_active_streams(&self) -> usize {
+        // Kill FFmpeg first so GPU NVENC slots and upstream WAN connections are freed immediately
+        // and Windows ffmpeg.exe does not emit false pipe-broken muxer errors during teardown.
+        let killed = self.kill_all_ffmpeg();
         if let Ok(mut caches) = self.active_caches.lock() {
             for entry in caches.drain(..) {
                 entry.cache.close_and_drain(&entry.tracker);
@@ -146,6 +177,7 @@ impl ServerState {
             }
         }
         self.clear_active_buffer();
+        killed
     }
 
     fn is_session_active(&self, token: &str) -> bool {
@@ -245,6 +277,7 @@ impl DLNAHTTPServer {
             sub_served: AtomicBool::new(false),
             port,
             log_cb,
+            bridge: RwLock::new(None),
         });
 
         let accept_state = Arc::clone(&state);
@@ -272,6 +305,12 @@ impl DLNAHTTPServer {
 
     pub fn port(&self) -> u16 {
         self.state.port
+    }
+
+    pub fn set_bridge_hooks(&self, hooks: BridgeHooks) {
+        if let Ok(mut guard) = self.state.bridge.write() {
+            *guard = Some(hooks);
+        }
     }
 
     pub fn set_session(&self, session: StreamSession) {
@@ -310,7 +349,19 @@ impl DLNAHTTPServer {
         if let Ok(mut guard) = self.state.session.write() {
             *guard = None;
         }
-        self.state.abort_active_streams();
+        let killed = self.state.abort_active_streams();
+        if killed > 0 {
+            (self.state.log_cb)(format!("Stopped {killed} active FFmpeg stream process(es)."));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn active_ffmpeg_count(&self) -> usize {
+        self.state
+            .active_procs
+            .lock()
+            .map(|p| p.len())
+            .unwrap_or(0)
     }
 
     pub fn active_stream_count(&self) -> usize {
@@ -426,14 +477,6 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
-    let send_body = match method {
-        "GET" => true,
-        "HEAD" => false,
-        _ => {
-            let _ = write_simple_error(&mut stream, "405 Method Not Allowed", "Method Not Allowed");
-            return;
-        }
-    };
 
     let mut headers = HashMap::new();
     for _ in 0..MAX_HEADER_COUNT {
@@ -451,6 +494,21 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     }
 
     let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+
+    // Localhost-only Bridge API for the TxCaster Companion Browser Extension (127.0.0.1 / ::1)
+    if path.starts_with("/api/") {
+        handle_bridge_api(&mut stream, &mut reader, method, path, &headers, &state);
+        return;
+    }
+
+    let send_body = match method {
+        "GET" => true,
+        "HEAD" => false,
+        _ => {
+            let _ = write_simple_error(&mut stream, "405 Method Not Allowed", "Method Not Allowed");
+            return;
+        }
+    };
 
     // Static Cinema Amber "Thank you for watching" outro card — always available even after movie ends
     if path == "/outro/thankyou.jpg" {
@@ -507,6 +565,156 @@ fn write_simple_error(stream: &mut TcpStream, status: &str, body: &str) -> std::
     );
     stream.write_all(resp.as_bytes())?;
     stream.flush()
+}
+
+fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
+}
+
+fn handle_bridge_api(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    state: &Arc<ServerState>,
+) {
+    let is_loopback = stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+    if !is_loopback {
+        let _ = write_json_response(
+            stream,
+            "403 Forbidden",
+            r#"{"ok":false,"error":"Bridge API is restricted to localhost"}"#,
+        );
+        return;
+    }
+
+    if method == "OPTIONS" {
+        let resp = "HTTP/1.1 204 No Content\r\n\
+                    Access-Control-Allow-Origin: *\r\n\
+                    Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                    Access-Control-Allow-Headers: Content-Type\r\n\
+                    Access-Control-Allow-Private-Network: true\r\n\
+                    Access-Control-Max-Age: 86400\r\n\
+                    Content-Length: 0\r\n\
+                    Connection: close\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
+    match (method, path) {
+        ("GET", "/api/status") => {
+            let payload = state
+                .bridge
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|b| (b.status)()))
+                .unwrap_or_else(|| {
+                    serde_json::json!({
+                        "app": "TxCaster",
+                        "port": state.port,
+                        "ok": true,
+                    })
+                });
+            let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+            let _ = write_json_response(stream, "200 OK", &body);
+        }
+        ("POST", "/api/cast") => {
+            let content_len = headers
+                .get("content-length")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if content_len == 0 || content_len > MAX_API_BODY_BYTES {
+                let _ = write_json_response(
+                    stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"Invalid or oversized JSON body"}"#,
+                );
+                return;
+            }
+            let mut body_buf = vec![0u8; content_len];
+            if reader.read_exact(&mut body_buf).is_err() {
+                let _ = write_json_response(
+                    stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"Incomplete request body"}"#,
+                );
+                return;
+            }
+            let req = match serde_json::from_slice::<ExternalCastRequest>(&body_buf) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err_json = serde_json::json!({
+                        "ok": false,
+                        "error": format!("Invalid JSON: {e}"),
+                    })
+                    .to_string();
+                    let _ = write_json_response(stream, "400 Bad Request", &err_json);
+                    return;
+                }
+            };
+            if !is_supported_stream_url(&req.url) {
+                let _ = write_json_response(
+                    stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"Unsupported URL scheme"}"#,
+                );
+                return;
+            }
+            let handler = state
+                .bridge
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|b| Arc::clone(&b.cast)));
+            if let Some(cb) = handler {
+                cb(req);
+                let _ = write_json_response(stream, "200 OK", r#"{"ok":true}"#);
+            } else {
+                let _ = write_json_response(
+                    stream,
+                    "503 Service Unavailable",
+                    r#"{"ok":false,"error":"Bridge not ready"}"#,
+                );
+            }
+        }
+        ("POST", "/api/stop") => {
+            let handler = state
+                .bridge
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|b| Arc::clone(&b.stop)));
+            if let Some(cb) = handler {
+                cb();
+                let _ = write_json_response(stream, "200 OK", r#"{"ok":true}"#);
+            } else {
+                let _ = write_json_response(
+                    stream,
+                    "503 Service Unavailable",
+                    r#"{"ok":false,"error":"Bridge not ready"}"#,
+                );
+            }
+        }
+        _ => {
+            let _ = write_json_response(
+                stream,
+                "404 Not Found",
+                r#"{"ok":false,"error":"Unknown API endpoint"}"#,
+            );
+        }
+    }
 }
 
 fn serve_outro_image(stream: &mut TcpStream, send_body: bool) {
@@ -629,12 +837,34 @@ fn write_all_cancellable(
     expected_epoch: Option<u64>,
     count_media: bool,
 ) -> Result<usize, String> {
+    write_all_cancellable_with_stall_limit(
+        stream,
+        data,
+        state,
+        session_token,
+        expected_epoch,
+        count_media,
+        None,
+    )
+}
+
+fn write_all_cancellable_with_stall_limit(
+    stream: &mut TcpStream,
+    data: &[u8],
+    state: &Arc<ServerState>,
+    session_token: &str,
+    expected_epoch: Option<u64>,
+    count_media: bool,
+    max_stall: Option<Duration>,
+) -> Result<usize, String> {
     let mut offset = 0usize;
+    let mut stall_since: Option<Instant> = None;
     while offset < data.len() {
         match stream.write(&data[offset..]) {
             Ok(0) => return Err("peer closed connection (0 bytes written)".to_string()),
             Ok(n) => {
                 offset += n;
+                stall_since = None;
                 if count_media {
                     state.bytes_sent_media.fetch_add(n as u64, Ordering::Relaxed);
                 }
@@ -643,6 +873,15 @@ fn write_all_cancellable(
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if !state.is_stream_current(session_token, expected_epoch) {
                     return Err("session cancelled".to_string());
+                }
+                if let Some(limit) = max_stall {
+                    let started = *stall_since.get_or_insert_with(Instant::now);
+                    if started.elapsed() >= limit {
+                        return Err(format!(
+                            "TV stopped reading live stream for {}s — closing relay",
+                            limit.as_secs()
+                        ));
+                    }
                 }
                 thread::sleep(Duration::from_millis(25));
             }
@@ -740,6 +979,10 @@ impl ByteRamCache {
             self.not_full.notify_one();
         }
         Some(chunk)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.lock().map(|st| st.closed).unwrap_or(true)
     }
 
     fn close_and_drain(&self, tracker: &BufferTracker) {
@@ -1040,7 +1283,22 @@ fn serve_ffmpeg_stream(
         return;
     }
 
-    let args = session.build_ffmpeg_args(start_sec);
+    // Live web streams (HLS/DASH/RTMP) use the resilient single-variant auto-reconnect supervisor
+    // so CDN keep-alive drops, transient 503s, or session rotations seamlessly recover on the SAME
+    // open HTTP chunked connection to the Smart TV without interrupting playback.
+    if session.media.is_live_stream() {
+        serve_live_network_stream(stream, state, session, ff_bin, my_epoch, header);
+        return;
+    }
+
+    // For VOD HLS master playlists, also resolve directly to the single highest-quality variant
+    let single_variant = session
+        .media
+        .network
+        .as_ref()
+        .and_then(resolve_hls_single_variant)
+        .map(|s| s.variant_url);
+    let args = session.build_ffmpeg_args_with_input(start_sec, single_variant.as_deref(), 0.0);
     (state.log_cb)(format!(
         "FFmpeg stream (start={}): {} {}",
         format_hms(start_sec),
@@ -1093,7 +1351,9 @@ fn serve_ffmpeg_stream(
         });
     }
 
-    let pid = state.register_proc(child);
+    let Some(pid) = state.register_proc_for_epoch(child, my_epoch) else {
+        return;
+    };
     let _guard = ProcGuard {
         state: Arc::clone(state),
         pid,
@@ -1113,6 +1373,319 @@ fn serve_ffmpeg_stream(
         true,
         Some(header),
     );
+}
+
+/// Resilient Live Web Stream Relay Supervisor:
+/// 1) Resolves HLS master playlists (`#EXT-X-STREAM-INF`) directly to the single highest-quality
+///    variant right before spawning FFmpeg (avoiding 4-variant parallel download storms and
+///    acquiring a fresh CDN session hash on every connect/reconnect).
+/// 2) If FFmpeg ever exits mid-match (upstream CDN reset, brief ISP blip, or anti-sharing kick),
+///    seamlessly respawns FFmpeg with monotonic `-output_ts_offset` and keeps pumping MPEG-TS
+///    into the SAME open HTTP chunked connection to the Smart TV.
+fn serve_live_network_stream(
+    stream: &mut TcpStream,
+    state: &Arc<ServerState>,
+    session: &StreamSession,
+    ff_bin: &std::path::Path,
+    my_epoch: u64,
+    header: String,
+) {
+    // Keep live relay RAM cache tight (4 MB ≈ 6s @ 5 Mb/s) so a live/DVR HLS stream can NEVER
+    // burst-download 64–256 MB at full WAN line rate if the TV probes or disconnects.
+    let cap_bytes = LIVE_STREAM_CACHE_BYTES;
+
+    let tracker = Arc::new(BufferTracker::new(cap_bytes as u64));
+    if let Ok(mut g) = state.active_buffer.write() {
+        *g = Some(Arc::clone(&tracker));
+    }
+
+    let _stream_guard = StreamGuard {
+        state: Arc::clone(state),
+        id: state.register_stream(stream, &session.token),
+    };
+    let cache = Arc::new(ByteRamCache::new(cap_bytes));
+    let cache_id = state.register_cache(Arc::clone(&cache), Arc::clone(&tracker));
+
+    let intentional_stop = Arc::new(AtomicBool::new(false));
+    let active_pid = Arc::new(AtomicU32::new(0));
+
+    let prod_state = Arc::clone(state);
+    let prod_session = session.clone();
+    let prod_ff = ff_bin.to_path_buf();
+    let prod_cache = Arc::clone(&cache);
+    let prod_tracker = Arc::clone(&tracker);
+    let prod_stop = Arc::clone(&intentional_stop);
+    let prod_pid = Arc::clone(&active_pid);
+
+    let producer = thread::spawn(move || {
+        let stream_started = Instant::now();
+        let mut total_bytes_produced: u64 = 0;
+        let mut attempt: u32 = 0;
+        let mut fast_failures: u32 = 0;
+
+        while prod_state.is_stream_current(&prod_session.token, Some(my_epoch))
+            && !prod_cache.is_closed()
+            && !prod_stop.load(Ordering::Relaxed)
+            && attempt <= 10
+        {
+            let ts_offset = if total_bytes_produced > 0 {
+                stream_started.elapsed().as_secs_f64() + 1.5
+            } else {
+                0.0
+            };
+
+            if attempt > 0 {
+                let delay_ms = if fast_failures >= 2 { 1500 } else { 500 };
+                (prod_state.log_cb)(format!(
+                    "Live relay interrupted — reconnecting seamlessly (#{attempt}, offset +{ts_offset:.1}s)..."
+                ));
+                thread::sleep(Duration::from_millis(delay_ms));
+                if !prod_state.is_stream_current(&prod_session.token, Some(my_epoch))
+                    || prod_cache.is_closed()
+                    || prod_stop.load(Ordering::Relaxed)
+                {
+                    break;
+                }
+            }
+
+            let single_variant = prod_session
+                .media
+                .network
+                .as_ref()
+                .and_then(resolve_hls_single_variant);
+
+            // Re-check AFTER blocking HTTP playlist fetch so superseded TV probe GETs never spawn FFmpeg!
+            if !prod_state.is_stream_current(&prod_session.token, Some(my_epoch))
+                || prod_cache.is_closed()
+                || prod_stop.load(Ordering::Relaxed)
+            {
+                break;
+            }
+
+            if let Some(sel) = &single_variant {
+                if attempt == 0 {
+                    (prod_state.log_cb)(format!(
+                        "HLS single-variant lock: {}x{} ({:.1} Mb/s)",
+                        sel.width,
+                        sel.height,
+                        sel.bandwidth as f64 / 1_000_000.0
+                    ));
+                }
+            }
+            let variant_url = single_variant.map(|s| s.variant_url);
+            let args =
+                prod_session.build_ffmpeg_args_with_input(0.0, variant_url.as_deref(), ts_offset);
+            if attempt == 0 {
+                (prod_state.log_cb)(format!(
+                    "FFmpeg live stream: {} {}",
+                    prod_ff.display(),
+                    args.join(" ")
+                ));
+            }
+
+            let mut cmd = Command::new(&prod_ff);
+            cmd.args(&args)
+                .current_dir(&prod_session.temp_dir)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply_no_window(&mut cmd);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    (prod_state.log_cb)(format!("Failed to launch FFmpeg: {e}"));
+                    break;
+                }
+            };
+
+            let Some(mut stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            };
+
+            if let Some(stderr) = child.stderr.take() {
+                let log_cb = Arc::clone(&prod_state.log_cb);
+                let stop_flag = Arc::clone(&prod_stop);
+                let st_err = Arc::clone(&prod_state);
+                thread::spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok).take(20) {
+                        if stop_flag.load(Ordering::Relaxed)
+                            || st_err.stream_epoch.load(Ordering::Acquire) != my_epoch
+                        {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            log_cb(format!("FFmpeg: {trimmed}"));
+                        }
+                    }
+                });
+            }
+
+            // Atomically register under active_procs mutex — if superseded, kills child immediately!
+            let Some(pid) = prod_state.register_proc_for_epoch(child, my_epoch) else {
+                break;
+            };
+            prod_pid.store(pid, Ordering::Release);
+
+            let attempt_started = Instant::now();
+            let mut attempt_bytes: u64 = 0;
+            let mut tv_closed = false;
+
+            loop {
+                let mut chunk = vec![0u8; CACHE_READ_BYTES];
+                match stdout.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        chunk.truncate(n);
+                        attempt_bytes += n as u64;
+                        total_bytes_produced += n as u64;
+                        if !prod_cache.push(chunk, &prod_tracker) {
+                            tv_closed = true;
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+
+            prod_pid.store(0, Ordering::Release);
+            prod_state.terminate_proc(pid);
+
+            if tv_closed
+                || !prod_state.is_stream_current(&prod_session.token, Some(my_epoch))
+                || prod_cache.is_closed()
+                || prod_stop.load(Ordering::Relaxed)
+            {
+                break;
+            }
+
+            // Never spin-retry if FFmpeg failed on startup without producing any media bytes!
+            if total_bytes_produced == 0 {
+                break;
+            }
+            if attempt_started.elapsed() >= Duration::from_secs(15)
+                || attempt_bytes >= 2 * 1024 * 1024
+            {
+                fast_failures = 0;
+            } else {
+                fast_failures += 1;
+                if fast_failures >= 3 {
+                    (prod_state.log_cb)(
+                        "Live relay ended after 3 consecutive upstream failures (broadcast ended or token expired)."
+                            .to_string(),
+                    );
+                    break;
+                }
+            }
+            attempt += 1;
+        }
+
+        prod_cache.mark_eof();
+    });
+
+    let _ = stream.set_nonblocking(true);
+    let mut write_err: Option<String> = None;
+    let mut bytes_written_conn: u64 = 0;
+    let mut deferred_header = Some(header);
+    let mut headers_sent = false;
+
+    while let Some(chunk) = cache.pop(&tracker) {
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Some(hdr) = deferred_header.take() {
+            if !state.is_stream_current(&session.token, Some(my_epoch)) {
+                write_err = Some("session cancelled".to_string());
+                break;
+            }
+            if let Err(e) = write_all_cancellable_with_stall_limit(
+                stream,
+                hdr.as_bytes(),
+                state,
+                &session.token,
+                Some(my_epoch),
+                false,
+                Some(LIVE_TV_STALL_TIMEOUT),
+            ) {
+                write_err = Some(e);
+                break;
+            }
+            headers_sent = true;
+        }
+        let hdr = format!("{:x}\r\n", chunk.len());
+        let res = write_all_cancellable_with_stall_limit(
+            stream,
+            hdr.as_bytes(),
+            state,
+            &session.token,
+            Some(my_epoch),
+            false,
+            Some(LIVE_TV_STALL_TIMEOUT),
+        )
+        .and_then(|_| {
+            write_all_cancellable_with_stall_limit(
+                stream,
+                &chunk,
+                state,
+                &session.token,
+                Some(my_epoch),
+                true,
+                Some(LIVE_TV_STALL_TIMEOUT),
+            )
+        })
+        .and_then(|n| {
+            bytes_written_conn += n as u64;
+            write_all_cancellable_with_stall_limit(
+                stream,
+                b"\r\n",
+                state,
+                &session.token,
+                Some(my_epoch),
+                false,
+                Some(LIVE_TV_STALL_TIMEOUT),
+            )
+        });
+        if let Err(e) = res {
+            write_err = Some(e);
+            break;
+        }
+    }
+
+    intentional_stop.store(true, Ordering::Relaxed);
+    let pid = active_pid.swap(0, Ordering::AcqRel);
+    if pid != 0 {
+        state.terminate_proc(pid);
+    }
+    state.unregister_cache(cache_id);
+    cache.close_and_drain(&tracker);
+    let _ = producer.join();
+
+    if let Some(err) = write_err {
+        if state.is_stream_current(&session.token, Some(my_epoch)) && bytes_written_conn > 0 {
+            let mb = bytes_written_conn as f64 / 1_048_576.0;
+            (state.log_cb)(format!("HTTP stream closed by TV ({err}) after {mb:.1} MB"));
+        }
+        let _ = stream.flush();
+    } else if state.is_stream_current(&session.token, Some(my_epoch)) {
+        if !headers_sent {
+            let _ = stream.set_nonblocking(false);
+            let _ = write_simple_error(stream, "503 Service Unavailable", "Stream produced no data");
+            return;
+        }
+        let _ = write_all_cancellable(
+            stream,
+            b"0\r\n\r\n",
+            state,
+            &session.token,
+            Some(my_epoch),
+            false,
+        );
+        graceful_tcp_eof(stream);
+    }
 }
 
 /// 3-stage Native Windows Direct3D 11 Hardware VSR (NVIDIA RTX VSR / Intel VSR) live pipeline:
@@ -1303,8 +1876,15 @@ fn try_serve_hw_vsr_stream(
         }
     }
 
-    let dec_pid = state.register_proc(dec_child);
-    let enc_pid = state.register_proc(enc_child);
+    let Some(dec_pid) = state.register_proc_for_epoch(dec_child, my_epoch) else {
+        let _ = enc_child.kill();
+        let _ = enc_child.wait();
+        return true;
+    };
+    let Some(enc_pid) = state.register_proc_for_epoch(enc_child, my_epoch) else {
+        state.terminate_proc(dec_pid);
+        return true;
+    };
     let _dec_guard = ProcGuard {
         state: Arc::clone(state),
         pid: dec_pid,
@@ -1385,6 +1965,41 @@ mod tests {
     }
 
     #[test]
+    fn test_register_proc_for_epoch_immediately_kills_stale_epoch_child() {
+        let state = ServerState {
+            session: RwLock::new(None),
+            active_procs: Mutex::new(Vec::new()),
+            active_streams: Mutex::new(Vec::new()),
+            active_caches: Mutex::new(Vec::new()),
+            next_conn_id: AtomicU64::new(1),
+            stream_epoch: AtomicU64::new(5),
+            active_buffer: RwLock::new(None),
+            running: AtomicBool::new(true),
+            bytes_sent_media: AtomicU64::new(0),
+            bytes_sent_sub: AtomicU64::new(0),
+            sub_served: AtomicBool::new(false),
+            port: 0,
+            log_cb: Arc::new(|_| {}),
+            bridge: RwLock::new(None),
+        };
+
+        // Spawn a harmless short-lived child and try registering it under a stale epoch (4 != 5)
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/c", "ping -n 5 127.0.0.1 >nul"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("5");
+            c
+        };
+        apply_no_window(&mut cmd);
+        let child = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        assert_eq!(state.register_proc_for_epoch(child, 4), None);
+        assert_eq!(state.active_procs.lock().unwrap().len(), 0);
+    }
+
+    #[test]
     fn test_nonblocking_write_all_cancellable_survives_pause_backpressure() {
         use std::path::PathBuf;
         use crate::ffmpeg::{AudioTarget, ContainerFormat, HwAccel, MediaInfo, SubtitleStyle};
@@ -1411,6 +2026,7 @@ mod tests {
                 audio_tracks: Vec::new(),
                 embedded_subtitles: Vec::new(),
                 chapters: Vec::new(),
+                network: None,
             },
             subtitle: None,
             embedded_bitmap_sub: None,

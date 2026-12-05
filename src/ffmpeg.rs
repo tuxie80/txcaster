@@ -19,6 +19,7 @@ use crate::upscale::{
     GpuCapabilities, TvUpscaleBackend, TvUpscaleQuality, TvUpscaleSettings,
     compute_tv_upscale_dims, stage_tv_libplacebo_shader,
 };
+use crate::web_stream::NetworkStreamInfo;
 
 /// Fast slice-threaded HDR10/HLG -> Rec.709 SDR tone-mapping chain used during Smart TV
 /// Subtitle Burn-in so 4K HDR movies keep rich contrast & colors instead of washing out to grey.
@@ -375,9 +376,57 @@ pub struct MediaInfo {
     pub audio_tracks: Vec<AudioTrack>,
     pub embedded_subtitles: Vec<EmbeddedSubtitle>,
     pub chapters: Vec<VideoChapter>,
+    /// Populated when this media item is a web/network stream (HLS `.m3u8`, DASH `.mpd`, etc.).
+    pub network: Option<NetworkStreamInfo>,
 }
 
 impl MediaInfo {
+    pub fn is_network_stream(&self) -> bool {
+        self.network.is_some()
+    }
+
+    pub fn is_live_stream(&self) -> bool {
+        self.network
+            .as_ref()
+            .is_some_and(|n| n.is_live || self.duration <= 0.0)
+    }
+
+    pub fn display_title(&self) -> String {
+        if let Some(net) = &self.network {
+            return net.display_title();
+        }
+        self.path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn display_name(&self) -> String {
+        if let Some(net) = &self.network {
+            return net.display_title();
+        }
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn display_subtitle_line(&self) -> String {
+        if let Some(net) = &self.network {
+            let live_prefix = if self.is_live_stream() { "LIVE · " } else { "WEB · " };
+            return format!("{live_prefix}{}", net.url);
+        }
+        self.path.to_string_lossy().into_owned()
+    }
+
+    pub fn source_spec(&self) -> String {
+        if let Some(net) = &self.network {
+            return net.url.clone();
+        }
+        self.path.to_string_lossy().into_owned()
+    }
     /// Detects MP4/MOV/M4V files that trigger A/V drift or Range-probe stalls on Samsung Tizen /
     /// Smart TV native HTTP MP4 demuxers:
     /// - `hev1`-tagged HEVC-in-MP4 (instead of standard `hvc1`)
@@ -456,7 +505,9 @@ impl MediaInfo {
         } else {
             "?".to_string()
         };
-        let dur = if self.duration > 0.0 {
+        let dur = if self.is_live_stream() {
+            "LIVE".to_string()
+        } else if self.duration > 0.0 {
             format_hms(self.duration)
         } else {
             "unknown".to_string()
@@ -643,11 +694,23 @@ impl StreamSession {
     /// run as the real-time 3-stage streaming pipeline (Decoder -> D3D11 Tensor VSR -> Encoder).
     pub fn use_hw_vsr_pipeline(&self) -> bool {
         cfg!(windows)
+            && !self.media.is_network_stream()
             && self.active_tv_upscale_dims().is_some()
             && self.embedded_bitmap_sub.is_none()
             && self.media.width >= 320
             && self.media.height >= 240
             && self.gpu_caps.best_tv_backend(self.tv_upscale.quality) == TvUpscaleBackend::HardwareVsr
+    }
+
+    /// Network / HLS / DASH streams always relay through MPEG-TS (`.ts`) because Smart TVs
+    /// (Samsung Tizen, LG webOS, TCL, Sony) handle live & broadcast MPEG-TS far more reliably
+    /// than Matroska without fixed duration/cues.
+    pub fn effective_container_format(&self) -> ContainerFormat {
+        if self.media.is_network_stream() {
+            ContainerFormat::MpegTs
+        } else {
+            self.container_format
+        }
     }
 
     pub fn effective_fps(&self) -> f64 {
@@ -659,6 +722,9 @@ impl StreamSession {
     }
 
     pub fn use_ffmpeg(&self) -> bool {
+        if self.media.is_network_stream() {
+            return true;
+        }
         if self.embedded_bitmap_sub.is_some() {
             return true;
         }
@@ -723,7 +789,7 @@ impl StreamSession {
                 _ => "video/x-matroska",
             };
         }
-        match self.container_format {
+        match self.effective_container_format() {
             ContainerFormat::MpegTs => "video/mp2t",
             ContainerFormat::Matroska => "video/x-matroska",
         }
@@ -736,7 +802,7 @@ impl StreamSession {
             }
             return ".mkv".to_string();
         }
-        match self.container_format {
+        match self.effective_container_format() {
             ContainerFormat::MpegTs => ".ts".to_string(),
             ContainerFormat::Matroska => ".mkv".to_string(),
         }
@@ -746,14 +812,23 @@ impl StreamSession {
         self.embedded_bitmap_sub.is_none() && self.subtitle.is_some() && !self.burn_in
     }
 
+    fn should_transcode_audio(&self) -> bool {
+        if self.media.is_network_stream() {
+            // Keep web stream AAC/AC3 stereo untouched (-c:a copy) even when force_ffmpeg is on,
+            // so live HLS/DASH sports relays run at ~1% CPU with minimal startup latency.
+            self.selected_audio_needs_transcode() || self.needs_stereo_downmix()
+        } else {
+            self.selected_audio_needs_transcode()
+                || self.selected_audio_codec() == "unknown"
+                || self.force_ffmpeg
+                || self.needs_stereo_downmix()
+        }
+    }
+
     /// Expected output audio bitrate in bits/sec (exact CBR when FFmpeg transcodes audio,
     /// otherwise probed track bitrate from `ffprobe`).
     pub fn effective_audio_bitrate_bps(&self) -> u64 {
-        let transcode_audio = self.use_ffmpeg()
-            && (self.selected_audio_needs_transcode()
-                || self.selected_audio_codec() == "unknown"
-                || self.force_ffmpeg
-                || self.needs_stereo_downmix());
+        let transcode_audio = self.use_ffmpeg() && self.should_transcode_audio();
         if transcode_audio {
             let channels = self.selected_audio_channels().clamp(2, 6);
             match self.audio_target {
@@ -1343,11 +1418,7 @@ impl StreamSession {
     }
 
     fn push_audio_and_mux_args(&self, args: &mut Vec<String>, add_shortest: bool) {
-        if self.selected_audio_needs_transcode()
-            || self.selected_audio_codec() == "unknown"
-            || self.force_ffmpeg
-            || self.needs_stereo_downmix()
-        {
+        if self.should_transcode_audio() {
             let channels = self.selected_audio_channels().clamp(2, 6);
             match self.audio_target {
                 AudioTarget::Ac3 => {
@@ -1422,13 +1493,25 @@ impl StreamSession {
         }
     }
 
+    #[allow(dead_code)]
     pub fn build_ffmpeg_args(&self, start_seconds: f64) -> Vec<String> {
+        self.build_ffmpeg_args_with_input(start_seconds, None, 0.0)
+    }
+
+    pub fn build_ffmpeg_args_with_input(
+        &self,
+        start_seconds: f64,
+        input_override: Option<&str>,
+        output_ts_offset_sec: f64,
+    ) -> Vec<String> {
         let mut args = vec![
             "-hide_banner".to_string(),
             "-loglevel".to_string(),
             "error".to_string(),
         ];
-        let media_str = self.media.path.to_string_lossy().into_owned();
+        let media_str = input_override
+            .map(str::to_string)
+            .unwrap_or_else(|| self.media.source_spec());
         let upscale_dims = self.active_tv_upscale_dims();
         let upscale_plan = upscale_dims.map(|(uw, uh)| {
             let (init_hw, vf) = self.build_tv_upscale_filter(uw, uh);
@@ -1572,11 +1655,62 @@ impl StreamSession {
             let transcode_legacy_video = self.media.video_needs_transcode();
             let doing_upscale = upscale_plan.is_some();
 
-            if self.media.needs_genpts() {
+            if let Some(net) = &self.media.network {
+                if net.is_http_url() {
+                    args.extend(["-rw_timeout".to_string(), "15000000".to_string()]);
+                    if net.is_hls_url() {
+                        // HLS-specific resilience flags (never passed to DASH or raw HTTP!):
+                        // 1) Never pass `-reconnect` / `-reconnect_streamed` on HLS (causes
+                        //    infinite byte-EOF reconnect loop on chunked `.m3u8` playlists!).
+                        // 2) Set `-http_persistent 0 -http_multiple 0` so OpenResty/Nginx `keepalive_requests`
+                        //    limits (~100 reqs = ~2-4 min on 2s live segments) never kill the stream!
+                        // 3) Set `-seg_max_retry 10` (default is 0 = instant death on any single segment error!)
+                        //    plus generous reload/hold counters for live broadcast pauses.
+                        args.extend([
+                            "-http_persistent".to_string(),
+                            "0".to_string(),
+                            "-http_multiple".to_string(),
+                            "0".to_string(),
+                            "-seg_max_retry".to_string(),
+                            "10".to_string(),
+                            "-max_reload".to_string(),
+                            "1000".to_string(),
+                            "-m3u8_hold_counters".to_string(),
+                            "1000".to_string(),
+                        ]);
+                        if self.media.is_live_stream() {
+                            args.extend(["-live_start_index".to_string(), "-3".to_string()]);
+                        }
+                    } else if net.is_dash_url() {
+                        // DASH demuxer ONLY accepts `-max_reload` (not HLS-only options like
+                        // `-m3u8_hold_counters`, `-http_persistent`, `-seg_max_retry`).
+                        args.extend(["-max_reload".to_string(), "1000".to_string()]);
+                    } else {
+                        args.extend([
+                            "-reconnect".to_string(),
+                            "1".to_string(),
+                            "-reconnect_streamed".to_string(),
+                            "1".to_string(),
+                            "-reconnect_on_network_error".to_string(),
+                            "1".to_string(),
+                            "-reconnect_delay_max".to_string(),
+                            "5".to_string(),
+                        ]);
+                    }
+                    if let Some(ua) = net.user_agent() {
+                        args.extend(["-user_agent".to_string(), ua]);
+                    }
+                    if let Some(hdrs) = net.ffmpeg_headers_arg() {
+                        args.extend(["-headers".to_string(), hdrs]);
+                    }
+                }
+                args.extend(["-fflags".to_string(), "+genpts+discardcorrupt".to_string()]);
+            } else if self.media.needs_genpts() {
                 args.extend(["-fflags".to_string(), "+genpts".to_string()]);
             }
 
-            if start_seconds > 0.5 {
+            let allow_seek = !self.media.is_live_stream();
+            if allow_seek && start_seconds > 0.5 {
                 if !doing_text_burn_in && !transcode_legacy_video && !doing_upscale {
                     // For -c:v copy seeks, snap video & audio together to the exact same keyframe
                     // so audio never lags behind video across GOP boundaries.
@@ -1593,8 +1727,22 @@ impl StreamSession {
             }
             args.push("-i".to_string());
             args.push(media_str);
-            let audio_map = format!("0:a:{}?", self.selected_audio_index);
-            args.extend(["-map".to_string(), "0:v:0".to_string(), "-map".to_string(), audio_map]);
+            let video_map = if input_override.is_some() {
+                "0:v:0".to_string()
+            } else if let Some(net) = &self.media.network {
+                format!("0:v:{}", net.best_video_index)
+            } else {
+                "0:v:0".to_string()
+            };
+            let audio_idx = if input_override.is_some() {
+                0
+            } else if let Some(net) = &self.media.network {
+                net.best_audio_index.unwrap_or(self.selected_audio_index)
+            } else {
+                self.selected_audio_index
+            };
+            let audio_map = format!("0:a:{audio_idx}?");
+            args.extend(["-map".to_string(), video_map, "-map".to_string(), audio_map]);
 
             if doing_text_burn_in {
                 if let Some(sub) = &self.subtitle {
@@ -1670,11 +1818,7 @@ impl StreamSession {
             }
         }
 
-        if self.selected_audio_needs_transcode()
-            || self.selected_audio_codec() == "unknown"
-            || self.force_ffmpeg
-            || self.needs_stereo_downmix()
-        {
+        if self.should_transcode_audio() {
             let channels = self.selected_audio_channels().clamp(2, 6);
             match self.audio_target {
                 AudioTarget::Ac3 => {
@@ -1734,8 +1878,19 @@ impl StreamSession {
             "1024".to_string(),
             "-sn".to_string(),
         ]);
-        match self.container_format {
-            ContainerFormat::MpegTs => args.extend(["-f".to_string(), "mpegts".to_string(), "pipe:1".to_string()]),
+        match self.effective_container_format() {
+            ContainerFormat::MpegTs => {
+                if output_ts_offset_sec > 0.1 {
+                    args.extend([
+                        "-output_ts_offset".to_string(),
+                        format!("{output_ts_offset_sec:.2}"),
+                    ]);
+                }
+                if self.media.is_network_stream() {
+                    args.extend(["-mpegts_flags".to_string(), "+resend_headers".to_string()]);
+                }
+                args.extend(["-f".to_string(), "mpegts".to_string(), "pipe:1".to_string()]);
+            }
             ContainerFormat::Matroska => args.extend([
                 "-live".to_string(),
                 "1".to_string(),
@@ -1757,6 +1912,56 @@ pub fn apply_no_window(cmd: &mut Command) {
     #[cfg(not(windows))]
     {
         let _ = cmd;
+    }
+}
+
+/// Attaches a spawned child process (`ffmpeg.exe` / `ffprobe.exe`) to a Windows Kernel Job Object
+/// configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Guarantees at the OS kernel level that
+/// zero orphaned background FFmpeg processes can EVER survive if TxCaster exits, crashes, or is
+/// killed from Task Manager.
+pub fn assign_child_to_kill_job(child: &std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::OnceLock;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        static KILL_JOB_HANDLE: OnceLock<usize> = OnceLock::new();
+        let job_raw = *KILL_JOB_HANDLE.get_or_init(|| unsafe {
+            let Ok(job) = CreateJobObjectW(None, None) else {
+                return 0;
+            };
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok.is_ok() {
+                job.0 as usize
+            } else {
+                0
+            }
+        });
+
+        if job_raw != 0 {
+            let job = HANDLE(job_raw as *mut std::ffi::c_void);
+            let proc_handle = HANDLE(child.as_raw_handle());
+            unsafe {
+                let _ = AssignProcessToJobObject(job, proc_handle);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child;
     }
 }
 
@@ -2465,6 +2670,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         audio_tracks: Vec::new(),
         embedded_subtitles: Vec::new(),
         chapters: Vec::new(),
+        network: None,
     };
 
     let Some(fp) = ffprobe_bin else {
@@ -2767,6 +2973,7 @@ mod tests {
                 }],
                 embedded_subtitles: Vec::new(),
                 chapters: Vec::new(),
+                network: None,
             },
             subtitle: Some(PreparedSubtitle {
                 original_path: PathBuf::from("movie.srt"),
@@ -2899,6 +3106,7 @@ mod tests {
                 audio_tracks: Vec::new(),
                 embedded_subtitles: Vec::new(),
                 chapters: Vec::new(),
+                network: None,
             },
             subtitle: Some(PreparedSubtitle {
                 original_path: srt.clone(),
@@ -3282,6 +3490,7 @@ mod tests {
                 audio_tracks: Vec::new(),
                 embedded_subtitles: Vec::new(),
                 chapters: Vec::new(),
+                network: None,
             },
             subtitle: None,
             embedded_bitmap_sub: None,
@@ -3425,5 +3634,85 @@ mod tests {
         assert!(args_zs.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_network_hls_live_stream_args_lossless_mpegts() {
+        let mut sess = sample_session(false);
+        sess.subtitle = None;
+        sess.force_ffmpeg = true;
+        sess.container_format = ContainerFormat::Matroska;
+        sess.media.path = PathBuf::from("https://vtv-prd-v.b-cdn.net/kar/playlist.m3u8");
+        sess.media.duration = 0.0;
+        sess.media.video_codec = "h264".into();
+        sess.media.audio_codec = "aac".into();
+        sess.media.audio_channels = 2;
+        sess.media.audio_tracks = vec![AudioTrack {
+            audio_index: 0,
+            codec_name: "aac".into(),
+            channels: 2,
+            bitrate_bps: 128_000,
+            language: "cze".into(),
+            title: String::new(),
+            is_default: true,
+        }];
+        sess.media.network = Some(NetworkStreamInfo {
+            url: "https://vtv-prd-v.b-cdn.net/kar/playlist.m3u8".into(),
+            title: "Karlovarsko vs Kladno — VOLEJ.TV".into(),
+            page_url: Some("https://volej.tv/match/4695406".into()),
+            headers: vec![
+                ("Referer".into(), "https://volej.tv/".into()),
+                ("User-Agent".into(), "Mozilla/5.0 Test".into()),
+            ],
+            is_live: true,
+            best_video_index: 2,
+            best_audio_index: Some(1),
+        });
+
+        assert!(sess.use_ffmpeg());
+        assert_eq!(sess.effective_container_format(), ContainerFormat::MpegTs);
+        assert_eq!(sess.mime_type(), "video/mp2t");
+        assert_eq!(sess.url_extension(), ".ts");
+
+        // Even with start_seconds > 0, live stream must NOT pass -ss; must use lossless copy + MPEG-TS
+        // and MUST NOT pass -reconnect_streamed on HLS (causes infinite EOF reconnect on chunked .m3u8!)
+        let args = sess.build_ffmpeg_args(30.0);
+        assert!(!args.iter().any(|a| a == "-ss"));
+        assert!(!args.iter().any(|a| a == "-reconnect_streamed"));
+        assert!(!args.iter().any(|a| a == "-reconnect"));
+        assert!(args.windows(2).any(|w| w == ["-rw_timeout", "15000000"]));
+        assert!(args.windows(2).any(|w| w == ["-http_persistent", "0"]));
+        assert!(args.windows(2).any(|w| w == ["-http_multiple", "0"]));
+        assert!(args.windows(2).any(|w| w == ["-seg_max_retry", "10"]));
+        assert!(args.windows(2).any(|w| w == ["-max_reload", "1000"]));
+        assert!(args.windows(2).any(|w| w == ["-live_start_index", "-3"]));
+        assert!(args.windows(2).any(|w| w == ["-user_agent", "Mozilla/5.0 Test"]));
+        assert!(args.windows(2).any(|w| w[0] == "-headers" && w[1].contains("Referer: https://volej.tv/\r\n")));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:v:2"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:a:1?"]));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-mpegts_flags", "+resend_headers"]));
+        assert!(args.windows(2).any(|w| w == ["-f", "mpegts"]));
+
+        // Single-variant override + monotonic PTS offset for seamless live reconnects
+        let args_reconn = sess.build_ffmpeg_args_with_input(
+            0.0,
+            Some("https://n7.cho2.livebox.cz/cvfem-delayed/fresh/amlst:kar/chunklist_b5128000.m3u8"),
+            184.5,
+        );
+        assert!(args_reconn.windows(2).any(|w| w == ["-map", "0:v:0"]));
+        assert!(args_reconn.windows(2).any(|w| w == ["-map", "0:a:0?"]));
+        assert!(args_reconn.windows(2).any(|w| w == ["-output_ts_offset", "184.50"]));
+
+        // DASH (.mpd) streams must NOT receive HLS-only options (causes "Option not found" in FFmpeg!)
+        sess.media.network.as_mut().unwrap().url =
+            "https://cdn.example/live.isml/.mpd".to_string();
+        let args_dash = sess.build_ffmpeg_args(0.0);
+        assert!(args_dash.windows(2).any(|w| w == ["-max_reload", "1000"]));
+        assert!(!args_dash.iter().any(|a| a == "-m3u8_hold_counters"));
+        assert!(!args_dash.iter().any(|a| a == "-http_persistent"));
+        assert!(!args_dash.iter().any(|a| a == "-seg_max_retry"));
+        assert!(!args_dash.iter().any(|a| a == "-live_start_index"));
     }
 }

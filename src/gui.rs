@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,11 +22,11 @@ use crate::dlna::{
 };
 use crate::ffmpeg::{
     AudioTarget, AudioTrack, ContainerFormat, EmbeddedSubtitle, HwAccel, MediaInfo, StreamSession,
-    SubtitleBgStyle, SubtitleStyle, detect_os_and_arch, download_and_install_ffmpeg,
+    SubtitleBgStyle, SubtitleStyle, apply_no_window, detect_os_and_arch, download_and_install_ffmpeg,
     extract_embedded_subtitle_to_srt, find_ffmpeg_binaries, get_ffmpeg_download_plans,
     get_ffmpeg_install_dir, probe_media, read_ttf_family_name,
 };
-use crate::http_server::{DEFAULT_HTTP_PORT, DLNAHTTPServer};
+use crate::http_server::{BridgeHooks, DEFAULT_HTTP_PORT, DLNAHTTPServer};
 use crate::i18n::{self, Lang};
 use crate::icons::{self, Icon};
 use crate::mpv_player::{
@@ -41,6 +41,10 @@ use crate::theme::{self, Palette, ThemeId};
 use crate::upscale::{
     GpuCapabilities, LocalUpscaleSettings, TvUpscaleQuality, TvUpscaleTarget, UpscalePreset,
     compute_tv_upscale_dims, probe_gpu_capabilities,
+};
+use crate::web_stream::{
+    ExternalCastRequest, ResolvedWebStream, is_supported_stream_url, probe_network_stream,
+    resolve_web_url,
 };
 
 const VIDEO_EXTS: &[&str] = &[
@@ -98,6 +102,22 @@ enum AppEvent {
     },
     MpvDownloadDone(Result<PathBuf, String>),
     GpuCapabilitiesDetected(GpuCapabilities),
+    WebStreamResolved {
+        result: Result<ResolvedWebStream, String>,
+        target_mode: Option<AppMode>,
+        auto_play: bool,
+    },
+    ExternalStreamRequest(ExternalCastRequest),
+    ExternalStopRequest,
+}
+
+#[derive(Default)]
+struct BridgeStatusSnapshot {
+    port: u16,
+    selected_tv: Option<String>,
+    playback_state: String,
+    mode: String,
+    current_title: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,6 +205,12 @@ pub struct TxCasterApp {
     gpu_caps: GpuCapabilities,
     ffmpeg_modal: FfmpegModal,
     show_sub_style_modal: bool,
+    show_web_stream_modal: bool,
+    web_stream_url_input: String,
+    web_stream_referer_input: String,
+    web_stream_notice: Option<String>,
+    pending_web_target_mode: Option<AppMode>,
+    bridge_status: Arc<RwLock<BridgeStatusSnapshot>>,
 
     // Local Desktop Theater Player (libmpv)
     mpv_lib_path: Option<PathBuf>,
@@ -420,6 +446,51 @@ impl TxCasterApp {
             gl_has_compute_ext,
         );
 
+        let bridge_status = Arc::new(RwLock::new(BridgeStatusSnapshot {
+            port: server.as_ref().map(|s| s.port()).unwrap_or(DEFAULT_HTTP_PORT),
+            selected_tv: initial_selected_tv
+                .and_then(|i| saved_devices.get(i))
+                .map(|d| d.friendly_name.clone()),
+            playback_state: "READY".to_string(),
+            mode: if initial_mode == AppMode::LocalPlayer {
+                "local".to_string()
+            } else {
+                "tv".to_string()
+            },
+            current_title: None,
+        }));
+
+        if let Some(srv) = &server {
+            let st_snap = Arc::clone(&bridge_status);
+            let cast_tx = tx.clone();
+            let cast_ctx = ctx_ref.clone();
+            let stop_tx = tx.clone();
+            let stop_ctx = ctx_ref.clone();
+            srv.set_bridge_hooks(BridgeHooks {
+                status: Arc::new(move || {
+                    let guard = st_snap.read().ok();
+                    serde_json::json!({
+                        "app": "TxCaster",
+                        "version": APP_VERSION,
+                        "ok": true,
+                        "port": guard.as_ref().map(|g| g.port).unwrap_or(DEFAULT_HTTP_PORT),
+                        "selected_tv": guard.as_ref().and_then(|g| g.selected_tv.clone()),
+                        "playback_state": guard.as_ref().map(|g| g.playback_state.clone()).unwrap_or_else(|| "READY".to_string()),
+                        "mode": guard.as_ref().map(|g| g.mode.clone()).unwrap_or_else(|| "tv".to_string()),
+                        "current_title": guard.as_ref().and_then(|g| g.current_title.clone()),
+                    })
+                }),
+                cast: Arc::new(move |req| {
+                    let _ = cast_tx.send(AppEvent::ExternalStreamRequest(req));
+                    cast_ctx.request_repaint();
+                }),
+                stop: Arc::new(move || {
+                    let _ = stop_tx.send(AppEvent::ExternalStopRequest);
+                    stop_ctx.request_repaint();
+                }),
+            });
+        }
+
         let mut app = Self {
             tx,
             rx,
@@ -436,6 +507,12 @@ impl TxCasterApp {
             gpu_caps: initial_gpu_caps,
             ffmpeg_modal: FfmpegModal::None,
             show_sub_style_modal: false,
+            show_web_stream_modal: false,
+            web_stream_url_input: String::new(),
+            web_stream_referer_input: String::new(),
+            web_stream_notice: None,
+            pending_web_target_mode: None,
+            bridge_status,
             mpv_lib_path,
             mpv: None,
             mpv_modal: MpvModal::None,
@@ -540,7 +617,12 @@ impl TxCasterApp {
         }
 
         if let Some(path) = cfg.initial_file {
-            app.load_video_file(path);
+            let as_str = path.to_string_lossy().into_owned();
+            if is_supported_stream_url(&as_str) {
+                app.load_web_url(as_str, None, Vec::new(), None, None, false, cfg.autoplay);
+            } else {
+                app.load_video_file(path);
+            }
         }
 
         if app.devices.is_empty() {
@@ -614,6 +696,7 @@ impl TxCasterApp {
             }],
             embedded_subtitles: Vec::new(),
             chapters: Vec::new(),
+            network: None,
         });
         self.external_subtitle = Some(PreparedSubtitle {
             original_path: PathBuf::from(r"D:\Videos\19150364-uhd_3840_2160_60fps.cs.srt"),
@@ -908,6 +991,9 @@ impl TxCasterApp {
         if self.ephemeral {
             return;
         }
+        if self.current_media.as_ref().is_some_and(|m| m.is_network_stream()) {
+            return;
+        }
         let path = self
             .active_cast_path
             .clone()
@@ -984,8 +1070,13 @@ impl TxCasterApp {
             return;
         }
         self.save_local_resume_position();
-        let start_sec = explicit_start_sec
-            .unwrap_or_else(|| self.prefs.get_resume_position(&media.path).unwrap_or(0.0));
+        let start_sec = explicit_start_sec.unwrap_or_else(|| {
+            if media.is_network_stream() {
+                0.0
+            } else {
+                self.prefs.get_resume_position(&media.path).unwrap_or(0.0)
+            }
+        });
         let ext_sub = match self.sub_selection {
             SubSelection::External => self.external_subtitle.as_ref().map(|p| p.utf8_path.clone()),
             _ => None,
@@ -1000,6 +1091,7 @@ impl TxCasterApp {
         if let Some(mpv) = &mut self.mpv {
             mpv.load_file(
                 &media.path,
+                media.network.as_ref(),
                 start_sec,
                 audio_idx,
                 ext_sub.as_deref(),
@@ -1016,7 +1108,7 @@ impl TxCasterApp {
         self.current_pos_sec = start_sec;
         self.local_eof_handled = false;
         self.last_mouse_move = Instant::now();
-        let fname = media.path.file_name().unwrap_or_default().to_string_lossy();
+        let fname = media.display_name();
         if start_sec > 1.0 {
             self.push_log(format!("Local playback: {fname} (resuming at {})", format_hms(start_sec)));
             self.show_osd_toast(format!("Resuming at {}", format_hms(start_sec)));
@@ -1263,8 +1355,18 @@ impl TxCasterApp {
             .unwrap_or(self.current_pos_sec);
         self.set_fullscreen(ctx, false);
         self.save_local_resume_position();
-        if let Some(mpv) = &self.mpv {
-            mpv.set_paused(true);
+        let is_net = self
+            .current_media
+            .as_ref()
+            .is_some_and(|m| m.is_network_stream());
+        if let Some(mpv) = &mut self.mpv {
+            if is_net {
+                // Stop libmpv completely for web streams so its demuxer cache never keeps
+                // downloading in the background while the Smart TV is streaming.
+                mpv.stop();
+            } else {
+                mpv.set_paused(true);
+            }
         }
         self.mode = AppMode::SmartTv;
         self.show_sync_popover = false;
@@ -1344,6 +1446,7 @@ impl TxCasterApp {
     fn handle_local_shortcuts(&mut self, ctx: &egui::Context) {
         if self.mode != AppMode::LocalPlayer
             || self.show_sub_style_modal
+            || self.show_web_stream_modal
             || !matches!(self.mpv_modal, MpvModal::None)
             || !matches!(self.ffmpeg_modal, FfmpegModal::None)
             || ctx.egui_wants_keyboard_input()
@@ -1785,6 +1888,105 @@ impl TxCasterApp {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn load_web_url(
+        &mut self,
+        raw_url: String,
+        custom_referer: Option<String>,
+        extra_headers: Vec<(String, String)>,
+        custom_title: Option<String>,
+        page_url: Option<String>,
+        from_extension: bool,
+        auto_play: bool,
+    ) {
+        let trimmed = raw_url.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.analyzing_media = true;
+        self.web_stream_notice = None;
+        self.push_log(format!("Resolving web stream: {trimmed}"));
+
+        let target_mode = self.pending_web_target_mode;
+        let tx = self.tx.clone();
+        let ctx = self.ctx_ref.clone();
+        thread::spawn(move || {
+            let result = resolve_web_url(
+                &trimmed,
+                custom_referer.as_deref(),
+                extra_headers,
+                custom_title.as_deref(),
+                page_url.as_deref(),
+                from_extension,
+            );
+            Self::send_event_bg(
+                &tx,
+                &ctx,
+                AppEvent::WebStreamResolved {
+                    result,
+                    target_mode,
+                    auto_play,
+                },
+            );
+        });
+    }
+
+    fn sync_bridge_status(&self) {
+        if let Ok(mut g) = self.bridge_status.write() {
+            g.port = self
+                .server
+                .as_ref()
+                .map(|s| s.port())
+                .unwrap_or(DEFAULT_HTTP_PORT);
+            g.selected_tv = self
+                .selected_tv
+                .and_then(|i| self.devices.get(i))
+                .map(|d| d.friendly_name.clone());
+            g.playback_state = self.playback_state.clone();
+            g.mode = if self.mode == AppMode::LocalPlayer {
+                "local".to_string()
+            } else {
+                "tv".to_string()
+            };
+            g.current_title = self.current_media.as_ref().map(|m| m.display_title());
+        }
+    }
+
+    fn open_extension_folder(&mut self) {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("extension"));
+            if let Some(p1) = dir.parent() {
+                candidates.push(p1.join("extension"));
+                if let Some(p2) = p1.parent() {
+                    candidates.push(p2.join("extension"));
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("extension"));
+        }
+        let Some(ext_dir) = candidates.into_iter().find(|p| p.is_dir()) else {
+            self.push_log("extension/ folder not found next to TxCaster executable.".to_string());
+            return;
+        };
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer.exe").arg(&ext_dir).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(&ext_dir).spawn();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(&ext_dir).spawn();
+        }
+        self.push_log(format!("Opened browser extension folder: {}", ext_dir.display()));
+    }
+
     fn active_prepared_subtitle(&self) -> Option<PreparedSubtitle> {
         match self.sub_selection {
             SubSelection::None => None,
@@ -2063,12 +2265,7 @@ impl TxCasterApp {
         let use_ff = session.use_ffmpeg();
         let mime = session.mime_type().to_string();
         let file_size = if use_ff { None } else { Some(media.file_size) };
-        let title = media
-            .path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        let title = media.display_title();
 
         let Some(server) = self.server.clone() else {
             self.push_log("HTTP server is not running.".to_string());
@@ -2119,7 +2316,13 @@ impl TxCasterApp {
             format!("Upscale {}x{} -> {}x{} ({backend} · {enc})", media.width, media.height, uw, uh)
         });
 
-        let mode_desc = if session.embedded_bitmap_sub.is_some() {
+        let mode_desc = if media.is_network_stream() {
+            if media.is_live_stream() {
+                "FFmpeg Live Web Relay (-c copy · MPEG-TS)".to_string()
+            } else {
+                "FFmpeg Web Stream Relay (-c copy · MPEG-TS)".to_string()
+            }
+        } else if session.embedded_bitmap_sub.is_some() {
             if let Some(u) = &upscale_tag {
                 format!("FFmpeg Bitmap Burn-in + {u}")
             } else {
@@ -2161,11 +2364,12 @@ impl TxCasterApp {
             self.push_log(format!("Subtitles URL: {su}"));
         }
 
+        let didl_duration = if media.is_live_stream() { 0.0 } else { media.duration };
         let didl = build_didl_lite(
             &title,
             &video_url,
             &mime,
-            media.duration,
+            didl_duration,
             file_size,
             !use_ff,
             sub_url.as_deref(),
@@ -2750,8 +2954,10 @@ impl TxCasterApp {
                     self.extracting_mkv_sub = false;
                     self.pending_stream_apply = false;
                     self.pending_resume_after_extract = None;
-                    self.prefs.record_recent_file(&info.path);
-                    self.save_prefs();
+                    if !info.is_network_stream() {
+                        self.prefs.record_recent_file(&info.path);
+                        self.save_prefs();
+                    }
                     self.push_log(info.summary());
                     if info.is_hdr {
                         self.push_log("HDR10/HLG BT.2020 video detected (passthrough on Direct Play / auto tone-map on Burn-in).".to_string());
@@ -2790,10 +2996,14 @@ impl TxCasterApp {
                         ));
                     }
                     let embedded_subs = info.embedded_subtitles.clone();
-                    self.cached_adjacent_eps = (
-                        find_adjacent_video(&info.path, -1),
-                        find_adjacent_video(&info.path, 1),
-                    );
+                    self.cached_adjacent_eps = if info.is_network_stream() {
+                        (None, None)
+                    } else {
+                        (
+                            find_adjacent_video(&info.path, -1),
+                            find_adjacent_video(&info.path, 1),
+                        )
+                    };
                     self.current_media = Some(info);
 
                     if let Some(prep) = subtitle {
@@ -2817,6 +3027,18 @@ impl TxCasterApp {
                             self.select_subtitle(SubSelection::Embedded(best_idx));
                         } else {
                             self.sub_selection = SubSelection::None;
+                        }
+                    }
+
+                    if let Some(target) = self.pending_web_target_mode.take() {
+                        if target == AppMode::LocalPlayer && self.mode != AppMode::LocalPlayer {
+                            self.switch_to_local();
+                            continue;
+                        } else if target == AppMode::SmartTv && self.mode != AppMode::SmartTv {
+                            if let Some(mpv) = &mut self.mpv {
+                                mpv.stop();
+                            }
+                            self.mode = AppMode::SmartTv;
                         }
                     }
 
@@ -2866,8 +3088,12 @@ impl TxCasterApp {
                     if g != self.cast_gen.load(Ordering::Acquire) {
                         continue;
                     }
+                    if let Some(srv) = &self.server {
+                        srv.kill_all_ffmpeg();
+                    }
                     self.playback_state = "ERROR".to_string();
                     self.active_cast_path = None;
+                    self.telemetry.reset();
                     self.push_log(format!("Cast error: {err}"));
                 }
                 AppEvent::TvReachability { url, online } => {
@@ -2888,6 +3114,9 @@ impl TxCasterApp {
                         continue;
                     }
                     let s = i18n::strings(self.prefs.lang);
+                    if let Some(srv) = &self.server {
+                        srv.kill_all_ffmpeg();
+                    }
                     self.playback_state = "TV_OFFLINE".to_string();
                     self.tv_online_state = Some(false);
                     self.active_cast_path = None;
@@ -2943,11 +3172,18 @@ impl TxCasterApp {
                             }
                         }
                         if matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
-                            let near_end = self.total_dur_sec <= 5.0
-                                || self.current_pos_sec
-                                    >= (self.total_dur_sec - 25.0).max(self.total_dur_sec * 0.70);
+                            let is_live_net = self
+                                .current_media
+                                .as_ref()
+                                .is_some_and(|m| m.is_live_stream());
+                            let near_end = !is_live_net
+                                && (self.total_dur_sec <= 5.0
+                                    || self.current_pos_sec
+                                        >= (self.total_dur_sec - 25.0).max(self.total_dur_sec * 0.70));
                             if near_end {
-                                if let Some(p) = self.active_cast_path.clone() {
+                                if let Some(p) = self.active_cast_path.clone()
+                                    && !self.current_media.as_ref().is_some_and(|m| m.is_network_stream())
+                                {
                                     // Clear saved resume position for finished episode/movie
                                     self.prefs.record_resume_position(&p, self.total_dur_sec, self.total_dur_sec);
                                     self.save_prefs();
@@ -2959,6 +3195,7 @@ impl TxCasterApp {
                                 && !self.user_stopped_cast
                                 && !self.outro_cast_sent
                                 && near_end
+                                && !is_live_net
                             {
                                 if self.prefs.auto_next_episode
                                     && let Some(cur) = self.active_cast_path.as_ref()
@@ -2972,6 +3209,12 @@ impl TxCasterApp {
                             self.was_playing_movie = false;
                             self.active_cast_path = None;
                             self.telemetry.reset();
+                            // CRITICAL: Always reap any running FFmpeg relay & live reconnect loop
+                            // the instant the TV reports STOPPED / NO_MEDIA_PRESENT so zero
+                            // invisible background streams can ever continue downloading!
+                            if let Some(srv) = &self.server {
+                                srv.kill_all_ffmpeg();
+                            }
                         }
                         self.playback_state = state;
                     }
@@ -3104,6 +3347,87 @@ impl TxCasterApp {
                         self.apply_local_upscale();
                     }
                 }
+                AppEvent::WebStreamResolved {
+                    result,
+                    target_mode,
+                    auto_play,
+                } => match result {
+                    Ok(ResolvedWebStream::Ready(stream_info)) => {
+                        self.web_stream_notice = None;
+                        self.show_web_stream_modal = false;
+                        self.pending_web_target_mode = target_mode;
+                        self.autoplay_pending = auto_play;
+                        self.push_log(format!(
+                            "Probing stream: {} ({})",
+                            stream_info.display_title(),
+                            stream_info.display_host()
+                        ));
+                        let ffprobe = self.ffprobe_bin.clone();
+                        let tx = self.tx.clone();
+                        let ctx = self.ctx_ref.clone();
+                        thread::spawn(move || {
+                            let info = probe_network_stream(stream_info, ffprobe.as_deref());
+                            Self::send_event_bg(
+                                &tx,
+                                &ctx,
+                                AppEvent::VideoAnalyzed {
+                                    info,
+                                    subtitle: None,
+                                    sub_error: None,
+                                },
+                            );
+                        });
+                    }
+                    Ok(ResolvedWebStream::NeedsBrowserExtension { title, reason }) => {
+                        self.analyzing_media = false;
+                        self.pending_web_target_mode = None;
+                        let msg = format!("{title}\n\n{reason}");
+                        self.web_stream_notice = Some(msg.clone());
+                        self.show_web_stream_modal = true;
+                        self.push_log(format!("Browser extension needed for {title}: {reason}"));
+                    }
+                    Err(err) => {
+                        self.analyzing_media = false;
+                        self.pending_web_target_mode = None;
+                        self.web_stream_notice = Some(err.clone());
+                        self.push_log(format!("Web stream error: {err}"));
+                    }
+                },
+                AppEvent::ExternalStreamRequest(req) => {
+                    let target_mode = match req.target.as_deref().map(|t| t.to_ascii_lowercase()).as_deref() {
+                        Some("local") => Some(AppMode::LocalPlayer),
+                        Some("tv") | None => Some(AppMode::SmartTv),
+                        _ => Some(AppMode::SmartTv),
+                    };
+                    let auto_play = req.autoplay.unwrap_or(true);
+                    let extra_headers: Vec<(String, String)> = req.headers.into_iter().collect();
+                    let label = req
+                        .title
+                        .as_deref()
+                        .unwrap_or(&req.url)
+                        .to_string();
+                    self.push_log(format!("Browser Bridge -> received stream: {label}"));
+                    self.pending_web_target_mode = target_mode;
+                    self.load_web_url(
+                        req.url,
+                        None,
+                        extra_headers,
+                        req.title,
+                        req.page_url,
+                        true,
+                        auto_play,
+                    );
+                }
+                AppEvent::ExternalStopRequest => {
+                    self.push_log("Browser Bridge -> Stop requested.".to_string());
+                    if self.mode == AppMode::LocalPlayer {
+                        if let Some(mpv) = &mut self.mpv {
+                            mpv.stop();
+                        }
+                    } else {
+                        self.stop_tv_gracefully("Stopped from Browser Bridge.", true);
+                    }
+                }
             }
         }
 
@@ -3170,17 +3494,31 @@ impl TxCasterApp {
                 self.save_prefs();
             }
 
+            let is_live_stream = self
+                .current_media
+                .as_ref()
+                .is_some_and(|m| m.is_live_stream());
             let bar_w = (ui.available_width() - 74.0).max(120.0);
-            let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 20.0), Sense::click_and_drag());
+            let sense = if is_live_stream {
+                Sense::hover()
+            } else {
+                Sense::click_and_drag()
+            };
+            let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 20.0), sense);
             let track_h = 5.0;
             let track = egui::Rect::from_center_size(rect.center(), vec2(rect.width(), track_h));
 
             let painter = ui.painter();
             painter.rect_filled(track, 3.0, p.surface_elevated);
-            let fill_w = track.width() * frac;
+            let effective_frac = if is_live_stream && self.is_playback_active() {
+                1.0
+            } else {
+                frac
+            };
+            let fill_w = track.width() * effective_frac;
             if fill_w > 0.5 {
                 let filled = egui::Rect::from_min_size(track.min, vec2(fill_w, track_h));
-                painter.rect_filled(filled, 3.0, p.accent);
+                painter.rect_filled(filled, 3.0, if is_live_stream { p.danger } else { p.accent });
             }
 
             // Subtle chapter marker ticks along the scrubber track
@@ -3202,48 +3540,64 @@ impl TxCasterApp {
             }
 
             let knob_x = track.left() + fill_w;
-            let knob_r = if resp.hovered() || resp.dragged() { 6.5 } else { 5.0 };
-            painter.circle_filled(pos2(knob_x, track.center().y), knob_r, p.accent);
+            let knob_r = if !is_live_stream && (resp.hovered() || resp.dragged()) { 6.5 } else { 5.0 };
+            painter.circle_filled(
+                pos2(knob_x, track.center().y),
+                knob_r,
+                if is_live_stream { p.danger } else { p.accent },
+            );
             painter.circle_stroke(pos2(knob_x, track.center().y), knob_r, Stroke::new(1.2, p.background));
 
-            if resp.drag_started() {
-                self.slider_dragging = true;
-            }
-            if (resp.dragged() || resp.drag_stopped() || resp.clicked())
-                && let Some(pos) = resp.interact_pointer_pos()
-            {
-                let f = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
-                self.current_pos_sec = f * max_val;
-            }
-            if resp.drag_stopped() || resp.clicked() {
-                self.slider_dragging = false;
-                if self.controller.is_some() {
-                    self.cmd_seek_absolute(self.current_pos_sec);
+            if !is_live_stream {
+                if resp.drag_started() {
+                    self.slider_dragging = true;
+                }
+                if (resp.dragged() || resp.drag_stopped() || resp.clicked())
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    let f = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
+                    self.current_pos_sec = f * max_val;
+                }
+                if resp.drag_stopped() || resp.clicked() {
+                    self.slider_dragging = false;
+                    if self.controller.is_some() {
+                        self.cmd_seek_absolute(self.current_pos_sec);
+                    }
+                }
+
+                if let Some(hover_pos) = resp.hover_pos() {
+                    let hf = ((hover_pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
+                    let hover_sec = hf * max_val;
+                    let preview = if let Some(ch) = self
+                        .current_media
+                        .as_ref()
+                        .filter(|m| m.chapters.len() > 1)
+                        .and_then(|m| m.chapter_at(hover_sec))
+                    {
+                        format!("{} · {}", format_hms(hover_sec), ch.title)
+                    } else {
+                        format_hms(hover_sec)
+                    };
+                    resp.on_hover_text(preview);
                 }
             }
 
-            if let Some(hover_pos) = resp.hover_pos() {
-                let hf = ((hover_pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
-                let hover_sec = hf * max_val;
-                let preview = if let Some(ch) = self
-                    .current_media
-                    .as_ref()
-                    .filter(|m| m.chapters.len() > 1)
-                    .and_then(|m| m.chapter_at(hover_sec))
-                {
-                    format!("{} · {}", format_hms(hover_sec), ch.title)
-                } else {
-                    format_hms(hover_sec)
-                };
-                resp.on_hover_text(preview);
+            if is_live_stream {
+                ui.label(
+                    RichText::new(format!("● {}", s.web_stream_live_badge))
+                        .monospace()
+                        .strong()
+                        .size(11.5)
+                        .color(p.danger),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format_hms(self.total_dur_sec))
+                        .monospace()
+                        .size(11.5)
+                        .color(p.muted),
+                );
             }
-
-            ui.label(
-                RichText::new(format_hms(self.total_dur_sec))
-                    .monospace()
-                    .size(11.5)
-                    .color(p.muted),
-            );
         });
     }
 
@@ -3531,6 +3885,7 @@ impl TxCasterApp {
             || self.show_color_popover
             || self.show_upscale_popover
             || self.show_sub_style_modal
+            || self.show_web_stream_modal
             || self.context_menu_open
             || egui::Popup::is_any_open(ctx)
             || self.last_mouse_move.elapsed() < Duration::from_millis(2600);
@@ -3591,6 +3946,7 @@ impl TxCasterApp {
                     if canvas_resp.hovered()
                         && !self.context_menu_open
                         && !self.show_sub_style_modal
+                        && !self.show_web_stream_modal
                         && !self.show_sync_popover
                         && !self.show_color_popover
                         && !self.show_upscale_popover
@@ -4285,14 +4641,23 @@ impl TxCasterApp {
                                                 {
                                                     self.load_video_file(path);
                                                 }
+                                                ui.add_space(6.0);
+                                                let web_local_btn = egui::Button::new(
+                                                    RichText::new(s.web_stream_btn)
+                                                        .size(12.5)
+                                                        .color(p.accent),
+                                                )
+                                                .fill(p.surface)
+                                                .stroke(Stroke::new(1.0, p.border_strong))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .min_size(vec2(160.0, 32.0));
+                                                if ui.add(web_local_btn).clicked() {
+                                                    self.show_web_stream_modal = true;
+                                                    self.web_stream_notice = None;
+                                                }
 
                                                 if let Some(media) = &self.current_media {
-                                                    let fname = media
-                                                        .path
-                                                        .file_name()
-                                                        .unwrap_or_default()
-                                                        .to_string_lossy()
-                                                        .into_owned();
+                                                    let fname = media.display_name();
                                                     let play_btn = egui::Button::new(
                                                         RichText::new(format!("▶ {fname}"))
                                                             .size(12.5)
@@ -6308,6 +6673,167 @@ impl TxCasterApp {
         }
     }
 
+    fn draw_web_stream_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_web_stream_modal {
+            return;
+        }
+        let p = self.palette;
+        let s = i18n::strings(self.prefs.lang);
+        let mut open = self.show_web_stream_modal;
+        let mut close_clicked = false;
+        let mut action: Option<(Option<AppMode>, bool)> = None;
+        let mut open_ext_dir = false;
+        let port = self
+            .server
+            .as_ref()
+            .map(|srv| srv.port())
+            .unwrap_or(DEFAULT_HTTP_PORT);
+
+        egui::Window::new(s.web_stream_modal_title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(540.0, 265.0))
+            .frame(
+                Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.5, p.accent))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new(s.web_stream_url_label).small().strong().color(p.text));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.web_stream_url_input)
+                            .desired_width(430.0)
+                            .hint_text(s.web_stream_url_hint),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        action = Some((Some(AppMode::SmartTv), true));
+                    }
+                    if ui.button(s.web_stream_paste_btn).clicked() {
+                        let mut cmd = std::process::Command::new(if cfg!(windows) {
+                            "powershell"
+                        } else {
+                            "sh"
+                        });
+                        cmd.args(if cfg!(windows) {
+                            &["-NoProfile", "-Command", "Get-Clipboard"][..]
+                        } else if cfg!(target_os = "macos") {
+                            &["-c", "pbpaste"][..]
+                        } else {
+                            &["-c", "xclip -o -selection clipboard 2>/dev/null || wl-paste 2>/dev/null"][..]
+                        });
+                        apply_no_window(&mut cmd);
+                        if let Ok(out) = cmd.output() {
+                            let pasted = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if !pasted.is_empty() {
+                                self.web_stream_url_input = pasted;
+                                self.web_stream_notice = None;
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.label(RichText::new(s.web_stream_referer_label).small().color(p.text_secondary));
+                ui.add_space(3.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.web_stream_referer_input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(s.web_stream_referer_hint),
+                );
+
+                if let Some(notice) = &self.web_stream_notice {
+                    ui.add_space(8.0);
+                    Frame::new()
+                        .fill(p.gold_bg)
+                        .stroke(Stroke::new(1.0, p.gold_border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(notice).small().color(p.gold));
+                        });
+                }
+
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(s.web_stream_bridge_hint).small().color(p.text_secondary));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            Self::pill(
+                                ui,
+                                &format!("Bridge API · http://127.0.0.1:{port}"),
+                                p.accent,
+                                p.accent_subtle,
+                                p.selected_border,
+                            );
+                            if ui.small_button(s.web_stream_open_ext_btn).clicked() {
+                                open_ext_dir = true;
+                            }
+                        });
+                    });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let valid = !self.web_stream_url_input.trim().is_empty() && !self.analyzing_media;
+                    if ui
+                        .add_enabled(
+                            valid,
+                            egui::Button::new(
+                                RichText::new(s.web_stream_cast_tv_btn)
+                                    .strong()
+                                    .color(p.on_accent()),
+                            )
+                            .fill(p.accent),
+                        )
+                        .clicked()
+                    {
+                        action = Some((Some(AppMode::SmartTv), true));
+                    }
+                    if ui
+                        .add_enabled(valid, egui::Button::new(s.web_stream_play_local_btn))
+                        .clicked()
+                    {
+                        action = Some((Some(AppMode::LocalPlayer), true));
+                    }
+                    if ui
+                        .add_enabled(valid, egui::Button::new(s.web_stream_load_btn))
+                        .clicked()
+                    {
+                        action = Some((None, false));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(s.sub_style_done).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        self.show_web_stream_modal = open && !close_clicked;
+        if open_ext_dir {
+            self.open_extension_folder();
+        }
+        if let Some((target_mode, auto_play)) = action {
+            let url = self.web_stream_url_input.trim().to_string();
+            let referer = {
+                let r = self.web_stream_referer_input.trim();
+                if r.is_empty() { None } else { Some(r.to_string()) }
+            };
+            self.pending_web_target_mode = target_mode;
+            self.load_web_url(url, referer, Vec::new(), None, None, false, auto_play);
+        }
+    }
+
     fn maybe_capture_screenshot(&mut self, ctx: &egui::Context) {
         let Some(out_path) = self.screenshot_out.clone() else {
             return;
@@ -6405,7 +6931,15 @@ impl eframe::App for TxCasterApp {
         self.maybe_poll_mpv();
         self.update_sleep_inhibit();
         self.maybe_sample_telemetry();
+        self.sync_bridge_status();
         self.handle_local_shortcuts(&ctx);
+
+        // Global Ctrl+U shortcut -> Open Web Stream modal
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::U))
+        {
+            self.show_web_stream_modal = true;
+        }
 
         if self.pending_seek.is_some() || self.pending_tv_vol.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -7104,6 +7638,21 @@ impl eframe::App for TxCasterApp {
                         ui.label(RichText::new(s.sec_media).strong().color(p.text));
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            // Web Stream / Browser Cast modal trigger (Ctrl+U)
+                            let web_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(s.web_stream_btn)
+                                            .small()
+                                            .color(p.accent),
+                                    ),
+                                )
+                                .on_hover_text(s.tip_web_stream_btn);
+                            if web_btn.clicked() {
+                                self.show_web_stream_modal = true;
+                                self.web_stream_notice = None;
+                            }
+
                             // Recent Videos quick menu
                             ui.menu_button(RichText::new(s.recent_videos_btn).small(), |ui| {
                                 ui.set_min_width(260.0);
@@ -7226,12 +7775,12 @@ impl eframe::App for TxCasterApp {
                     let title_text = self
                         .current_media
                         .as_ref()
-                        .and_then(|m| m.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .map(|m| m.display_name())
                         .unwrap_or_else(|| s.drop_prompt.to_string());
                     let sub_path = self
                         .current_media
                         .as_ref()
-                        .map(|m| m.path.to_string_lossy().into_owned());
+                        .map(|m| m.display_subtitle_line());
 
                     if let Some(full) = sub_path {
                         ui.painter().text(
@@ -7282,6 +7831,9 @@ impl eframe::App for TxCasterApp {
                             } else {
                                 "?".to_string()
                             };
+                            if m.is_live_stream() {
+                                Self::pill(ui, s.web_stream_live_badge, p.danger, p.danger_bg, p.danger);
+                            }
                             Self::pill(ui, &m.video_codec.to_uppercase(), p.accent, p.accent_subtle, p.selected_border);
                             Self::pill(ui, &res, p.text, p.surface, p.border);
                             if m.is_hdr {
@@ -7333,7 +7885,9 @@ impl eframe::App for TxCasterApp {
                                 );
                                 Self::pill(ui, &up_lbl, p.gold, p.gold_bg, p.gold_border);
                             } else {
-                                let mode_pill = if self.active_bitmap_sub_index().is_some() {
+                                let mode_pill = if m.is_network_stream() {
+                                    s.web_stream_relay_badge
+                                } else if self.active_bitmap_sub_index().is_some() {
                                     s.subs_bitmap_badge
                                 } else if self.prefs.burn_in && self.active_prepared_subtitle().is_some() {
                                     s.burn_in_badge
@@ -7992,6 +8546,7 @@ impl eframe::App for TxCasterApp {
         self.draw_ffmpeg_modal(&ctx);
         self.draw_mpv_modal(&ctx);
         self.draw_subtitle_style_modal(&ctx);
+        self.draw_web_stream_modal(&ctx);
         if !hide_chrome_for_fs {
             draw_borderless_chrome(&ctx, &self.palette);
         }
