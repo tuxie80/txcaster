@@ -504,6 +504,7 @@ pub enum HwAccel {
     NvencCuda,
     Qsv,
     Amf,
+    Vaapi,
     VideoToolbox,
     Cpu,
 }
@@ -514,6 +515,7 @@ impl HwAccel {
             HwAccel::NvencCuda => "NVENC GPU",
             HwAccel::Qsv => "Intel QSV",
             HwAccel::Amf => "AMD AMF",
+            HwAccel::Vaapi => "VAAPI GPU",
             HwAccel::VideoToolbox => "Apple GPU",
             HwAccel::Cpu => "CPU",
         }
@@ -522,6 +524,57 @@ impl HwAccel {
     pub fn is_gpu(self) -> bool {
         !matches!(self, HwAccel::Cpu)
     }
+}
+
+/// Returns the first available Linux DRM render node (`/dev/dri/renderD128`, etc.) for VAAPI.
+pub fn find_vaapi_device() -> String {
+    if let Ok(entries) = fs::read_dir("/dev/dri") {
+        let mut nodes: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("renderD").then(|| format!("/dev/dri/{name}"))
+            })
+            .collect();
+        nodes.sort();
+        if let Some(first) = nodes.into_iter().next() {
+            return first;
+        }
+    }
+    "/dev/dri/renderD128".to_string()
+}
+
+/// Probes whether a Linux VAAPI encoder (`h264_vaapi` / `hevc_vaapi`) can initialize on the DRM render node.
+pub fn test_vaapi_encoder(ffmpeg_bin: &Path, encoder: &str) -> bool {
+    let dev = find_vaapi_device();
+    if !Path::new(&dev).exists() {
+        return false;
+    }
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-init_hw_device",
+        &format!("vaapi=va:{dev}"),
+        "-filter_hw_device",
+        "va",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=320x180:d=0.1",
+        "-vf",
+        "format=nv12,hwupload",
+        "-c:v",
+        encoder,
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    apply_no_window(&mut cmd);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 /// Probes available GPU H.264 hardware encoders in ~150 ms so 4K Burn-in and PGS overlay
@@ -562,6 +615,11 @@ pub fn detect_hw_accel(ffmpeg_bin: &Path) -> HwAccel {
         {
             return accel;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    if test_vaapi_encoder(ffmpeg_bin, "h264_vaapi") {
+        return HwAccel::Vaapi;
     }
 
     HwAccel::Cpu
@@ -641,6 +699,7 @@ impl StreamSession {
 
     /// True when Windows native Direct3D 11 Hardware VSR (NVIDIA RTX VSR / Intel VSR) should
     /// run as the real-time 3-stage streaming pipeline (Decoder -> D3D11 Tensor VSR -> Encoder).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn use_hw_vsr_pipeline(&self) -> bool {
         cfg!(windows)
             && self.active_tv_upscale_dims().is_some()
@@ -650,6 +709,7 @@ impl StreamSession {
             && self.gpu_caps.best_tv_backend(self.tv_upscale.quality) == TvUpscaleBackend::HardwareVsr
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn effective_fps(&self) -> f64 {
         if self.media.fps >= 10.0 && self.media.fps <= 120.0 {
             self.media.fps
@@ -877,6 +937,22 @@ impl StreamSession {
                     "nv12".to_string(),
                 ]);
             }
+            HwAccel::Vaapi => {
+                args.extend([
+                    "-c:v".to_string(),
+                    "h264_vaapi".to_string(),
+                    "-profile:v".to_string(),
+                    "high".to_string(),
+                    "-level:v".to_string(),
+                    "51".to_string(),
+                    "-g".to_string(),
+                    "48".to_string(),
+                    "-bf".to_string(),
+                    "0".to_string(),
+                    "-qp".to_string(),
+                    "22".to_string(),
+                ]);
+            }
             HwAccel::VideoToolbox => {
                 args.extend([
                     "-c:v".to_string(),
@@ -1005,6 +1081,21 @@ impl StreamSession {
                     ]);
                     return;
                 }
+                HwAccel::Vaapi => {
+                    args.extend([
+                        "-c:v".to_string(),
+                        "hevc_vaapi".to_string(),
+                        "-profile:v".to_string(),
+                        "main".to_string(),
+                        "-g".to_string(),
+                        "48".to_string(),
+                        "-bf".to_string(),
+                        "0".to_string(),
+                        "-qp".to_string(),
+                        "20".to_string(),
+                    ]);
+                    return;
+                }
                 HwAccel::VideoToolbox => {
                     args.extend([
                         "-c:v".to_string(),
@@ -1089,7 +1180,6 @@ impl StreamSession {
             TvUpscaleBackend::HardwareVsr | TvUpscaleBackend::VulkanLibplacebo
                 if self.gpu_caps.vulkan_libplacebo_ok =>
             {
-                init_args.extend(["-init_hw_device".to_string(), "vulkan=vk:0".to_string()]);
                 let shader_opt = stage_tv_libplacebo_shader(
                     &self.temp_dir,
                     self.tv_upscale.quality,
@@ -1097,9 +1187,24 @@ impl StreamSession {
                 )
                 .map(|p| format!(":custom_shader_path={p}"))
                 .unwrap_or_default();
-                steps.push(format!(
-                    "format=yuv420p,hwupload,libplacebo=w={dst_w}:h={dst_h}:upscaler=ewa_lanczossharp:deband=true{shader_opt},hwdownload,format=yuv420p"
-                ));
+                if self.hw_accel == HwAccel::Vaapi {
+                    // When encoding with VAAPI, `-filter_hw_device va` owns `hwupload`; let
+                    // `libplacebo` initialize its own internal Vulkan context on CPU `yuv420p`
+                    // frames so the trailing VAAPI `format=nv12,hwupload` succeeds cleanly.
+                    steps.push(format!(
+                        "format=yuv420p,libplacebo=w={dst_w}:h={dst_h}:upscaler=ewa_lanczossharp:deband=true{shader_opt}"
+                    ));
+                } else {
+                    init_args.extend([
+                        "-init_hw_device".to_string(),
+                        "vulkan=vk:0".to_string(),
+                        "-filter_hw_device".to_string(),
+                        "vk".to_string(),
+                    ]);
+                    steps.push(format!(
+                        "format=yuv420p,hwupload,libplacebo=w={dst_w}:h={dst_h}:upscaler=ewa_lanczossharp:deband=true{shader_opt},hwdownload,format=yuv420p"
+                    ));
+                }
             }
             TvUpscaleBackend::HardwareVsr | TvUpscaleBackend::VulkanLibplacebo => {
                 // Single-process fallback (e.g. PGS bitmap burn-in) when Vulkan libplacebo is absent
@@ -1119,7 +1224,12 @@ impl StreamSession {
                 }
             }
             TvUpscaleBackend::AmdSrAmf => {
-                init_args.extend(["-init_hw_device".to_string(), "amf=amf:0".to_string()]);
+                init_args.extend([
+                    "-init_hw_device".to_string(),
+                    "amf=amf:0".to_string(),
+                    "-filter_hw_device".to_string(),
+                    "amf".to_string(),
+                ]);
                 if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
@@ -1129,30 +1239,40 @@ impl StreamSession {
                     TvUpscaleQuality::FastClean => "0.10",
                 };
                 steps.push(format!(
-                    "format=nv12,hwupload,sr_amf=w={dst_w}:h={dst_h}:algorithm=sr1-1:sharpness={sharp},hwdownload,format=yuv420p"
+                    "format=nv12,hwupload,sr_amf=w={dst_w}:h={dst_h}:algorithm=sr1-1:sharpness={sharp},hwdownload,format=nv12,format=yuv420p"
                 ));
                 if self.gpu_caps.has_deband {
                     steps.push("gradfun=strength=1.0:radius=16".to_string());
                 }
             }
             TvUpscaleBackend::IntelQsvVpp => {
-                init_args.extend(["-init_hw_device".to_string(), "qsv=qsv:hw".to_string()]);
+                init_args.extend([
+                    "-init_hw_device".to_string(),
+                    "qsv=qsv:hw".to_string(),
+                    "-filter_hw_device".to_string(),
+                    "qsv".to_string(),
+                ]);
                 let denoise = if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
                     ":denoise=20"
                 } else {
                     ""
                 };
                 steps.push(format!(
-                    "format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=w={dst_w}:h={dst_h}:scale_mode=hq:detail=20{denoise},hwdownload,format=yuv420p"
+                    "format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=w={dst_w}:h={dst_h}:scale_mode=hq:detail=20{denoise},hwdownload,format=nv12,format=yuv420p"
                 ));
             }
             TvUpscaleBackend::CudaLanczos => {
-                init_args.extend(["-init_hw_device".to_string(), "cuda=cu:0".to_string()]);
+                init_args.extend([
+                    "-init_hw_device".to_string(),
+                    "cuda=cu:0".to_string(),
+                    "-filter_hw_device".to_string(),
+                    "cu".to_string(),
+                ]);
                 if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
                 steps.push(format!(
-                    "format=nv12,hwupload_cuda,scale_cuda=w={dst_w}:h={dst_h}:interp_algo=lanczos,hwdownload,format=yuv420p"
+                    "format=nv12,hwupload_cuda,scale_cuda=w={dst_w}:h={dst_h}:interp_algo=lanczos,hwdownload,format=nv12,format=yuv420p"
                 ));
                 if self.gpu_caps.has_cas {
                     steps.push("cas=strength=0.30".to_string());
@@ -1188,6 +1308,7 @@ impl StreamSession {
 
     /// Stage 1 FFmpeg arguments for the Native Windows Direct3D 11 RTX VSR / Intel VSR pipeline:
     /// decodes source video at exact CFR frame rate into packed `nv12` rawvideo frames on stdout.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn build_vsr_decoder_args(
         &self,
         start_seconds: f64,
@@ -1258,6 +1379,7 @@ impl StreamSession {
     /// Stage 3 FFmpeg arguments for the Native Windows Direct3D 11 RTX VSR / Intel VSR pipeline:
     /// reads Tensor-Core upscaled frames from `pipe:0`, optionally applies crisp CAS + 4K text
     /// subtitle burn-in, encodes with GPU HEVC/H.264, and muxes original audio from Input 1.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn build_vsr_encoder_args(
         &self,
         start_seconds: f64,
@@ -1342,6 +1464,7 @@ impl StreamSession {
         args
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn push_audio_and_mux_args(&self, args: &mut Vec<String>, add_shortest: bool) {
         if self.selected_audio_needs_transcode()
             || self.selected_audio_codec() == "unknown"
@@ -1434,6 +1557,19 @@ impl StreamSession {
             let (init_hw, vf) = self.build_tv_upscale_filter(uw, uh);
             (uw, uh, init_hw, vf)
         });
+        let encoding_video = self.embedded_bitmap_sub.is_some()
+            || (self.burn_in && self.subtitle.is_some())
+            || upscale_plan.is_some()
+            || self.media.video_needs_transcode();
+        if self.hw_accel == HwAccel::Vaapi && encoding_video {
+            let va_dev = find_vaapi_device();
+            args.extend([
+                "-init_hw_device".to_string(),
+                format!("vaapi=va:{va_dev}"),
+                "-filter_hw_device".to_string(),
+                "va".to_string(),
+            ]);
+        }
         if let Some((_, _, ref init_hw, _)) = upscale_plan {
             args.extend(init_hw.iter().cloned());
         }
@@ -1535,6 +1671,7 @@ impl StreamSession {
 
             let tail_fmt = match self.hw_accel {
                 HwAccel::NvencCuda | HwAccel::Qsv | HwAccel::Amf => ",format=nv12",
+                HwAccel::Vaapi => ",format=nv12,hwupload",
                 HwAccel::VideoToolbox | HwAccel::Cpu => "",
             };
             let fc = format!(
@@ -1629,12 +1766,17 @@ impl StreamSession {
                     // When input seeking with `-ss` before `-i`, video PTS resets to 0.
                     // Shift PTS by +start_seconds for the subtitles filter so burned-in cues stay in sync,
                     // then normalize back to 0 for clean muxing.
+                    let vaapi_suffix = if self.hw_accel == HwAccel::Vaapi {
+                        ",format=nv12,hwupload"
+                    } else {
+                        ""
+                    };
                     let vf = if start_seconds > 0.5 {
                         format!(
-                            "{scale_prefix}{tonemap_prefix}setpts=PTS+{start_seconds:.2}/TB,{sub_filter},setpts=PTS-STARTPTS"
+                            "{scale_prefix}{tonemap_prefix}setpts=PTS+{start_seconds:.2}/TB,{sub_filter},setpts=PTS-STARTPTS{vaapi_suffix}"
                         )
                     } else {
-                        format!("{scale_prefix}{tonemap_prefix}{sub_filter}")
+                        format!("{scale_prefix}{tonemap_prefix}{sub_filter}{vaapi_suffix}")
                     };
                     args.extend(["-vf".to_string(), vf]);
                     if doing_upscale {
@@ -1654,14 +1796,23 @@ impl StreamSession {
                     }
                 }
             } else if let Some((_, _, _, ref up_vf)) = upscale_plan {
-                args.extend(["-vf".to_string(), up_vf.clone()]);
+                let vf = if self.hw_accel == HwAccel::Vaapi {
+                    format!("{up_vf},format=nv12,hwupload")
+                } else {
+                    up_vf.clone()
+                };
+                args.extend(["-vf".to_string(), vf]);
                 self.push_upscale_video_encode_args(&mut args);
             } else if transcode_legacy_video {
+                let mut vf_steps = Vec::new();
                 if !self.media.width.is_multiple_of(2) || !self.media.height.is_multiple_of(2) {
-                    args.extend([
-                        "-vf".to_string(),
-                        "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string(),
-                    ]);
+                    vf_steps.push("scale=trunc(iw/2)*2:trunc(ih/2)*2");
+                }
+                if self.hw_accel == HwAccel::Vaapi {
+                    vf_steps.push("format=nv12,hwupload");
+                }
+                if !vf_steps.is_empty() {
+                    args.extend(["-vf".to_string(), vf_steps.join(",")]);
                 }
                 Self::push_video_encode_args(&mut args, self.hw_accel, false);
             } else {
@@ -1791,6 +1942,7 @@ pub fn detect_os_and_arch() -> (&'static str, &'static str, String) {
         "other"
     };
 
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
     let mut arch_key: &'static str = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -3423,6 +3575,216 @@ mod tests {
         assert!(vf_zs.contains("cas=strength=0.55"), "Got: {vf_zs}");
         assert!(vf_zs.contains("gradfun="), "Got: {vf_zs}");
         assert!(args_zs.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+
+        // 4) Intel QSV VPP fallback must download hwframes as nv12 before yuv420p
+        sess.hw_accel = HwAccel::Qsv;
+        sess.gpu_caps.hw_accel = HwAccel::Qsv;
+        sess.gpu_caps.has_vpp_qsv = true;
+        sess.gpu_caps.has_hevc_qsv = true;
+        let args_qsv = sess.build_ffmpeg_args(0.0);
+        let vf_qsv = args_qsv.windows(2).find(|w| w[0] == "-vf").unwrap()[1].clone();
+        assert!(
+            vf_qsv.contains("vpp_qsv=") && vf_qsv.contains("hwdownload,format=nv12,format=yuv420p"),
+            "Got: {vf_qsv}"
+        );
+        assert!(args_qsv.windows(2).any(|w| w == ["-c:v", "hevc_qsv"]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_vaapi_args_for_copy_legacy_burnin_pgs_and_upscale() {
+        use crate::upscale::{GpuTier, TvUpscaleTarget};
+
+        let dir = std::env::temp_dir().join(format!("txcaster_vaapi_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1) Pure -c:v copy audio transcode does NOT initialize VAAPI hw device
+        let mut sess = sample_session(false);
+        sess.temp_dir = dir.clone();
+        sess.hw_accel = HwAccel::Vaapi;
+        sess.gpu_caps.hw_accel = HwAccel::Vaapi;
+        sess.gpu_caps.has_hevc_vaapi = true;
+        let args_copy = sess.build_ffmpeg_args(0.0);
+        assert!(args_copy.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(!args_copy.iter().any(|a| a == "-filter_hw_device"));
+
+        // 2) Text subtitle burn-in initializes VAAPI and appends format=nv12,hwupload + h264_vaapi
+        sess.burn_in = true;
+        let args_burn = sess.build_ffmpeg_args(30.0);
+        assert!(args_burn.windows(2).any(|w| w == ["-filter_hw_device", "va"]));
+        assert!(args_burn.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
+        let vf_burn = args_burn.windows(2).find(|w| w[0] == "-vf").unwrap()[1].clone();
+        assert!(vf_burn.ends_with(",format=nv12,hwupload"), "Got: {vf_burn}");
+
+        // 3) Bitmap PGS overlay ends with ,format=nv12,hwupload[v] + h264_vaapi
+        sess.burn_in = false;
+        sess.embedded_bitmap_sub = Some(0);
+        let args_pgs = sess.build_ffmpeg_args(0.0);
+        assert!(args_pgs.windows(2).any(|w| w == ["-filter_hw_device", "va"]));
+        assert!(args_pgs.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
+        let fc_pgs = args_pgs.windows(2).find(|w| w[0] == "-filter_complex").unwrap()[1].clone();
+        assert!(fc_pgs.contains(",format=nv12,hwupload[v]"), "Got: {fc_pgs}");
+
+        // 4) Vulkan libplacebo upscale + VAAPI uses internal libplacebo Vulkan + trailing VAAPI hwupload + hevc_vaapi
+        sess.embedded_bitmap_sub = None;
+        sess.subtitle = None;
+        sess.media.width = 1280;
+        sess.media.height = 720;
+        sess.gpu_caps.has_libplacebo = true;
+        sess.gpu_caps.vulkan_libplacebo_ok = true;
+        sess.gpu_caps.tier = GpuTier::Mid;
+        sess.tv_upscale = TvUpscaleSettings {
+            target: TvUpscaleTarget::AutoLowRes1080p,
+            quality: TvUpscaleQuality::CinemaNeural,
+            prefer_hevc: true,
+        };
+        let args_up = sess.build_ffmpeg_args(0.0);
+        assert!(args_up.windows(2).any(|w| w == ["-filter_hw_device", "va"]));
+        assert!(!args_up.iter().any(|a| a == "vulkan=vk:0"));
+        let vf_up = args_up.windows(2).find(|w| w[0] == "-vf").unwrap()[1].clone();
+        assert!(vf_up.contains("libplacebo=w=1920:h=1080"), "Got: {vf_up}");
+        assert!(vf_up.ends_with(",format=nv12,hwupload"), "Got: {vf_up}");
+        assert!(args_up.windows(2).any(|w| w == ["-c:v", "hevc_vaapi"]));
+
+        // 5) Legacy AVI/XviD transcode with VAAPI
+        sess.tv_upscale.target = TvUpscaleTarget::Off;
+        sess.media.path = PathBuf::from("old.avi");
+        sess.media.video_codec = "mpeg4".to_string();
+        sess.media.width = 640;
+        sess.media.height = 360;
+        let args_avi = sess.build_ffmpeg_args(0.0);
+        assert!(args_avi.windows(2).any(|w| w == ["-filter_hw_device", "va"]));
+        assert!(args_avi.windows(2).any(|w| w == ["-vf", "format=nv12,hwupload"]));
+        assert!(args_avi.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_live_linux_vaapi_and_qsv_vpp_ffmpeg() {
+        use crate::upscale::{GpuTier, TvUpscaleTarget};
+
+        let (Some(ff), _) = find_ffmpeg_binaries() else {
+            return;
+        };
+        if !test_vaapi_encoder(&ff, "h264_vaapi") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("txcaster_live_vaapi_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("in.mkv");
+        let gen_status = Command::new(&ff)
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=s=320x180:d=0.4:r=10",
+                "-c:v", "libx264",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(gen_status.success());
+
+        let mut sess = sample_session(false);
+        sess.media.path = src;
+        sess.media.video_codec = "mpeg4".into();
+        sess.media.audio_codec = "unknown".into();
+        sess.media.audio_tracks.clear();
+        sess.media.width = 320;
+        sess.media.height = 180;
+        sess.subtitle = None;
+        sess.hw_accel = HwAccel::Vaapi;
+        sess.gpu_caps.hw_accel = HwAccel::Vaapi;
+        sess.gpu_caps.has_hevc_vaapi = test_vaapi_encoder(&ff, "hevc_vaapi");
+        sess.gpu_caps.tier = GpuTier::Mid;
+        sess.ffmpeg_bin = Some(ff.clone());
+        sess.temp_dir = dir.clone();
+
+        // Test 1: VAAPI H.264 transcode via build_ffmpeg_args()
+        let mut args = sess.build_ffmpeg_args(0.0);
+        assert_eq!(args.pop().as_deref(), Some("pipe:1"));
+        let out_h264 = dir.join("out_vaapi_h264.mkv");
+        args.push(out_h264.to_string_lossy().into_owned());
+        let res = Command::new(&ff).args(&args).current_dir(&dir).output().unwrap();
+        assert!(
+            res.status.success(),
+            "Live VAAPI H.264 failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert!(fs::metadata(&out_h264).map(|m| m.len() > 100).unwrap_or(false));
+
+        // Test 2: VAAPI + Vulkan libplacebo AI upscale via build_ffmpeg_args()
+        let probed = crate::upscale::probe_gpu_capabilities(Some(&ff), String::new(), String::new(), String::new(), false);
+        if probed.vulkan_libplacebo_ok {
+            sess.media.video_codec = "h264".into();
+            sess.gpu_caps.has_libplacebo = true;
+            sess.gpu_caps.vulkan_libplacebo_ok = true;
+            sess.tv_upscale = TvUpscaleSettings {
+                target: TvUpscaleTarget::AutoLowRes1080p,
+                quality: TvUpscaleQuality::CinemaNeural,
+                prefer_hevc: sess.gpu_caps.has_hevc_vaapi,
+            };
+            let mut up_args = sess.build_ffmpeg_args(0.0);
+            assert_eq!(up_args.pop().as_deref(), Some("pipe:1"));
+            let out_up = dir.join("out_vaapi_up.mkv");
+            up_args.push(out_up.to_string_lossy().into_owned());
+            let res2 = Command::new(&ff).args(&up_args).current_dir(&dir).output().unwrap();
+            assert!(
+                res2.status.success(),
+                "Live VAAPI + libplacebo upscale failed: {}",
+                String::from_utf8_lossy(&res2.stderr)
+            );
+            assert!(fs::metadata(&out_up).map(|m| m.len() > 100).unwrap_or(false));
+        }
+
+        // Test 3: QSV VPP hwdownload fix via build_ffmpeg_args() (if QSV available)
+        if probed.hw_accel == HwAccel::Qsv && probed.has_vpp_qsv {
+            sess.hw_accel = HwAccel::Qsv;
+            sess.gpu_caps = probed.clone();
+            sess.gpu_caps.vulkan_libplacebo_ok = false;
+            sess.tv_upscale = TvUpscaleSettings {
+                target: TvUpscaleTarget::AutoLowRes1080p,
+                quality: TvUpscaleQuality::CinemaNeural,
+                prefer_hevc: probed.has_hevc_qsv,
+            };
+            let mut qsv_args = sess.build_ffmpeg_args(0.0);
+            assert_eq!(qsv_args.pop().as_deref(), Some("pipe:1"));
+            let out_qsv = dir.join("out_qsv_vpp.mkv");
+            qsv_args.push(out_qsv.to_string_lossy().into_owned());
+            let res3 = Command::new(&ff).args(&qsv_args).current_dir(&dir).output().unwrap();
+            assert!(
+                res3.status.success(),
+                "Live QSV VPP upscale failed: {}",
+                String::from_utf8_lossy(&res3.stderr)
+            );
+            assert!(fs::metadata(&out_qsv).map(|m| m.len() > 100).unwrap_or(false));
+        }
+
+        // Test 4: QSV + Vulkan libplacebo AI upscale with -hwaccel auto (primary Intel Linux path!)
+        if probed.hw_accel == HwAccel::Qsv && probed.vulkan_libplacebo_ok {
+            sess.hw_accel = HwAccel::Qsv;
+            sess.gpu_caps = probed.clone();
+            sess.tv_upscale = TvUpscaleSettings {
+                target: TvUpscaleTarget::AutoLowRes1080p,
+                quality: TvUpscaleQuality::CinemaNeural,
+                prefer_hevc: probed.has_hevc_qsv,
+            };
+            let mut qsv_vk_args = sess.build_ffmpeg_args(0.0);
+            assert_eq!(qsv_vk_args.pop().as_deref(), Some("pipe:1"));
+            let out_qsv_vk = dir.join("out_qsv_vk.mkv");
+            qsv_vk_args.push(out_qsv_vk.to_string_lossy().into_owned());
+            let res4 = Command::new(&ff).args(&qsv_vk_args).current_dir(&dir).output().unwrap();
+            assert!(
+                res4.status.success(),
+                "Live QSV + Vulkan libplacebo upscale failed: {}",
+                String::from_utf8_lossy(&res4.stderr)
+            );
+            assert!(fs::metadata(&out_qsv_vk).map(|m| m.len() > 100).unwrap_or(false));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

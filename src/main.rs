@@ -101,6 +101,8 @@ fn main() -> eframe::Result<()> {
     // On Linux X11, enforce VBlank synchronization at the Mesa / NVIDIA OpenGL driver level
     // BEFORE eframe creates the GL context so fullscreen local playback is tear-free even
     // when a compositor unredirects fullscreen windows. (Wayland is tear-free by protocol.)
+    // Also force `LC_NUMERIC=C` before winit / GTK3 call `setlocale(LC_ALL, "")`, because
+    // `libmpv`'s `mpv_create()` refuses to initialize under comma-decimal locales (e.g. `cs_CZ`).
     #[cfg(target_os = "linux")]
     {
         if std::env::var_os("__GL_SYNC_TO_VBLANK").is_none() {
@@ -110,6 +112,7 @@ fn main() -> eframe::Result<()> {
         if std::env::var_os("vblank_mode").is_none() {
             unsafe { std::env::set_var("vblank_mode", "3") };
         }
+        unsafe { std::env::set_var("LC_NUMERIC", "C") };
     }
 
     let options = eframe::NativeOptions {

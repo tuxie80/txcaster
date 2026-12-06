@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ffmpeg::{HwAccel, apply_no_window, detect_hw_accel};
+use crate::ffmpeg::{HwAccel, apply_no_window, detect_hw_accel, test_vaapi_encoder};
 use crate::rtx_vsr::{HardwareVsrMode, probe_hardware_vsr};
 
 // =============================================================================
@@ -128,6 +128,7 @@ pub struct GpuCapabilities {
     pub has_hevc_nvenc: bool,
     pub has_hevc_qsv: bool,
     pub has_hevc_amf: bool,
+    pub has_hevc_vaapi: bool,
     pub has_hevc_videotoolbox: bool,
     pub hw_vsr_mode: HardwareVsrMode,
     pub hw_vsr_out_pix_fmt: &'static str,
@@ -156,6 +157,7 @@ impl Default for GpuCapabilities {
             has_hevc_nvenc: false,
             has_hevc_qsv: false,
             has_hevc_amf: false,
+            has_hevc_vaapi: false,
             has_hevc_videotoolbox: false,
             hw_vsr_mode: HardwareVsrMode::None,
             hw_vsr_out_pix_fmt: "nv12",
@@ -207,8 +209,7 @@ impl GpuCapabilities {
             .replace("(R)", "")
             .replace("(TM)", "")
             .replace("NVIDIA GeForce ", "")
-            .replace("AMD Radeon ", "Radeon ")
-            .replace("Intel ", "Intel ");
+            .replace("AMD Radeon ", "Radeon ");
         let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
         if compact.chars().count() > 28 {
             let prefix: String = compact.chars().take(27).collect();
@@ -223,6 +224,7 @@ impl GpuCapabilities {
             HwAccel::NvencCuda if self.has_hevc_nvenc => Some("hevc_nvenc"),
             HwAccel::Qsv if self.has_hevc_qsv => Some("hevc_qsv"),
             HwAccel::Amf if self.has_hevc_amf => Some("hevc_amf"),
+            HwAccel::Vaapi if self.has_hevc_vaapi => Some("hevc_vaapi"),
             HwAccel::VideoToolbox if self.has_hevc_videotoolbox => Some("hevc_videotoolbox"),
             _ => None,
         }
@@ -516,6 +518,9 @@ pub fn probe_gpu_capabilities(
                 caps.vendor = GpuVendor::Intel;
                 caps.tier = GpuTier::Mid;
             }
+            HwAccel::Vaapi => {
+                caps.tier = GpuTier::Mid;
+            }
             HwAccel::VideoToolbox => {
                 caps.vendor = GpuVendor::Apple;
                 caps.tier = GpuTier::High;
@@ -529,6 +534,7 @@ pub fn probe_gpu_capabilities(
         HwAccel::NvencCuda => caps.has_hevc_nvenc = test_ffmpeg_encoder(ff, "hevc_nvenc"),
         HwAccel::Qsv => caps.has_hevc_qsv = test_ffmpeg_encoder(ff, "hevc_qsv"),
         HwAccel::Amf => caps.has_hevc_amf = test_ffmpeg_encoder(ff, "hevc_amf"),
+        HwAccel::Vaapi => caps.has_hevc_vaapi = test_vaapi_encoder(ff, "hevc_vaapi"),
         HwAccel::VideoToolbox => caps.has_hevc_videotoolbox = test_ffmpeg_encoder(ff, "hevc_videotoolbox"),
         HwAccel::Cpu => {}
     }
@@ -1089,9 +1095,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("txcaster_shader_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
-        let mut caps_compute = GpuCapabilities::default();
-        caps_compute.gl_supports_compute = true;
-        caps_compute.tier = GpuTier::Ultra;
+        let caps_compute = GpuCapabilities {
+            gl_supports_compute: true,
+            tier: GpuTier::Ultra,
+            ..Default::default()
+        };
 
         let cfg = LocalUpscaleSettings::for_preset(UpscalePreset::OldRipRescue);
         let list = stage_mpv_shaders(&dir, &cfg, &caps_compute);
@@ -1101,8 +1109,10 @@ mod tests {
         assert!(list[2].ends_with("adaptive_sharpen_90.glsl"));
 
         // On OpenGL < 4.3 (no compute), OldRipRescue must safely fall back to FSRCNNX 16
-        let mut caps_no_compute = GpuCapabilities::default();
-        caps_no_compute.gl_supports_compute = false;
+        let caps_no_compute = GpuCapabilities {
+            gl_supports_compute: false,
+            ..Default::default()
+        };
         let list_fb = stage_mpv_shaders(&dir, &cfg, &caps_no_compute);
         assert_eq!(list_fb.len(), 3);
         assert!(list_fb[0].ends_with("FSRCNNX_x2_16-0-4-1.glsl"));

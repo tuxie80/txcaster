@@ -995,8 +995,30 @@ pub struct LocalMpvPlayer {
     pub snapshot: LocalPlaybackSnapshot,
 }
 
+/// `libmpv` on Unix strictly requires `LC_NUMERIC` to be `"C"` before `mpv_create()` — otherwise
+/// it prints `Non-C locale detected` and returns `NULL` on systems with comma-decimal locales
+/// (e.g. `cs_CZ.UTF-8`, `de_DE.UTF-8`) after winit/GTK3 calls `setlocale(LC_ALL, "")`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ensure_c_numeric_locale() {
+    #[cfg(target_os = "linux")]
+    const LC_NUMERIC: c_int = 1;
+    #[cfg(target_os = "macos")]
+    const LC_NUMERIC: c_int = 4;
+
+    unsafe extern "C" {
+        fn setlocale(category: c_int, locale: *const c_char) -> *const c_char;
+    }
+    unsafe {
+        setlocale(LC_NUMERIC, c"C".as_ptr());
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ensure_c_numeric_locale() {}
+
 impl LocalMpvPlayer {
     pub fn new(lib_path: PathBuf, egui_ctx: egui::Context) -> Result<Self, String> {
+        ensure_c_numeric_locale();
         let api = MpvApi::load(&lib_path)?;
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
@@ -1323,6 +1345,7 @@ impl LocalMpvPlayer {
     ///
     /// When `ab_bypass` is true (user holding/toggling `U` for A/B comparison), all enhancement
     /// shaders are temporarily bypassed to raw bilinear scaling so the improvement can be verified live.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_upscale_settings(
         &mut self,
         cfg: &LocalUpscaleSettings,
@@ -1815,7 +1838,48 @@ pub fn set_prevent_display_sleep(prevent: bool) {
     }
 }
 
-#[cfg(not(windows))]
+/// Prevents display sleep / screensaver on Linux (X11 & Wayland) while local video is actively
+/// playing by holding a `systemd-inhibit --what=idle` lock tied to a piped `cat` child process.
+/// When `prevent` becomes `false` (or if TxCaster exits), closing stdin terminates `cat` and
+/// releases the inhibitor immediately with zero orphan processes.
+#[cfg(target_os = "linux")]
+pub fn set_prevent_display_sleep(prevent: bool) {
+    use std::process::{Child, Command, Stdio};
+    use std::sync::OnceLock;
+
+    static INHIBIT_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+    let lock = INHIBIT_CHILD.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = lock.lock() else {
+        return;
+    };
+
+    if prevent {
+        if let Some(child) = guard.as_mut()
+            && child.try_wait().ok().flatten().is_none()
+        {
+            return;
+        }
+        *guard = Command::new("systemd-inhibit")
+            .args([
+                "--what=idle",
+                "--who=TxCaster",
+                "--why=Playing local video",
+                "--mode=block",
+                "cat",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+    } else if let Some(mut child) = guard.take() {
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn set_prevent_display_sleep(_prevent: bool) {}
 
 #[cfg(test)]
@@ -1826,6 +1890,37 @@ mod tests {
     fn test_mpv_platform_hints() {
         assert!(!mpv_install_hint_for_os().is_empty());
         assert_eq!(can_auto_download_mpv(), cfg!(windows));
+    }
+
+    #[test]
+    fn test_display_sleep_toggle_safe() {
+        set_prevent_display_sleep(true);
+        set_prevent_display_sleep(true);
+        set_prevent_display_sleep(false);
+        set_prevent_display_sleep(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_live_mpv_create_survives_non_c_locale() {
+        let Some(lib_path) = find_mpv_library() else {
+            return;
+        };
+        // Simulate winit/GTK3 initializing the process locale from LC_NUMERIC=cs_CZ.UTF-8
+        const LC_ALL: c_int = 6;
+        unsafe extern "C" {
+            fn setlocale(category: c_int, locale: *const c_char) -> *const c_char;
+        }
+        unsafe {
+            setlocale(LC_ALL, c"".as_ptr());
+        }
+        ensure_c_numeric_locale();
+        let api = MpvApi::load(&lib_path).expect("failed to load libmpv");
+        let handle = unsafe { (api.create)() };
+        assert!(!handle.is_null(), "mpv_create() returned null after ensure_c_numeric_locale()");
+        let rc = unsafe { (api.initialize)(handle) };
+        unsafe { (api.terminate_destroy)(handle) };
+        assert!(rc >= 0, "mpv_initialize() failed: rc={rc}");
     }
 
     #[test]

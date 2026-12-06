@@ -6904,6 +6904,7 @@ impl eframe::App for TxCasterApp {
                     self.draw_stream_telemetry(ui);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         let is_playing = self.playback_state == "PLAYING";
                         let is_err = self.playback_state == "ERROR" || self.playback_state == "TV_OFFLINE";
                         let (fg, bg, bd) = if is_playing {
@@ -6913,7 +6914,18 @@ impl eframe::App for TxCasterApp {
                         } else {
                             (p.text_secondary, p.surface, p.border)
                         };
-                        Self::pill(ui, s.playback_state_label(&self.playback_state), fg, bg, bd);
+                        let status_badge = egui::Button::new(
+                            RichText::new(s.playback_state_label(&self.playback_state))
+                                .size(11.0)
+                                .strong()
+                                .color(fg),
+                        )
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, bd))
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(vec2(0.0, 26.0))
+                        .sense(Sense::hover());
+                        ui.add(status_badge);
 
                         if self.current_media.is_some() {
                             ui.add_space(6.0);
@@ -7871,14 +7883,12 @@ impl eframe::App for TxCasterApp {
                             if cfg!(windows)
                                 && engine_controls_enabled
                                 && self.gpu_caps.can_upgrade_ffmpeg_for_vulkan_ai()
-                            {
-                                if ui
+                                && ui
                                     .small_button(RichText::new(s.tv_upscale_upgrade_ffmpeg).color(p.accent))
                                     .on_hover_text("Downloads FFmpeg Full (with libplacebo + Vulkan) to unlock real-time FSRCNNX / ArtCNN neural shaders for Smart TV casting.")
                                     .clicked()
-                                {
-                                    self.open_ffmpeg_upgrade_modal();
-                                }
+                            {
+                                self.open_ffmpeg_upgrade_modal();
                             }
                         } else if is_native_4k_loaded {
                             Self::pill(
