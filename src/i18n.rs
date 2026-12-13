@@ -28,18 +28,41 @@ impl Lang {
     }
 
     pub fn detect_system() -> Self {
+        // Respect POSIX precedence: the FIRST non-empty variable among LC_ALL > LC_MESSAGES > LANG wins.
         for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(val) = std::env::var(var) {
-                let lower = val.to_lowercase();
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
                 if lower.starts_with("cs") || lower.starts_with("sk") {
                     return Lang::Cs;
                 }
                 if lower.starts_with("de") {
                     return Lang::De;
                 }
+                return Lang::En;
             }
         }
+        #[cfg(windows)]
+        if let Some(win_lang) = detect_windows_ui_lang() {
+            return win_lang;
+        }
         Lang::En
+    }
+}
+
+#[cfg(windows)]
+fn detect_windows_ui_lang() -> Option<Lang> {
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    let primary = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
+    match primary {
+        0x05 | 0x1B => Some(Lang::Cs), // Czech / Slovak
+        0x07 => Some(Lang::De),        // German
+        _ => None,
     }
 }
 
@@ -374,7 +397,7 @@ static EN: Strings = Strings {
     ff_modal_cancel: "Cancel",
     ff_modal_failed: "FFmpeg Download Failed",
     ff_modal_ok: "OK",
-    log_select_tv_first: "Select a TV first (click Scan TVs or enter IP).",
+    log_select_tv_first: "Select a TV first (click Scan & Add or enter IP).",
     log_select_video_first: "Select or drop a video file first.",
     log_searching: "Searching for DLNA / Smart TVs on local network...",
     log_none_found: "No DLNA TV found. Tip: check Private network profile or enter TV IP manually.",
@@ -537,7 +560,7 @@ static CS: Strings = Strings {
     sec_media: "2 · Video a titulky (externí i z MKV)",
     sec_stream: "3 · Stream a FFmpeg engine",
     searching_tvs: "Hledám TV v síti (SSDP + LAN sken)...",
-    no_tv_found: "Žádná DLNA TV — klikněte Hledat a přidat nebo zadejte IP níže",
+    no_tv_found: "Žádná DLNA TV — klikněte Hledat + přidat nebo zadejte IP níže",
     scan_tvs: "Hledat + přidat",
     refresh_all_tvs: "Obnovit vše",
     clear_all_tvs: "Smazat vše",
@@ -601,7 +624,7 @@ static CS: Strings = Strings {
     ff_modal_cancel: "Zrušit",
     ff_modal_failed: "Stažení FFmpeg selhalo",
     ff_modal_ok: "OK",
-    log_select_tv_first: "Nejprve vyberte TV (klikněte na Hledat TV nebo zadejte IP).",
+    log_select_tv_first: "Nejprve vyberte TV (klikněte na Hledat + přidat nebo zadejte IP).",
     log_select_video_first: "Nejprve vyberte nebo přetáhněte video soubor.",
     log_searching: "Hledám DLNA / Smart TV v lokální síti...",
     log_none_found: "Žádná DLNA TV nenalezena. Tip: zkontrolujte Privátní síť nebo zadejte IP ručně.",
@@ -663,7 +686,7 @@ static CS: Strings = Strings {
     local_audio_delay: "Zpoždění zvuku:",
     local_sub_delay: "Zpoždění titulků:",
     local_speed_label: "Rychlost:",
-    local_shortcuts_hint: "Space Přehrát · F Celá obr. · ←/→ ±10s · ↑/↓ Hlasitost · M Ztlumit · T Navrchu · N Noc · S Snímek",
+    local_shortcuts_hint: "Space Přehrát/Pauza · F Celá obr. · ←/→ ±10s · ↑/↓ Hlasitost · M Ztlumit · T Navrchu · N Noc · S Snímek",
     mpv_ready: "libmpv připraven",
     mpv_missing_btn: "Stáhnout lokální engine (libmpv)",
     mpv_modal_title: "Lokální kino engine (libmpv)",
@@ -751,11 +774,11 @@ static CS: Strings = Strings {
     tv_upscale_quality_label: "Engine:",
     tv_upscale_hevc_label: "HEVC (H.265) 4K",
     tv_upscale_upgrade_ffmpeg: "Upgradovat FFmpeg pro Vulkan AI",
-    upscale_crispness_label: "Ostrost (Adaptive):",
+    upscale_crispness_label: "Ostrost (adaptivní):",
     upscale_prompt_lowres: "Detekováno nízké rozlišení — vylepšit GPU AI upscalingem?",
     upscale_prompt_yes_4k: "★ Ano · Upscale do 4K",
     upscale_prompt_yes_1080: "Ano · 1080p",
-    upscale_prompt_crisp_dvd: "Ostré 90s / DVD",
+    upscale_prompt_crisp_dvd: "Ostré 90. léta / DVD",
     upscale_prompt_no: "Ne · Ponechat originál",
 };
 
@@ -764,7 +787,7 @@ static DE: Strings = Strings {
     sec_media: "2 · Video & Untertitel (Extern & MKV)",
     sec_stream: "3 · Stream & FFmpeg-Engine",
     searching_tvs: "Suche im lokalen Netzwerk (SSDP + LAN)...",
-    no_tv_found: "Kein DLNA-TV — Suchen & Hinzuf. klicken oder IP eingeben",
+    no_tv_found: "Kein DLNA-TV — Suchen + klicken oder IP eingeben",
     scan_tvs: "Suchen +",
     refresh_all_tvs: "Alle neu suchen",
     clear_all_tvs: "Alle löschen",
@@ -828,7 +851,7 @@ static DE: Strings = Strings {
     ff_modal_cancel: "Abbrechen",
     ff_modal_failed: "FFmpeg-Download fehlgeschlagen",
     ff_modal_ok: "OK",
-    log_select_tv_first: "Bitte zuerst ein TV auswählen (TVs suchen oder IP eingeben).",
+    log_select_tv_first: "Bitte zuerst ein TV auswählen (Suchen + klicken oder IP eingeben).",
     log_select_video_first: "Bitte zuerst eine Videodatei auswählen oder ablegen.",
     log_searching: "Suche nach DLNA / Smart-TVs im lokalen Netzwerk...",
     log_none_found: "Kein DLNA-TV gefunden. Tipp: Privates Netzwerk prüfen oder IP manuell eingeben.",
@@ -894,7 +917,7 @@ static DE: Strings = Strings {
     mpv_ready: "libmpv bereit",
     mpv_missing_btn: "Lokale Engine installieren (libmpv)",
     mpv_modal_title: "Lokale Kino-Engine (libmpv)",
-    mpv_modal_ask: "Portables libmpv-2.dll jetzt herunterladen (~30 MB)?\nWird direkt neben txcaster.exe gespeichert — ohne Installer, ohne Registry.\nErmöglicht 4K-HDR-GPU-Wiedergabe, VSync ohne Tearing und native MKV/ASS/PGS-Untertitel.",
+    mpv_modal_ask: "Portable libmpv-2.dll jetzt herunterladen (~30 MB)?\nWird direkt neben txcaster.exe gespeichert — ohne Installer, ohne Registry.\nErmöglicht 4K-HDR-GPU-Wiedergabe, VSync ohne Tearing und native MKV/ASS/PGS-Untertitel.",
     mpv_modal_downloading: "Lade lokale Engine (libmpv)...",
     mpv_modal_failed: "libmpv-Download fehlgeschlagen",
     mpv_modal_manual: "Installieren Sie libmpv über Ihren Paketmanager und klicken Sie Neu prüfen:",
@@ -978,10 +1001,10 @@ static DE: Strings = Strings {
     tv_upscale_quality_label: "Engine:",
     tv_upscale_hevc_label: "HEVC (H.265) 4K",
     tv_upscale_upgrade_ffmpeg: "FFmpeg für Vulkan-KI upgraden",
-    upscale_crispness_label: "Schärfe (Adaptive):",
+    upscale_crispness_label: "Schärfe (Adaptiv):",
     upscale_prompt_lowres: "Niedrige Auflösung erkannt — mit GPU-KI hochskalieren?",
     upscale_prompt_yes_4k: "★ Ja · Auf 4K skalieren",
     upscale_prompt_yes_1080: "Ja · 1080p",
-    upscale_prompt_crisp_dvd: "Scharf 90s / DVD",
+    upscale_prompt_crisp_dvd: "Scharf 90er / DVD",
     upscale_prompt_no: "Nein · Original",
 };

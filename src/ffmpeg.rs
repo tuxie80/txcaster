@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
-use url::Url;
 use uuid::Uuid;
 
 use crate::APP_VERSION;
@@ -155,7 +154,10 @@ impl SubtitleStyle {
         let cleaned: String = self
             .font_name
             .chars()
-            .filter(|c| !matches!(c, '\'' | ',' | ':' | '\\' | ';' | '[' | ']' | '=' | '\r' | '\n'))
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(c, '\'' | ',' | ':' | '\\' | ';' | '[' | ']' | '=')
+            })
             .collect();
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
@@ -205,43 +207,96 @@ impl SubtitleStyle {
         format!("{short_name} {}pt", self.font_size.clamp(12, 48))
     }
 
-    /// If a custom `.ttf`/`.otf` file is configured and readable, copies it into `temp_dir/fonts/`
-    /// so FFmpeg (`current_dir = temp_dir`) can load it via `fontsdir=fonts` without path-escaping issues.
-    pub fn stage_custom_font(&self, temp_dir: &Path) -> bool {
-        let Some(src) = &self.custom_font_path else {
-            return false;
-        };
+    /// If a custom `.ttf`/`.otf` file is configured and readable, stages it into a content-hashed
+    /// subdirectory under `temp_dir/fonts/` without deleting in-use font directories (preventing
+    /// Windows file-lock races during rapid stream restarts), returning the relative `fonts/...` dir.
+    pub fn stage_custom_font_dir(&self, temp_dir: &Path) -> Option<String> {
+        let src = self.custom_font_path.as_ref()?;
         if !src.is_file() {
-            return false;
+            return None;
         }
-        let fonts_dir = temp_dir.join("fonts");
-        let _ = fs::remove_dir_all(&fonts_dir);
-        if fs::create_dir_all(&fonts_dir).is_err() {
-            return false;
-        }
+        let meta = fs::metadata(src).ok()?;
         let ext = src
             .extension()
             .and_then(|e| e.to_str())
             .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
-            .unwrap_or("ttf");
+            .unwrap_or("ttf")
+            .to_ascii_lowercase();
+        // Deterministic lightweight hash of path + size so unchanged fonts reuse the exact dir
+        // and changing fonts stages into a fresh sibling dir without removing locked files.
+        let mut h: u64 = 0xcbf29ce484222325 ^ meta.len();
+        for b in src.to_string_lossy().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let sub_dir_name = format!("f_{h:016x}");
+        let rel_dir = format!("fonts/{sub_dir_name}");
+        let fonts_dir = temp_dir.join("fonts").join(&sub_dir_name);
+        if fs::create_dir_all(&fonts_dir).is_err() {
+            return None;
+        }
         let dst = fonts_dir.join(format!("custom_font.{ext}"));
-        fs::copy(src, dst).is_ok()
+        if let Ok(dst_meta) = fs::metadata(&dst)
+            && dst_meta.is_file()
+            && dst_meta.len() == meta.len()
+        {
+            return Some(rel_dir);
+        }
+        let tmp = fonts_dir.join(format!(".font_{}.tmp", &Uuid::new_v4().simple().to_string()[..8]));
+        if fs::copy(src, &tmp).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+        if fs::rename(&tmp, &dst).is_err() {
+            let _ = fs::remove_file(&tmp);
+            if !dst.is_file() {
+                return None;
+            }
+        }
+        Some(rel_dir)
     }
+
+    #[allow(dead_code)]
+    pub fn stage_custom_font(&self, temp_dir: &Path) -> bool {
+        self.stage_custom_font_dir(temp_dir).is_some()
+    }
+}
+
+/// Escapes a value for FFmpeg filtergraph option syntax (`\`, `:`, `'`, `,`, `[`, `]`, `;`).
+fn escape_ffmpeg_filter_value(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 8);
+    for ch in val.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '\\' | ':' | '\'' | ',' | '[' | ']' | ';') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Reads the OpenType / TrueType `name` table (NameID 1: Font Family) from a `.ttf`/`.otf`/`.ttc` file.
 pub fn read_ttf_family_name(path: &Path) -> Option<String> {
+    const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > MAX_FONT_FILE_BYTES {
+        return None;
+    }
     let data = fs::read(path).ok()?;
     parse_sfnt_family_name(&data)
 }
 
 fn parse_sfnt_family_name(data: &[u8]) -> Option<String> {
     let read_u16 = |off: usize| -> Option<u16> {
-        let b = data.get(off..off + 2)?;
+        let end = off.checked_add(2)?;
+        let b = data.get(off..end)?;
         Some(u16::from_be_bytes([b[0], b[1]]))
     };
     let read_u32 = |off: usize| -> Option<u32> {
-        let b = data.get(off..off + 4)?;
+        let end = off.checked_add(4)?;
+        let b = data.get(off..end)?;
         Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     };
 
@@ -252,34 +307,54 @@ fn parse_sfnt_family_name(data: &[u8]) -> Option<String> {
         0usize
     };
 
-    let num_tables = read_u16(font_off + 4)? as usize;
+    let num_tables = read_u16(font_off.checked_add(4)?)? as usize;
     let mut name_table_off = None;
     for i in 0..num_tables {
-        let rec = font_off + 12 + i * 16;
-        if data.get(rec..rec + 4)? == b"name" {
-            name_table_off = Some(read_u32(rec + 8)? as usize);
+        let rec = font_off.checked_add(12)?.checked_add(i.checked_mul(16)?)?;
+        let rec_end = rec.checked_add(4)?;
+        if data.get(rec..rec_end)? == b"name" {
+            name_table_off = Some(read_u32(rec.checked_add(8)?)? as usize);
             break;
         }
     }
     let name_off = name_table_off?;
-    let count = read_u16(name_off + 2)? as usize;
-    let storage_off = name_off + read_u16(name_off + 4)? as usize;
+    let count = read_u16(name_off.checked_add(2)?)? as usize;
+    let storage_off = name_off.checked_add(read_u16(name_off.checked_add(4)?)? as usize)?;
 
-    let mut fallback: Option<String> = None;
+    let mut unicode_fallback: Option<String> = None;
+    let mut mac_fallback: Option<String> = None;
     for i in 0..count {
-        let rec = name_off + 6 + i * 12;
-        let platform_id = read_u16(rec)?;
-        let encoding_id = read_u16(rec + 2)?;
-        let name_id = read_u16(rec + 6)?;
-        let length = read_u16(rec + 8)? as usize;
-        let str_off = storage_off + read_u16(rec + 10)? as usize;
+        let Some(rec) = name_off
+            .checked_add(6)
+            .and_then(|b| b.checked_add(i.checked_mul(12)?))
+        else {
+            break;
+        };
+        let (Some(platform_id), Some(encoding_id), Some(lang_id), Some(name_id), Some(length), Some(rel_off)) = (
+            read_u16(rec),
+            rec.checked_add(2).and_then(read_u16),
+            rec.checked_add(4).and_then(read_u16),
+            rec.checked_add(6).and_then(read_u16),
+            rec.checked_add(8).and_then(read_u16).map(|v| v as usize),
+            rec.checked_add(10).and_then(read_u16).map(|v| v as usize),
+        ) else {
+            break;
+        };
 
         if name_id != 1 || length == 0 {
             continue;
         }
-        let raw = data.get(str_off..str_off + length)?;
+        let Some(str_off) = storage_off.checked_add(rel_off) else {
+            continue;
+        };
+        let Some(str_end) = str_off.checked_add(length) else {
+            continue;
+        };
+        let Some(raw) = data.get(str_off..str_end) else {
+            continue;
+        };
 
-        // Prefer Windows Unicode BMP (platform 3, encoding 1) or Unicode (platform 0)
+        // Prefer Windows Unicode BMP en-US (platform 3, lang 0x0409), then any Windows/Unicode BMP
         if (platform_id == 3 && (encoding_id == 1 || encoding_id == 10)) || platform_id == 0 {
             let units: Vec<u16> = raw
                 .as_chunks::<2>()
@@ -289,18 +364,23 @@ fn parse_sfnt_family_name(data: &[u8]) -> Option<String> {
                 .collect();
             let decoded = String::from_utf16_lossy(&units).trim().to_string();
             if !decoded.is_empty() {
-                return Some(decoded);
+                if platform_id == 3 && lang_id == 0x0409 {
+                    return Some(decoded);
+                }
+                if unicode_fallback.is_none() {
+                    unicode_fallback = Some(decoded);
+                }
             }
-        } else if platform_id == 1 && encoding_id == 0 && fallback.is_none() {
+        } else if platform_id == 1 && encoding_id == 0 && mac_fallback.is_none() {
             let decoded: String = raw.iter().map(|&b| b as char).collect();
             let trimmed = decoded.trim().to_string();
             if !trimmed.is_empty() {
-                fallback = Some(trimmed);
+                mac_fallback = Some(trimmed);
             }
         }
     }
 
-    fallback
+    unicode_fallback.or(mac_fallback)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -526,8 +606,34 @@ impl HwAccel {
     }
 }
 
-/// Returns the first available Linux DRM render node (`/dev/dri/renderD128`, etc.) for VAAPI.
-pub fn find_vaapi_device() -> String {
+/// Runs a short probe command with a hard watchdog timeout so a hung GPU driver or stalled NAS
+/// mount can never block background capability probing indefinitely.
+pub fn run_cmd_status_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn list_vaapi_devices() -> Vec<String> {
     if let Ok(entries) = fs::read_dir("/dev/dri") {
         let mut nodes: Vec<String> = entries
             .flatten()
@@ -537,17 +643,33 @@ pub fn find_vaapi_device() -> String {
             })
             .collect();
         nodes.sort();
-        if let Some(first) = nodes.into_iter().next() {
-            return first;
+        if !nodes.is_empty() {
+            return nodes;
         }
     }
-    "/dev/dri/renderD128".to_string()
+    vec!["/dev/dri/renderD128".to_string()]
 }
 
-/// Probes whether a Linux VAAPI encoder (`h264_vaapi` / `hevc_vaapi`) can initialize on the DRM render node.
-pub fn test_vaapi_encoder(ffmpeg_bin: &Path, encoder: &str) -> bool {
-    let dev = find_vaapi_device();
-    if !Path::new(&dev).exists() {
+static WORKING_VAAPI_DEVICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Returns the best working Linux DRM render node (`/dev/dri/renderD128`, `renderD129`, etc.) for VAAPI.
+pub fn find_vaapi_device() -> String {
+    if let Some(dev) = WORKING_VAAPI_DEVICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        && Path::new(&dev).exists()
+    {
+        return dev;
+    }
+    list_vaapi_devices()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "/dev/dri/renderD128".to_string())
+}
+
+fn test_vaapi_encoder_on_device(ffmpeg_bin: &Path, encoder: &str, dev: &str) -> bool {
+    if !Path::new(dev).exists() {
         return false;
     }
     let mut cmd = Command::new(ffmpeg_bin);
@@ -574,23 +696,38 @@ pub fn test_vaapi_encoder(ffmpeg_bin: &Path, encoder: &str) -> bool {
     .stdout(Stdio::null())
     .stderr(Stdio::null());
     apply_no_window(&mut cmd);
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    run_cmd_status_with_timeout(&mut cmd, Duration::from_secs(6))
+}
+
+/// Probes whether a Linux VAAPI encoder (`h264_vaapi` / `hevc_vaapi`) can initialize on ANY
+/// available `/dev/dri/renderD*` node (handles dual-GPU machines where `renderD128` is NVIDIA
+/// and `renderD129` is Intel/AMD), caching the working device path for streaming.
+pub fn test_vaapi_encoder(ffmpeg_bin: &Path, encoder: &str) -> bool {
+    for dev in list_vaapi_devices() {
+        if test_vaapi_encoder_on_device(ffmpeg_bin, encoder, &dev) {
+            *WORKING_VAAPI_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(dev);
+            return true;
+        }
+    }
+    false
 }
 
 /// Probes available GPU H.264 hardware encoders in ~150 ms so 4K Burn-in and PGS overlay
 /// run at 8–11× real-time instead of stalling on CPU software encoding.
 pub fn detect_hw_accel(ffmpeg_bin: &Path) -> HwAccel {
     #[cfg(target_os = "macos")]
-    let candidates: &[(&str, HwAccel)] = &[("h264_videotoolbox", HwAccel::VideoToolbox)];
+    let candidates: &[(&str, &[&str], HwAccel)] =
+        &[("h264_videotoolbox", &[], HwAccel::VideoToolbox)];
 
     #[cfg(not(target_os = "macos"))]
-    let candidates: &[(&str, HwAccel)] = &[
-        ("h264_nvenc", HwAccel::NvencCuda),
-        ("h264_qsv", HwAccel::Qsv),
-        ("h264_amf", HwAccel::Amf),
+    let candidates: &[(&str, &[&str], HwAccel)] = &[
+        // Verify `-preset p2` works so legacy FFmpeg/drivers lacking p1-p7 presets don't fail mid-stream
+        ("h264_nvenc", &["-preset", "p2"], HwAccel::NvencCuda),
+        ("h264_qsv", &[], HwAccel::Qsv),
+        ("h264_amf", &[], HwAccel::Amf),
     ];
 
-    for &(encoder, accel) in candidates {
+    for &(encoder, extra, accel) in candidates {
         let mut cmd = Command::new(ffmpeg_bin);
         cmd.args([
             "-hide_banner",
@@ -602,17 +739,14 @@ pub fn detect_hw_accel(ffmpeg_bin: &Path) -> HwAccel {
             "color=c=black:s=320x180:d=0.1",
             "-c:v",
             encoder,
-            "-f",
-            "null",
-            "-",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        ]);
+        cmd.args(extra);
+        cmd.args(["-f", "null", "-"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         apply_no_window(&mut cmd);
 
-        if let Ok(status) = cmd.status()
-            && status.success()
-        {
+        if run_cmd_status_with_timeout(&mut cmd, Duration::from_secs(6)) {
             return accel;
         }
     }
@@ -658,8 +792,57 @@ pub struct StreamSession {
 }
 
 impl StreamSession {
+    /// Returns the validated audio stream index that matches `media.audio_track()`, ensuring
+    /// codec inspection and `-map 0:a:{idx}?` never disagree when `selected_audio_index` is OOB.
+    fn effective_audio_index(&self) -> usize {
+        if self.selected_audio_index < self.media.audio_tracks.len() {
+            self.selected_audio_index
+        } else {
+            0
+        }
+    }
+
+    fn can_tonemap_hdr(&self) -> bool {
+        !self.gpu_caps.probed || self.gpu_caps.has_zscale
+    }
+
+    fn deband_filter(&self, gradfun_strength: &str) -> Option<String> {
+        if self.gpu_caps.has_gradfun {
+            Some(format!("gradfun=strength={gradfun_strength}:radius=16"))
+        } else if self.gpu_caps.has_deband {
+            Some("deband".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn is_maybe_interlaced(&self) -> bool {
+        matches!(
+            self.media.video_codec.as_str(),
+            "mpeg2video" | "mpeg1video" | "vc1" | "wmv3"
+        ) || matches!(
+            self.media
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref(),
+            Some("vob" | "mpg" | "mpeg" | "ts" | "m2ts")
+        )
+    }
+
+    /// True if the video stream must be transcoded (either legacy codec, or VP8/VP9/AV1 in MPEG-TS
+    /// where `-c:v copy -f mpegts` is unsupported by FFmpeg).
+    fn video_requires_transcode(&self) -> bool {
+        if self.media.video_needs_transcode() {
+            return true;
+        }
+        self.container_format == ContainerFormat::MpegTs
+            && matches!(self.media.video_codec.as_str(), "vp8" | "vp9" | "av1")
+    }
+
     pub fn selected_audio_needs_transcode(&self) -> bool {
-        self.media.audio_needs_transcode_for(self.selected_audio_index)
+        self.media.audio_needs_transcode_for(self.effective_audio_index())
     }
 
     pub fn needs_stereo_downmix(&self) -> bool {
@@ -668,21 +851,21 @@ impl StreamSession {
 
     fn selected_audio_codec(&self) -> &str {
         self.media
-            .audio_track(self.selected_audio_index)
+            .audio_track(self.effective_audio_index())
             .map(|t| t.codec_name.as_str())
             .unwrap_or(self.media.audio_codec.as_str())
     }
 
     fn selected_audio_channels(&self) -> u32 {
         self.media
-            .audio_track(self.selected_audio_index)
+            .audio_track(self.effective_audio_index())
             .map(|t| t.channels)
             .unwrap_or(self.media.audio_channels)
     }
 
     fn selected_audio_bitrate_bps(&self) -> u64 {
         self.media
-            .audio_track(self.selected_audio_index)
+            .audio_track(self.effective_audio_index())
             .map(|t| t.bitrate_bps)
             .unwrap_or(self.media.audio_bitrate_bps)
     }
@@ -725,12 +908,12 @@ impl StreamSession {
         if self.burn_in && self.subtitle.is_some() {
             return true;
         }
-        if self.active_tv_upscale_dims().is_some() {
+        if self.ffmpeg_bin.is_some() && self.active_tv_upscale_dims().is_some() {
             return true;
         }
         if self.force_ffmpeg
             || self.server_side_seek
-            || self.media.video_needs_transcode()
+            || self.video_requires_transcode()
             || self.selected_audio_needs_transcode()
             || (self.ffmpeg_bin.is_some() && self.needs_stereo_downmix())
         {
@@ -738,7 +921,7 @@ impl StreamSession {
         }
         // Selecting a non-first audio track requires lossless remux (-map 0:a:{idx}?) so the TV
         // plays the exact chosen language track instead of defaulting to track #1.
-        if self.ffmpeg_bin.is_some() && self.selected_audio_index > 0 {
+        if self.ffmpeg_bin.is_some() && self.effective_audio_index() > 0 {
             return true;
         }
         // Smart TVs auto-enable embedded subtitle tracks when Direct Playing raw MKV/MP4 files,
@@ -856,16 +1039,16 @@ impl StreamSession {
         Some((bytes, bps))
     }
 
-    fn push_video_encode_args(args: &mut Vec<String>, hw_accel: HwAccel, is_cuda_surface: bool) {
+    fn push_video_encode_args(args: &mut Vec<String>, hw_accel: HwAccel) {
         match hw_accel {
             HwAccel::NvencCuda => {
+                // Omit hardcoded `-level:v 5.1` so NVENC auto-selects 4.1/4.2 for 1080p (compatible
+                // with pre-2016 TVs) and 5.2 for 4K@60fps without init failures.
                 args.extend([
                     "-c:v".to_string(),
                     "h264_nvenc".to_string(),
                     "-profile:v".to_string(),
                     "high".to_string(),
-                    "-level:v".to_string(),
-                    "5.1".to_string(),
                     "-g".to_string(),
                     "48".to_string(),
                     "-bf".to_string(),
@@ -880,10 +1063,9 @@ impl StreamSession {
                     "22M".to_string(),
                     "-bufsize".to_string(),
                     "44M".to_string(),
+                    "-pix_fmt".to_string(),
+                    "nv12".to_string(),
                 ]);
-                if !is_cuda_surface {
-                    args.extend(["-pix_fmt".to_string(), "nv12".to_string()]);
-                }
             }
             HwAccel::Qsv => {
                 args.extend([
@@ -891,8 +1073,6 @@ impl StreamSession {
                     "h264_qsv".to_string(),
                     "-profile:v".to_string(),
                     "high".to_string(),
-                    "-level:v".to_string(),
-                    "5.1".to_string(),
                     "-g".to_string(),
                     "48".to_string(),
                     "-bf".to_string(),
@@ -910,13 +1090,12 @@ impl StreamSession {
                 ]);
             }
             HwAccel::Amf => {
+                // Use `vbr_peak` instead of `cqp` so `-maxrate`/`-bufsize` actually cap LAN spikes.
                 args.extend([
                     "-c:v".to_string(),
                     "h264_amf".to_string(),
                     "-profile:v".to_string(),
                     "high".to_string(),
-                    "-level:v".to_string(),
-                    "5.1".to_string(),
                     "-g".to_string(),
                     "48".to_string(),
                     "-bf".to_string(),
@@ -924,11 +1103,9 @@ impl StreamSession {
                     "-quality".to_string(),
                     "speed".to_string(),
                     "-rc".to_string(),
-                    "cqp".to_string(),
-                    "-qp_i".to_string(),
-                    "22".to_string(),
-                    "-qp_p".to_string(),
-                    "22".to_string(),
+                    "vbr_peak".to_string(),
+                    "-b:v".to_string(),
+                    "16M".to_string(),
                     "-maxrate".to_string(),
                     "22M".to_string(),
                     "-bufsize".to_string(),
@@ -943,8 +1120,6 @@ impl StreamSession {
                     "h264_vaapi".to_string(),
                     "-profile:v".to_string(),
                     "high".to_string(),
-                    "-level:v".to_string(),
-                    "51".to_string(),
                     "-g".to_string(),
                     "48".to_string(),
                     "-bf".to_string(),
@@ -977,8 +1152,6 @@ impl StreamSession {
                     "libx264".to_string(),
                     "-profile:v".to_string(),
                     "high".to_string(),
-                    "-level:v".to_string(),
-                    "5.1".to_string(),
                     "-g".to_string(),
                     "48".to_string(),
                     "-bf".to_string(),
@@ -1067,11 +1240,9 @@ impl StreamSession {
                         "-quality".to_string(),
                         "balanced".to_string(),
                         "-rc".to_string(),
-                        "cqp".to_string(),
-                        "-qp_i".to_string(),
-                        "20".to_string(),
-                        "-qp_p".to_string(),
-                        "20".to_string(),
+                        "vbr_peak".to_string(),
+                        "-b:v".to_string(),
+                        "24M".to_string(),
                         "-maxrate".to_string(),
                         "35M".to_string(),
                         "-bufsize".to_string(),
@@ -1127,8 +1298,6 @@ impl StreamSession {
                     "h264_nvenc".to_string(),
                     "-profile:v".to_string(),
                     "high".to_string(),
-                    "-level:v".to_string(),
-                    "5.1".to_string(),
                     "-g".to_string(),
                     "48".to_string(),
                     "-bf".to_string(),
@@ -1147,31 +1316,37 @@ impl StreamSession {
                     "nv12".to_string(),
                 ]);
             }
-            _ => Self::push_video_encode_args(args, self.hw_accel, false),
+            _ => Self::push_video_encode_args(args, self.hw_accel),
         }
     }
 
-    /// Builds `(extra_init_hw_args, filter_chain)` for real-time Smart TV upscaling based on the
-    /// dynamically probed `GpuCapabilities` (Vulkan `libplacebo` AI shaders, AMD `sr_amf`, Intel
-    /// `vpp_qsv`, CUDA Lanczos, or ZScale Lanczos + CAS + deband).
-    fn build_tv_upscale_filter(&self, dst_w: u32, dst_h: u32) -> (Vec<String>, String) {
+    fn build_text_subtitle_vf(&self, sub: &PreparedSubtitle) -> String {
+        let sub_target = if sub.utf8_path.parent() == Some(self.temp_dir.as_path()) {
+            sub.utf8_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "subs.srt".to_string())
+        } else {
+            sub.utf8_path.to_string_lossy().into_owned()
+        };
+        let escaped_sub = escape_ffmpeg_filter_value(&sub_target);
+        let fonts_opt = self
+            .subtitle_style
+            .stage_custom_font_dir(&self.temp_dir)
+            .map(|dir| format!(":fontsdir={}", escape_ffmpeg_filter_value(&dir)))
+            .unwrap_or_default();
+        let force_style = self.subtitle_style.to_ass_force_style();
+        format!("subtitles={escaped_sub}:charenc=UTF-8{fonts_opt}:force_style='{force_style}'")
+    }
+
+    /// Builds `(extra_init_hw_args, filter_chain, handles_hdr_tonemap)` for real-time Smart TV upscaling.
+    fn build_tv_upscale_filter(&self, dst_w: u32, dst_h: u32) -> (Vec<String>, String, bool) {
         let mut init_args = Vec::new();
         let mut steps = Vec::new();
+        let mut handles_hdr_tonemap = false;
 
         // Automatically deinterlace interlaced DVD/MPEG-2 frames while leaving progressive untouched
-        let maybe_interlaced = matches!(
-            self.media.video_codec.as_str(),
-            "mpeg2video" | "mpeg1video" | "vc1" | "wmv3"
-        ) || matches!(
-            self.media
-                .path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .as_deref(),
-            Some("vob" | "mpg" | "mpeg" | "ts" | "m2ts")
-        );
-        if maybe_interlaced && self.gpu_caps.has_bwdif {
+        if self.is_maybe_interlaced() && self.gpu_caps.has_bwdif {
             steps.push("bwdif=mode=send_frame:parity=auto:deint=interlaced".to_string());
         }
 
@@ -1187,12 +1362,18 @@ impl StreamSession {
                 )
                 .map(|p| format!(":custom_shader_path={p}"))
                 .unwrap_or_default();
+                let hdr_opt = if self.media.is_hdr {
+                    handles_hdr_tonemap = true;
+                    ":color_primaries=bt709:color_trc=bt709:colorspace=bt709:tonemapping=bt.2390"
+                } else {
+                    ""
+                };
+                // Preserve 10-bit input into libplacebo when source is HDR so tone-mapping never
+                // truncates PQ/HLG to 8-bit before mapping down to SDR Rec.709.
+                let in_fmt = if self.media.is_hdr { "p010le" } else { "yuv420p" };
                 if self.hw_accel == HwAccel::Vaapi {
-                    // When encoding with VAAPI, `-filter_hw_device va` owns `hwupload`; let
-                    // `libplacebo` initialize its own internal Vulkan context on CPU `yuv420p`
-                    // frames so the trailing VAAPI `format=nv12,hwupload` succeeds cleanly.
                     steps.push(format!(
-                        "format=yuv420p,libplacebo=w={dst_w}:h={dst_h}:upscaler=ewa_lanczossharp:deband=true{shader_opt}"
+                        "format={in_fmt},libplacebo=w={dst_w}:h={dst_h}:upscaler=ewa_lanczossharp:deband=true{hdr_opt}{shader_opt}"
                     ));
                 } else {
                     init_args.extend([
@@ -1202,12 +1383,16 @@ impl StreamSession {
                         "vk".to_string(),
                     ]);
                     steps.push(format!(
-                        "format=yuv420p,hwupload,libplacebo=w={dst_w}:h={dst_h}:upscaler=ewa_lanczossharp:deband=true{shader_opt},hwdownload,format=yuv420p"
+                        "format={in_fmt},hwupload,libplacebo=w={dst_w}:h={dst_h}:upscaler=ewa_lanczossharp:deband=true{hdr_opt}{shader_opt},hwdownload,format=yuv420p"
                     ));
                 }
             }
             TvUpscaleBackend::HardwareVsr | TvUpscaleBackend::VulkanLibplacebo => {
                 // Single-process fallback (e.g. PGS bitmap burn-in) when Vulkan libplacebo is absent
+                if self.media.is_hdr && self.can_tonemap_hdr() {
+                    steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
+                    handles_hdr_tonemap = true;
+                }
                 if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
@@ -1219,8 +1404,8 @@ impl StreamSession {
                 if self.gpu_caps.has_cas {
                     steps.push("cas=strength=0.45".to_string());
                 }
-                if self.gpu_caps.has_deband {
-                    steps.push("gradfun=strength=1.1:radius=16".to_string());
+                if let Some(db) = self.deband_filter("1.1") {
+                    steps.push(db);
                 }
             }
             TvUpscaleBackend::AmdSrAmf => {
@@ -1230,6 +1415,10 @@ impl StreamSession {
                     "-filter_hw_device".to_string(),
                     "amf".to_string(),
                 ]);
+                if self.media.is_hdr && self.can_tonemap_hdr() {
+                    steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
+                    handles_hdr_tonemap = true;
+                }
                 if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
@@ -1241,8 +1430,8 @@ impl StreamSession {
                 steps.push(format!(
                     "format=nv12,hwupload,sr_amf=w={dst_w}:h={dst_h}:algorithm=sr1-1:sharpness={sharp},hwdownload,format=nv12,format=yuv420p"
                 ));
-                if self.gpu_caps.has_deband {
-                    steps.push("gradfun=strength=1.0:radius=16".to_string());
+                if let Some(db) = self.deband_filter("1.0") {
+                    steps.push(db);
                 }
             }
             TvUpscaleBackend::IntelQsvVpp => {
@@ -1252,6 +1441,10 @@ impl StreamSession {
                     "-filter_hw_device".to_string(),
                     "qsv".to_string(),
                 ]);
+                if self.media.is_hdr && self.can_tonemap_hdr() {
+                    steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
+                    handles_hdr_tonemap = true;
+                }
                 let denoise = if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
                     ":denoise=20"
                 } else {
@@ -1268,6 +1461,10 @@ impl StreamSession {
                     "-filter_hw_device".to_string(),
                     "cu".to_string(),
                 ]);
+                if self.media.is_hdr && self.can_tonemap_hdr() {
+                    steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
+                    handles_hdr_tonemap = true;
+                }
                 if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
@@ -1279,6 +1476,10 @@ impl StreamSession {
                 }
             }
             TvUpscaleBackend::ZscaleLanczos => {
+                if self.media.is_hdr && self.can_tonemap_hdr() {
+                    steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
+                    handles_hdr_tonemap = true;
+                }
                 if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
@@ -1291,11 +1492,15 @@ impl StreamSession {
                     };
                     steps.push(format!("cas=strength={cas_str}"));
                 }
-                if self.gpu_caps.has_deband {
-                    steps.push("gradfun=strength=1.1:radius=16".to_string());
+                if let Some(db) = self.deband_filter("1.1") {
+                    steps.push(db);
                 }
             }
             TvUpscaleBackend::SwscaleLanczos => {
+                if self.media.is_hdr && self.can_tonemap_hdr() {
+                    steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
+                    handles_hdr_tonemap = true;
+                }
                 if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
@@ -1303,7 +1508,7 @@ impl StreamSession {
             }
         }
 
-        (init_args, steps.join(","))
+        (init_args, steps.join(","), handles_hdr_tonemap)
     }
 
     /// Stage 1 FFmpeg arguments for the Native Windows Direct3D 11 RTX VSR / Intel VSR pipeline:
@@ -1335,26 +1540,18 @@ impl StreamSession {
             "-i".to_string(),
             self.media.path.to_string_lossy().into_owned(),
             "-map".to_string(),
-            "0:v:0".to_string(),
+            "0:V:0".to_string(),
             "-an".to_string(),
             "-sn".to_string(),
         ]);
 
         let mut vf_steps = Vec::new();
-        let maybe_interlaced = matches!(
-            self.media.video_codec.as_str(),
-            "mpeg2video" | "mpeg1video" | "vc1" | "wmv3"
-        ) || matches!(
-            self.media
-                .path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase())
-                .as_deref(),
-            Some("vob" | "mpg" | "mpeg" | "ts" | "m2ts")
-        );
-        if maybe_interlaced && self.gpu_caps.has_bwdif {
+        if self.is_maybe_interlaced() && self.gpu_caps.has_bwdif {
             vf_steps.push("bwdif=mode=send_frame:parity=auto:deint=interlaced".to_string());
+        }
+        // Tone-map HDR10/HLG before 8-bit NV12 upload into D3D11 VSR so HDR colors stay vivid
+        if self.media.is_hdr && self.can_tonemap_hdr() {
+            vf_steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
         }
         if self.media.width != src_w || self.media.height != src_h {
             vf_steps.push(format!("scale={src_w}:{src_h}:flags=lanczos"));
@@ -1416,10 +1613,15 @@ impl StreamSession {
             "-map".to_string(),
             "0:v:0".to_string(),
             "-map".to_string(),
-            format!("1:a:{}?", self.selected_audio_index),
+            format!("1:a:{}?", self.effective_audio_index()),
         ]);
 
         let mut vf_steps = Vec::new();
+        // When D3D11 VSR outputs full-range BT.709 BGRA, explicitly convert to limited-range
+        // BT.709 NV12 before CAS/subtitles so FFmpeg swscale does not default to BT.601!
+        if in_pix_fmt == "bgra" {
+            vf_steps.push("scale=out_color_matrix=bt709:out_range=tv,format=nv12".to_string());
+        }
         // Subtle post-VSR Contrast Adaptive Sharpening adds crisp micro-contrast on soft 90s TV / DVDs
         if self.gpu_caps.has_cas {
             let cas = match self.tv_upscale.quality {
@@ -1432,20 +1634,7 @@ impl StreamSession {
         if self.burn_in
             && let Some(sub) = &self.subtitle
         {
-            let sub_name = sub
-                .utf8_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "subs.srt".to_string());
-            let fonts_opt = if self.subtitle_style.stage_custom_font(&self.temp_dir) {
-                ":fontsdir=fonts"
-            } else {
-                ""
-            };
-            let force_style = self.subtitle_style.to_ass_force_style();
-            let sub_filter = format!(
-                "subtitles={sub_name}:charenc=UTF-8{fonts_opt}:force_style='{force_style}'"
-            );
+            let sub_filter = self.build_text_subtitle_vf(sub);
             if start_seconds > 0.5 {
                 vf_steps.push(format!("setpts=PTS+{start_seconds:.2}/TB"));
                 vf_steps.push(sub_filter);
@@ -1460,13 +1649,29 @@ impl StreamSession {
         }
 
         self.push_upscale_video_encode_args(&mut args);
-        self.push_audio_and_mux_args(&mut args, true);
+        // Tag output explicitly as BT.709 SDR so Smart TVs display exact VSR colors
+        args.extend([
+            "-color_primaries".to_string(),
+            "bt709".to_string(),
+            "-color_trc".to_string(),
+            "bt709".to_string(),
+            "-colorspace".to_string(),
+            "bt709".to_string(),
+        ]);
+        // When seeking mid-file in 3-stage VSR, transcode audio so accurate `-ss` trimming keeps
+        // audio sample-aligned with Stage 1's accurately-seeked rawvideo pipe (no keyframe A/V drift).
+        self.push_audio_and_mux_args(&mut args, true, start_seconds > 0.5);
         args
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn push_audio_and_mux_args(&self, args: &mut Vec<String>, add_shortest: bool) {
-        if self.selected_audio_needs_transcode()
+    fn push_audio_and_mux_args(
+        &self,
+        args: &mut Vec<String>,
+        add_shortest: bool,
+        force_audio_transcode: bool,
+    ) {
+        if force_audio_transcode
+            || self.selected_audio_needs_transcode()
             || self.selected_audio_codec() == "unknown"
             || self.force_ffmpeg
             || self.needs_stereo_downmix()
@@ -1554,13 +1759,14 @@ impl StreamSession {
         let media_str = self.media.path.to_string_lossy().into_owned();
         let upscale_dims = self.active_tv_upscale_dims();
         let upscale_plan = upscale_dims.map(|(uw, uh)| {
-            let (init_hw, vf) = self.build_tv_upscale_filter(uw, uh);
-            (uw, uh, init_hw, vf)
+            let (init_hw, vf, handles_hdr) = self.build_tv_upscale_filter(uw, uh);
+            (uw, uh, init_hw, vf, handles_hdr)
         });
+        let transcode_video = self.video_requires_transcode();
         let encoding_video = self.embedded_bitmap_sub.is_some()
             || (self.burn_in && self.subtitle.is_some())
             || upscale_plan.is_some()
-            || self.media.video_needs_transcode();
+            || transcode_video;
         if self.hw_accel == HwAccel::Vaapi && encoding_video {
             let va_dev = find_vaapi_device();
             args.extend([
@@ -1570,28 +1776,32 @@ impl StreamSession {
                 "va".to_string(),
             ]);
         }
-        if let Some((_, _, ref init_hw, _)) = upscale_plan {
+        if let Some((_, _, ref init_hw, _, _)) = upscale_plan {
             args.extend(init_hw.iter().cloned());
         }
+
+        let audio_map = format!("0:a:{}?", self.effective_audio_index());
+        let want_hdr_tonemap = self.media.is_hdr && self.hdr_tonemap_burn_in && self.can_tonemap_hdr();
 
         if let Some(sub_idx) = self.embedded_bitmap_sub {
             // Bitmap subtitles (Blu-ray PGS / DVD / DVB) use TWO-INPUT ISOLATION:
             // Input 0 (-sn) decodes video + audio without triggering sub2video heartbeats on every
             // TrueHD/Atmos audio packet (131+ fps CPU stall). Input 1 (-vn -an) decodes ONLY the
             // sparse bitmap subtitle packets.
-            // Uses D3D11VA on Windows (0.67s TTFB vs 6.3s CUDA PTX JIT stall!) + GPU NVENC/QSV/AMF
-            // (~158 fps / 6.5x real-time at full 4K!).
+            if self.media.needs_genpts() {
+                args.extend(["-fflags".to_string(), "+genpts".to_string()]);
+            }
             args.extend([
                 "-probesize".to_string(),
-                "1M".to_string(),
+                "5M".to_string(),
                 "-analyzeduration".to_string(),
-                "1M".to_string(),
+                "3M".to_string(),
             ]);
             if start_seconds > 0.5 {
                 args.push("-ss".to_string());
                 args.push(format!("{start_seconds:.2}"));
             }
-            if self.hw_accel.is_gpu() {
+            if !transcode_video && self.hw_accel.is_gpu() {
                 #[cfg(windows)]
                 args.extend(["-hwaccel".to_string(), "d3d11va".to_string()]);
                 #[cfg(not(windows))]
@@ -1601,54 +1811,76 @@ impl StreamSession {
 
             args.extend([
                 "-probesize".to_string(),
-                "1M".to_string(),
+                "5M".to_string(),
                 "-analyzeduration".to_string(),
-                "1M".to_string(),
+                "3M".to_string(),
             ]);
             if start_seconds > 0.5 {
                 args.push("-ss".to_string());
                 args.push(format!("{start_seconds:.2}"));
             }
-            args.extend([
-                "-vn".to_string(),
-                "-an".to_string(),
-                "-canvas_size".to_string(),
-                "1920x1080".to_string(),
-                "-i".to_string(),
-                media_str,
-            ]);
+            args.extend(["-vn".to_string(), "-an".to_string()]);
+            let is_dvd_sub = self
+                .media
+                .embedded_subtitles
+                .iter()
+                .find(|s| s.sub_index == sub_idx)
+                .is_some_and(|s| s.codec_name == "dvd_subtitle");
+            if is_dvd_sub && self.media.width >= 320 && self.media.height >= 240 {
+                args.extend([
+                    "-canvas_size".to_string(),
+                    format!("{}x{}", self.media.width, self.media.height),
+                ]);
+            }
+            args.extend(["-i".to_string(), media_str]);
 
-            let src_w = if self.media.width >= 320 { self.media.width } else { 1920 };
-            let src_h = if self.media.height >= 240 { self.media.height } else { 1080 };
+            let src_w = if self.media.width >= 320 { self.media.width & !1 } else { 1920 };
+            let src_h = if self.media.height >= 240 { self.media.height & !1 } else { 1080 };
+            let odd_dim_fix = if !self.media.width.is_multiple_of(2) || !self.media.height.is_multiple_of(2) {
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2,"
+            } else {
+                ""
+            };
 
-            let tonemap_step = if self.media.is_hdr && self.hdr_tonemap_burn_in {
+            let tonemap_step = if want_hdr_tonemap {
                 format!(",{HDR_TO_SDR_TONEMAP_VF}")
             } else {
                 ",format=yuv420p".to_string()
             };
-            let (dst_w, dst_h, vid_chain) = if let Some((uw, uh, _, ref up_vf)) = upscale_plan {
-                (uw, uh, format!("[0:v:0]{up_vf}{tonemap_step}[vid]"))
+            let mut emitted_bt709 = false;
+            let (dst_w, dst_h, vid_chain) = if let Some((uw, uh, _, ref up_vf, up_handles_hdr)) = upscale_plan {
+                let extra_tm = if want_hdr_tonemap && !up_handles_hdr {
+                    emitted_bt709 = true;
+                    format!("{HDR_TO_SDR_TONEMAP_VF},")
+                } else {
+                    if up_handles_hdr {
+                        emitted_bt709 = true;
+                    }
+                    String::new()
+                };
+                (uw, uh, format!("[0:V:0]{extra_tm}{up_vf},format=yuv420p[vid]"))
             } else if self.hw_accel == HwAccel::Cpu && src_w > 1920 {
                 // CPU-only fallback: downscale 4K burn-in to 1080p BEFORE tonemapping so encoding stays > 1.0x real-time
                 let dw = 1920u32;
                 let dh = (((src_h as f64 * 1920.0 / src_w as f64).round() as u32) & !1).max(240);
+                emitted_bt709 = want_hdr_tonemap;
                 (
                     dw,
                     dh,
-                    format!("[0:v:0]scale={dw}:{dh}:flags=fast_bilinear{tonemap_step}[vid]"),
+                    format!("[0:V:0]scale={dw}:{dh}:flags=fast_bilinear{tonemap_step}[vid]"),
                 )
-            } else if self.media.is_hdr && self.hdr_tonemap_burn_in {
-                (src_w, src_h, format!("[0:v:0]{HDR_TO_SDR_TONEMAP_VF}[vid]"))
+            } else if want_hdr_tonemap {
+                emitted_bt709 = true;
+                (src_w, src_h, format!("[0:V:0]{odd_dim_fix}{HDR_TO_SDR_TONEMAP_VF}[vid]"))
             } else {
-                (src_w, src_h, "[0:v:0]format=yuv420p[vid]".to_string())
+                (src_w, src_h, format!("[0:V:0]{odd_dim_fix}format=yuv420p[vid]"))
             };
 
             // Scale PGS/DVD bitmap proportionally using the user's Size setting (default 22pt -> 72% cinema size)
-            // and compensate for Blu-ray 16:9 letterbox bars on 2.39:1 widescreen movies so subtitles sit
-            // cleanly near the bottom without ever clipping 2-line cues.
+            // and clamp <= 1.0 so subtitles never overflow the frame horizontally/vertically.
             let scale_factor = (0.72 * (self.subtitle_style.font_size.clamp(12, 48) as f64 / 22.0))
-                .clamp(0.45, 1.05);
-            let sub_w = (((dst_w as f64 * scale_factor).round() as u32) & !1).max(320);
+                .clamp(0.45, 1.0);
+            let sub_w = (((dst_w as f64 * scale_factor).round() as u32) & !1).max(320).min(dst_w);
             let sub_h_est = sub_w as f64 * (9.0 / 16.0);
 
             let vid_ratio = dst_h as f64 / dst_w as f64;
@@ -1680,7 +1912,6 @@ impl StreamSession {
                  [vid][sub]overlay=x=(W-w)/2:y={y_expr}:eof_action=pass:format=yuv420{tail_fmt}[v]"
             );
 
-            let audio_map = format!("0:a:{}?", self.selected_audio_index);
             args.extend([
                 "-filter_complex".to_string(),
                 fc,
@@ -1692,9 +1923,9 @@ impl StreamSession {
             if upscale_plan.is_some() {
                 self.push_upscale_video_encode_args(&mut args);
             } else {
-                Self::push_video_encode_args(&mut args, self.hw_accel, false);
+                Self::push_video_encode_args(&mut args, self.hw_accel);
             }
-            if self.media.is_hdr && self.hdr_tonemap_burn_in {
+            if emitted_bt709 {
                 args.extend([
                     "-color_primaries".to_string(),
                     "bt709".to_string(),
@@ -1706,7 +1937,6 @@ impl StreamSession {
             }
         } else {
             let doing_text_burn_in = self.burn_in && self.subtitle.is_some();
-            let transcode_legacy_video = self.media.video_needs_transcode();
             let doing_upscale = upscale_plan.is_some();
 
             if self.media.needs_genpts() {
@@ -1714,7 +1944,7 @@ impl StreamSession {
             }
 
             if start_seconds > 0.5 {
-                if !doing_text_burn_in && !transcode_legacy_video && !doing_upscale {
+                if !doing_text_burn_in && !transcode_video && !doing_upscale {
                     // For -c:v copy seeks, snap video & audio together to the exact same keyframe
                     // so audio never lags behind video across GOP boundaries.
                     args.push("-noaccurate_seek".to_string());
@@ -1722,7 +1952,7 @@ impl StreamSession {
                 args.push("-ss".to_string());
                 args.push(format!("{start_seconds:.2}"));
             }
-            if (doing_text_burn_in || doing_upscale) && !transcode_legacy_video && self.hw_accel.is_gpu() {
+            if (doing_text_burn_in || doing_upscale) && !transcode_video && self.hw_accel.is_gpu() {
                 #[cfg(windows)]
                 args.extend(["-hwaccel".to_string(), "d3d11va".to_string()]);
                 #[cfg(not(windows))]
@@ -1730,42 +1960,38 @@ impl StreamSession {
             }
             args.push("-i".to_string());
             args.push(media_str);
-            let audio_map = format!("0:a:{}?", self.selected_audio_index);
-            args.extend(["-map".to_string(), "0:v:0".to_string(), "-map".to_string(), audio_map]);
+            args.extend(["-map".to_string(), "0:V:0".to_string(), "-map".to_string(), audio_map]);
 
             if doing_text_burn_in {
                 if let Some(sub) = &self.subtitle {
-                    let sub_name = sub
-                        .utf8_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "subs.srt".to_string());
-                    let fonts_opt = if self.subtitle_style.stage_custom_font(&self.temp_dir) {
-                        ":fontsdir=fonts"
+                    let sub_filter = self.build_text_subtitle_vf(sub);
+                    let mut emitted_bt709 = false;
+                    let pre_sub_chain = if let Some((_, _, _, ref up_vf, up_handles_hdr)) = upscale_plan {
+                        if up_handles_hdr {
+                            emitted_bt709 = true;
+                            format!("{up_vf},")
+                        } else if want_hdr_tonemap {
+                            emitted_bt709 = true;
+                            format!("{HDR_TO_SDR_TONEMAP_VF},{up_vf},")
+                        } else {
+                            format!("{up_vf},")
+                        }
                     } else {
-                        ""
+                        let scale_prefix = if self.hw_accel == HwAccel::Cpu && self.media.width > 1920 {
+                            "scale=1920:-2:flags=fast_bilinear,"
+                        } else if !self.media.width.is_multiple_of(2) || !self.media.height.is_multiple_of(2) {
+                            "scale=trunc(iw/2)*2:trunc(ih/2)*2,"
+                        } else {
+                            ""
+                        };
+                        let tonemap_prefix = if want_hdr_tonemap {
+                            emitted_bt709 = true;
+                            format!("{HDR_TO_SDR_TONEMAP_VF},")
+                        } else {
+                            String::new()
+                        };
+                        format!("{scale_prefix}{tonemap_prefix}")
                     };
-                    let force_style = self.subtitle_style.to_ass_force_style();
-                    let sub_filter = format!(
-                        "subtitles={sub_name}:charenc=UTF-8{fonts_opt}:force_style='{force_style}'"
-                    );
-                    let scale_prefix = if let Some((_, _, _, ref up_vf)) = upscale_plan {
-                        format!("{up_vf},")
-                    } else if self.hw_accel == HwAccel::Cpu && self.media.width > 1920 {
-                        "scale=1920:-2:flags=fast_bilinear,".to_string()
-                    } else if !self.media.width.is_multiple_of(2) || !self.media.height.is_multiple_of(2) {
-                        "scale=trunc(iw/2)*2:trunc(ih/2)*2,".to_string()
-                    } else {
-                        String::new()
-                    };
-                    let tonemap_prefix = if self.media.is_hdr && self.hdr_tonemap_burn_in {
-                        format!("{HDR_TO_SDR_TONEMAP_VF},")
-                    } else {
-                        String::new()
-                    };
-                    // When input seeking with `-ss` before `-i`, video PTS resets to 0.
-                    // Shift PTS by +start_seconds for the subtitles filter so burned-in cues stay in sync,
-                    // then normalize back to 0 for clean muxing.
                     let vaapi_suffix = if self.hw_accel == HwAccel::Vaapi {
                         ",format=nv12,hwupload"
                     } else {
@@ -1773,18 +1999,18 @@ impl StreamSession {
                     };
                     let vf = if start_seconds > 0.5 {
                         format!(
-                            "{scale_prefix}{tonemap_prefix}setpts=PTS+{start_seconds:.2}/TB,{sub_filter},setpts=PTS-STARTPTS{vaapi_suffix}"
+                            "{pre_sub_chain}setpts=PTS+{start_seconds:.2}/TB,{sub_filter},setpts=PTS-STARTPTS{vaapi_suffix}"
                         )
                     } else {
-                        format!("{scale_prefix}{tonemap_prefix}{sub_filter}{vaapi_suffix}")
+                        format!("{pre_sub_chain}{sub_filter}{vaapi_suffix}")
                     };
                     args.extend(["-vf".to_string(), vf]);
                     if doing_upscale {
                         self.push_upscale_video_encode_args(&mut args);
                     } else {
-                        Self::push_video_encode_args(&mut args, self.hw_accel, false);
+                        Self::push_video_encode_args(&mut args, self.hw_accel);
                     }
-                    if self.media.is_hdr && self.hdr_tonemap_burn_in {
+                    if emitted_bt709 {
                         args.extend([
                             "-color_primaries".to_string(),
                             "bt709".to_string(),
@@ -1795,7 +2021,7 @@ impl StreamSession {
                         ]);
                     }
                 }
-            } else if let Some((_, _, _, ref up_vf)) = upscale_plan {
+            } else if let Some((_, _, _, ref up_vf, up_handles_hdr)) = upscale_plan {
                 let vf = if self.hw_accel == HwAccel::Vaapi {
                     format!("{up_vf},format=nv12,hwupload")
                 } else {
@@ -1803,7 +2029,17 @@ impl StreamSession {
                 };
                 args.extend(["-vf".to_string(), vf]);
                 self.push_upscale_video_encode_args(&mut args);
-            } else if transcode_legacy_video {
+                if up_handles_hdr {
+                    args.extend([
+                        "-color_primaries".to_string(),
+                        "bt709".to_string(),
+                        "-color_trc".to_string(),
+                        "bt709".to_string(),
+                        "-colorspace".to_string(),
+                        "bt709".to_string(),
+                    ]);
+                }
+            } else if transcode_video {
                 let mut vf_steps = Vec::new();
                 if !self.media.width.is_multiple_of(2) || !self.media.height.is_multiple_of(2) {
                     vf_steps.push("scale=trunc(iw/2)*2:trunc(ih/2)*2");
@@ -1814,87 +2050,14 @@ impl StreamSession {
                 if !vf_steps.is_empty() {
                     args.extend(["-vf".to_string(), vf_steps.join(",")]);
                 }
-                Self::push_video_encode_args(&mut args, self.hw_accel, false);
+                Self::push_video_encode_args(&mut args, self.hw_accel);
             } else {
                 // 4K video untouched
                 args.extend(["-c:v".to_string(), "copy".to_string()]);
             }
         }
 
-        if self.selected_audio_needs_transcode()
-            || self.selected_audio_codec() == "unknown"
-            || self.force_ffmpeg
-            || self.needs_stereo_downmix()
-        {
-            let channels = self.selected_audio_channels().clamp(2, 6);
-            match self.audio_target {
-                AudioTarget::Ac3 => {
-                    let br = if channels >= 6 { "640k" } else { "384k" };
-                    args.extend([
-                        "-c:a".to_string(),
-                        "ac3".to_string(),
-                        "-ac".to_string(),
-                        channels.to_string(),
-                        "-b:a".to_string(),
-                        br.to_string(),
-                    ]);
-                }
-                AudioTarget::Aac => {
-                    let br = if channels >= 6 { "384k" } else { "192k" };
-                    args.extend([
-                        "-c:a".to_string(),
-                        "aac".to_string(),
-                        "-ac".to_string(),
-                        channels.to_string(),
-                        "-b:a".to_string(),
-                        br.to_string(),
-                    ]);
-                }
-                AudioTarget::Stereo20 => {
-                    if self.selected_audio_channels() > 2 {
-                        args.extend([
-                            "-af".to_string(),
-                            DIALOGUE_DOWNMIX_AF.to_string(),
-                            "-c:a".to_string(),
-                            "aac".to_string(),
-                            "-ac".to_string(),
-                            "2".to_string(),
-                            "-b:a".to_string(),
-                            "256k".to_string(),
-                        ]);
-                    } else {
-                        args.extend([
-                            "-c:a".to_string(),
-                            "aac".to_string(),
-                            "-ac".to_string(),
-                            "2".to_string(),
-                            "-b:a".to_string(),
-                            "192k".to_string(),
-                        ]);
-                    }
-                }
-            }
-        } else {
-            args.extend(["-c:a".to_string(), "copy".to_string()]);
-        }
-
-        args.extend([
-            "-avoid_negative_ts".to_string(),
-            "make_zero".to_string(),
-            "-max_muxing_queue_size".to_string(),
-            "1024".to_string(),
-            "-sn".to_string(),
-        ]);
-        match self.container_format {
-            ContainerFormat::MpegTs => args.extend(["-f".to_string(), "mpegts".to_string(), "pipe:1".to_string()]),
-            ContainerFormat::Matroska => args.extend([
-                "-live".to_string(),
-                "1".to_string(),
-                "-f".to_string(),
-                "matroska".to_string(),
-                "pipe:1".to_string(),
-            ]),
-        }
+        self.push_audio_and_mux_args(&mut args, false, false);
         args
     }
 }
@@ -1921,6 +2084,7 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     if let Some(s) = path.to_str()
         && let Some(stripped) = s.strip_prefix(r"\\?\")
         && !stripped.starts_with("UNC\\")
+        && stripped.len() < 260
     {
         return PathBuf::from(stripped);
     }
@@ -2016,11 +2180,33 @@ pub fn get_ffmpeg_user_fallback_dir() -> PathBuf {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub fn get_ffmpeg_install_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let probe = dir.join(format!(".write_test_{}", std::process::id()));
+        let probe = dir.join(format!(
+            ".write_test_{}_{}",
+            std::process::id(),
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
         if fs::write(&probe, b"").is_ok() {
             let _ = fs::remove_file(&probe);
             return dir.to_path_buf();
@@ -2033,7 +2219,7 @@ fn find_in_path(bin_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let cand = dir.join(bin_name);
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return Some(cand);
         }
     }
@@ -2044,16 +2230,12 @@ pub fn find_ffmpeg_binaries() -> (Option<PathBuf>, Option<PathBuf>) {
     let ff_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let fp_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
 
+    // Do NOT search `current_dir()` (untrusted directory when launched via file association/Downloads).
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(p) = exe.parent()
     {
         search_dirs.push(p.to_path_buf());
-    }
-    if let Ok(cwd) = std::env::current_dir()
-        && !search_dirs.contains(&cwd)
-    {
-        search_dirs.push(cwd);
     }
     let fallback = get_ffmpeg_user_fallback_dir();
     if !search_dirs.contains(&fallback) {
@@ -2066,13 +2248,13 @@ pub fn find_ffmpeg_binaries() -> (Option<PathBuf>, Option<PathBuf>) {
     for dir in &search_dirs {
         if ffmpeg.is_none() {
             let c = dir.join(ff_name);
-            if c.is_file() {
+            if is_executable_file(&c) {
                 ffmpeg = Some(clean_abs_path(c));
             }
         }
         if ffprobe.is_none() {
             let c = dir.join(fp_name);
-            if c.is_file() {
+            if is_executable_file(&c) {
                 ffprobe = Some(clean_abs_path(c));
             }
         }
@@ -2084,7 +2266,7 @@ pub fn find_ffmpeg_binaries() -> (Option<PathBuf>, Option<PathBuf>) {
     if ffprobe.is_none() {
         if let Some(ff) = &ffmpeg {
             let sibling = ff.with_file_name(fp_name);
-            if sibling.is_file() {
+            if is_executable_file(&sibling) {
                 ffprobe = Some(clean_abs_path(sibling));
             }
         }
@@ -2146,12 +2328,44 @@ pub fn get_ffmpeg_download_plans(os_key: &str, arch_key: &str) -> Vec<Vec<&'stat
     }
 }
 
+const MAX_EXTRACTED_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_XZ_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+
+struct LimitedWriter<W> {
+    inner: W,
+    written: u64,
+    limit: u64,
+}
+
+impl<W: Write> Write for LimitedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.written.saturating_add(buf.len() as u64) > self.limit {
+            return Err(io::Error::other("Archive extraction exceeded safety size limit"));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn write_binary_atomic(reader: &mut dyn Read, install_dir: &Path, target_name: &str) -> Result<PathBuf, String> {
     let target = install_dir.join(target_name);
-    let part = install_dir.join(format!(".{target_name}.{}.part", std::process::id()));
+    let part = install_dir.join(format!(
+        ".{target_name}.{}_{}.part",
+        std::process::id(),
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
     let res = (|| -> Result<(), String> {
         let mut out = File::create(&part).map_err(|e| format!("Cannot create {}: {e}", part.display()))?;
-        io::copy(reader, &mut out).map_err(|e| format!("Write error for {target_name}: {e}"))?;
+        let mut limited = reader.take(MAX_EXTRACTED_BINARY_BYTES + 1);
+        let written = io::copy(&mut limited, &mut out)
+            .map_err(|e| format!("Write error for {target_name}: {e}"))?;
+        if written > MAX_EXTRACTED_BINARY_BYTES {
+            return Err(format!("Extracted binary {target_name} exceeds safety size limit."));
+        }
         out.flush().map_err(|e| format!("Flush error: {e}"))?;
         drop(out);
 
@@ -2182,19 +2396,38 @@ fn write_binary_atomic(reader: &mut dyn Read, install_dir: &Path, target_name: &
     Ok(target)
 }
 
+fn detect_archive_kind(archive_path: &Path) -> Result<&'static str, String> {
+    let mut f = File::open(archive_path).map_err(|e| format!("Cannot open archive: {e}"))?;
+    let mut magic = [0u8; 6];
+    let n = f.read(&mut magic).map_err(|e| format!("Cannot read archive header: {e}"))?;
+    if n >= 4 && &magic[..4] == b"PK\x03\x04" {
+        return Ok("zip");
+    }
+    if n >= 6 && magic == [0xFD, b'7', b'z', b'X', b'Z', 0x00] {
+        return Ok("tar.xz");
+    }
+    let lower = archive_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if lower.ends_with(".zip") {
+        Ok("zip")
+    } else if lower.ends_with(".tar.xz") {
+        Ok("tar.xz")
+    } else {
+        Err(format!("Unsupported archive format: {lower}"))
+    }
+}
+
 pub fn extract_ffmpeg_from_archive(
     archive_path: &Path,
     install_dir: &Path,
     wanted: &HashSet<String>,
 ) -> Result<Vec<PathBuf>, String> {
-    let lower = archive_path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-
+    let kind = detect_archive_kind(archive_path)?;
     let mut extracted = Vec::new();
 
-    if lower.ends_with(".zip") {
+    if kind == "zip" {
         let file = File::open(archive_path).map_err(|e| format!("Cannot open ZIP: {e}"))?;
         let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Invalid ZIP: {e}"))?;
         for i in 0..archive.len() {
@@ -2210,34 +2443,41 @@ pub fn extract_ffmpeg_from_archive(
                 extracted.push(write_binary_atomic(&mut entry, install_dir, &fname)?);
             }
         }
-    } else if lower.ends_with(".tar.xz") {
+    } else if kind == "tar.xz" {
         let file = File::open(archive_path).map_err(|e| format!("Cannot open TAR.XZ: {e}"))?;
         let mut buf_reader = BufReader::new(file);
         let tar_path = archive_path.with_extension("tar");
-        {
-            let mut tar_out = File::create(&tar_path).map_err(|e| format!("Cannot unpack XZ: {e}"))?;
-            lzma_rs::xz_decompress(&mut buf_reader, &mut tar_out)
-                .map_err(|e| format!("XZ decompression error: {e}"))?;
-        }
-        let tar_file = File::open(&tar_path).map_err(|e| format!("Cannot open TAR: {e}"))?;
-        let mut archive = tar::Archive::new(tar_file);
-        for entry_res in archive.entries().map_err(|e| format!("TAR error: {e}"))? {
-            let mut entry = entry_res.map_err(|e| format!("TAR entry error: {e}"))?;
-            if !entry.header().entry_type().is_file() {
-                continue;
+        let unpack_res: Result<(), String> = (|| {
+            {
+                let tar_file = File::create(&tar_path).map_err(|e| format!("Cannot unpack XZ: {e}"))?;
+                let mut limited = LimitedWriter {
+                    inner: tar_file,
+                    written: 0,
+                    limit: MAX_XZ_DECOMPRESSED_BYTES,
+                };
+                lzma_rs::xz_decompress(&mut buf_reader, &mut limited)
+                    .map_err(|e| format!("XZ decompression error: {e}"))?;
             }
-            let fname = entry
-                .path()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-                .unwrap_or_default();
-            if wanted.contains(&fname) {
-                extracted.push(write_binary_atomic(&mut entry, install_dir, &fname)?);
+            let tar_file = File::open(&tar_path).map_err(|e| format!("Cannot open TAR: {e}"))?;
+            let mut archive = tar::Archive::new(tar_file);
+            for entry_res in archive.entries().map_err(|e| format!("TAR error: {e}"))? {
+                let mut entry = entry_res.map_err(|e| format!("TAR entry error: {e}"))?;
+                if !entry.header().entry_type().is_file() {
+                    continue;
+                }
+                let fname = entry
+                    .path()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+                    .unwrap_or_default();
+                if wanted.contains(&fname) {
+                    extracted.push(write_binary_atomic(&mut entry, install_dir, &fname)?);
+                }
             }
-        }
+            Ok(())
+        })();
         let _ = fs::remove_file(&tar_path);
-    } else {
-        return Err(format!("Unsupported archive format: {lower}"));
+        unpack_res?;
     }
 
     Ok(extracted)
@@ -2265,6 +2505,7 @@ pub fn download_and_install_ffmpeg(
         .map_err(|e| format!("Cannot create install folder {}: {e}", install_dir.display()))?;
 
     let client = Client::builder()
+        .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
         .user_agent(format!("TxCaster/{APP_VERSION}"))
@@ -2276,7 +2517,12 @@ pub fn download_and_install_ffmpeg(
         if cancel.load(Ordering::Relaxed) {
             return Err("Download cancelled by user.".to_string());
         }
-        let tmp_dir = std::env::temp_dir().join(format!("txcaster_dl_{}_{}", std::process::id(), plan_idx));
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "txcaster_dl_{}_{}_{}",
+            std::process::id(),
+            plan_idx,
+            &Uuid::new_v4().simple().to_string()[..6]
+        ));
         let _ = fs::create_dir_all(&tmp_dir);
 
         let attempt: Result<(PathBuf, PathBuf), String> = (|| {
@@ -2301,15 +2547,9 @@ pub fn download_and_install_ffmpeg(
                 }
 
                 let total = resp.content_length().unwrap_or(0);
-                let final_name = Url::parse(resp.url().as_str())
-                    .ok()
-                    .and_then(|u| {
-                        u.path_segments()
-                            .and_then(|mut s| s.next_back().map(|x| x.to_string()))
-                    })
-                    .filter(|n| n.ends_with(".zip") || n.ends_with(".tar.xz"))
-                    .unwrap_or_else(|| format!("ffmpeg_{idx}.zip"));
-                let archive_path = tmp_dir.join(final_name);
+                // Archive format is detected from magic bytes in `extract_ffmpeg_from_archive`,
+                // so a clean local filename is immune to redirect URL path quirks.
+                let archive_path = tmp_dir.join(format!("ffmpeg_part_{idx}.archive"));
 
                 let mut out = File::create(&archive_path).map_err(|e| format!("Cannot save archive: {e}"))?;
                 let mut downloaded = 0u64;
@@ -2401,6 +2641,7 @@ struct FfprobeDisposition {
     default: Option<u8>,
     forced: Option<u8>,
     hearing_impaired: Option<u8>,
+    attached_pic: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -2409,7 +2650,6 @@ struct FfprobeStream {
     codec_name: Option<String>,
     codec_tag_string: Option<String>,
     color_transfer: Option<String>,
-    color_primaries: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     avg_frame_rate: Option<String>,
@@ -2443,7 +2683,7 @@ pub fn detect_mp4_moov_at_end(path: &Path) -> bool {
     let mut ext_sz = [0u8; 8];
 
     for _ in 0..64 {
-        if pos + 8 > file_len {
+        if file_len.saturating_sub(pos) < 8 {
             break;
         }
         if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut hdr).is_err() {
@@ -2451,17 +2691,17 @@ pub fn detect_mp4_moov_at_end(path: &Path) -> bool {
         }
         let sz32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let box_type = &hdr[4..8];
-        let box_size = if sz32 == 1 {
-            if pos + 16 > file_len || file.read_exact(&mut ext_sz).is_err() {
+        let (box_size, min_size) = if sz32 == 1 {
+            if file_len.saturating_sub(pos) < 16 || file.read_exact(&mut ext_sz).is_err() {
                 break;
             }
-            u64::from_be_bytes(ext_sz)
+            (u64::from_be_bytes(ext_sz), 16u64)
         } else if sz32 == 0 {
-            file_len.saturating_sub(pos)
+            (file_len.saturating_sub(pos), 8u64)
         } else {
-            sz32
+            (sz32, 8u64)
         };
-        if box_size < 8 {
+        if box_size < min_size {
             break;
         }
         if box_type == b"moov" {
@@ -2473,6 +2713,9 @@ pub fn detect_mp4_moov_at_end(path: &Path) -> bool {
         let Some(next) = pos.checked_add(box_size) else {
             break;
         };
+        if next > file_len {
+            break;
+        }
         pos = next;
     }
     false
@@ -2666,12 +2909,17 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         for s in streams {
             match s.codec_type.as_deref() {
                 Some("video") if info.video_codec == "unknown" => {
+                    // Skip embedded cover art / poster images (`attached_pic: 1`) so they never
+                    // hijack `video_codec`, resolution, or FPS probing.
+                    if s.disposition.as_ref().and_then(|d| d.attached_pic).unwrap_or(0) != 0 {
+                        continue;
+                    }
                     info.video_codec = s.codec_name.unwrap_or_else(|| "unknown".into()).to_lowercase();
                     info.video_codec_tag = s.codec_tag_string.unwrap_or_default().to_lowercase();
                     let trc = s.color_transfer.unwrap_or_default().to_lowercase();
-                    let prim = s.color_primaries.unwrap_or_default().to_lowercase();
-                    info.is_hdr = matches!(trc.as_str(), "smpte2084" | "arib-std-b67")
-                        || prim.contains("2020");
+                    // Detect true HDR via transfer function (PQ / HLG) so SDR Rec.2020 or
+                    // untagged streams don't crash zscale with `code 3074: no path`.
+                    info.is_hdr = matches!(trc.as_str(), "smpte2084" | "arib-std-b67");
                     info.width = s.width.unwrap_or(0);
                     info.height = s.height.unwrap_or(0);
                     info.fps = parse_ffprobe_fps(s.avg_frame_rate.as_deref())
@@ -2735,10 +2983,13 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                         None => (false, false, false),
                     };
                     let title_lower = title.to_lowercase();
+                    let has_cc_word = title_lower
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|w| w == "cc");
                     let is_sdh = disp_sdh
                         || title_lower.contains("sdh")
                         || title_lower.contains("hearing impaired")
-                        || title_lower.contains("cc");
+                        || has_cc_word;
                     info.embedded_subtitles.push(EmbeddedSubtitle {
                         sub_index,
                         codec_name: codec,
@@ -2762,12 +3013,14 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                 .start_time
                 .as_deref()
                 .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
                 .unwrap_or(0.0)
                 .max(0.0);
             let end_sec = ch
                 .end_time
                 .as_deref()
                 .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
                 .unwrap_or(start_sec)
                 .max(start_sec);
             let raw_title = ch
@@ -2848,7 +3101,7 @@ pub fn extract_embedded_subtitle_to_srt(
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(video_path)
-        .args(["-map", &format!("0:s:{}", sub.sub_index), "-c:s", "srt"])
+        .args(["-vn", "-an", "-map", &format!("0:s:{}", sub.sub_index), "-c:s", "srt"])
         .arg(&out_path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -2867,9 +3120,11 @@ pub fn extract_embedded_subtitle_to_srt(
         });
     }
 
-    // Normalize line endings (\r\n + trailing blank line) and strip inline <font>/{\fs} tags
+    // Decode with full encoding detection (handles CP1250 bytes stored inside S_TEXT/UTF8 MKVs),
+    // strip any UTF-8 BOM, normalize line endings (\r\n + trailing blank line), and strip inline tags.
     let raw = fs::read(&out_path).map_err(|e| format!("Cannot read extracted subtitle: {e}"))?;
-    let text = crate::subtitles::strip_inline_font_overrides(&String::from_utf8_lossy(&raw));
+    let (decoded, _) = crate::subtitles::decode_subtitle_bytes(&raw);
+    let text = crate::subtitles::strip_inline_font_overrides(decoded.trim_start_matches('\u{FEFF}'));
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
@@ -3532,6 +3787,7 @@ mod tests {
         sess.gpu_caps.vulkan_libplacebo_ok = true;
         sess.gpu_caps.has_zscale = true;
         sess.gpu_caps.has_cas = true;
+        sess.gpu_caps.has_gradfun = true;
         sess.gpu_caps.has_deband = true;
         sess.gpu_caps.tier = GpuTier::Ultra;
         sess.media.audio_codec = "aac".to_string();
@@ -3575,6 +3831,14 @@ mod tests {
         assert!(vf_zs.contains("cas=strength=0.55"), "Got: {vf_zs}");
         assert!(vf_zs.contains("gradfun="), "Got: {vf_zs}");
         assert!(args_zs.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+
+        // 3b) LGPL FFmpeg build with `deband` but WITHOUT `gradfun` must emit `deband`, never `gradfun`!
+        sess.gpu_caps.has_gradfun = false;
+        let args_lgpl = sess.build_ffmpeg_args(0.0);
+        let vf_lgpl = args_lgpl.windows(2).find(|w| w[0] == "-vf").unwrap()[1].clone();
+        assert!(!vf_lgpl.contains("gradfun"), "LGPL fallback must not emit gradfun: {vf_lgpl}");
+        assert!(vf_lgpl.contains("deband"), "Expected LGPL deband filter: {vf_lgpl}");
+        sess.gpu_caps.has_gradfun = true;
 
         // 4) Intel QSV VPP fallback must download hwframes as nv12 before yuv420p
         sess.hw_accel = HwAccel::Qsv;

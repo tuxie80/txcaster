@@ -1,10 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-use crate::ffmpeg::{HwAccel, apply_no_window, detect_hw_accel, test_vaapi_encoder};
+use crate::ffmpeg::{HwAccel, apply_no_window, detect_hw_accel, run_cmd_status_with_timeout, test_vaapi_encoder};
 use crate::rtx_vsr::{HardwareVsrMode, probe_hardware_vsr};
 
 // =============================================================================
@@ -94,7 +96,7 @@ pub enum TvUpscaleBackend {
 impl TvUpscaleBackend {
     pub fn label(self) -> &'static str {
         match self {
-            TvUpscaleBackend::HardwareVsr => "NVIDIA RTX VSR (Tensor AI)",
+            TvUpscaleBackend::HardwareVsr => "Hardware VSR (Direct3D 11)",
             TvUpscaleBackend::VulkanLibplacebo => "Vulkan AI Shaders (libplacebo)",
             TvUpscaleBackend::AmdSrAmf => "AMD Video SR (AMF)",
             TvUpscaleBackend::IntelQsvVpp => "Intel QSV HQ VPP",
@@ -139,6 +141,7 @@ pub struct GpuCapabilities {
     pub has_vpp_qsv: bool,
     pub has_zscale: bool,
     pub has_cas: bool,
+    pub has_gradfun: bool,
     pub has_deband: bool,
     pub has_bwdif: bool,
     pub probed: bool,
@@ -168,6 +171,7 @@ impl Default for GpuCapabilities {
             has_vpp_qsv: false,
             has_zscale: false,
             has_cas: false,
+            has_gradfun: false,
             has_deband: false,
             has_bwdif: false,
             probed: false,
@@ -331,12 +335,19 @@ pub fn parse_gl_supports_compute(gl_version: &str) -> bool {
     major > 4 || (major == 4 && minor >= 3)
 }
 
+fn contains_word_token(haystack: &str, needle: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == needle)
+}
+
 pub fn classify_gpu(vendor_str: &str, renderer_str: &str) -> (GpuVendor, GpuTier) {
     let v = vendor_str.to_ascii_lowercase();
     let r = renderer_str.to_ascii_lowercase();
     let combined = format!("{v} {r}");
 
     if combined.contains("llvmpipe")
+        || combined.contains("lavapipe")
         || combined.contains("swiftshader")
         || combined.contains("microsoft basic render")
         || combined.contains("software rasterizer")
@@ -352,7 +363,6 @@ pub fn classify_gpu(vendor_str: &str, renderer_str: &str) -> (GpuVendor, GpuTier
             || r.contains("rtx 4070")
             || r.contains("rtx 3090")
             || r.contains("rtx 3080")
-            || r.contains("rtx 40")
             || r.contains("rtx a5000")
             || r.contains("rtx a6000")
             || r.contains("rtx 5000")
@@ -380,7 +390,11 @@ pub fn classify_gpu(vendor_str: &str, renderer_str: &str) -> (GpuVendor, GpuTier
         return (GpuVendor::Apple, tier);
     }
 
-    if combined.contains("amd") || combined.contains("ati") || r.contains("radeon") {
+    // Match `"amd"` / `"ati"` on word boundaries only so `"Intel Corporation"` never matches `"ati"`.
+    if contains_word_token(&combined, "amd")
+        || contains_word_token(&combined, "ati")
+        || r.contains("radeon")
+    {
         let tier = if r.contains("7900") || r.contains("7800") || r.contains("9070") || r.contains("6900") || r.contains("6950") || r.contains("6800") {
             GpuTier::Ultra
         } else if r.contains("7700") || r.contains("7600") || r.contains("6700") || r.contains("6600") || r.contains("rx 7") || r.contains("rx 6") || r.contains("rx 9") || r.contains("890m") || r.contains("780m") {
@@ -426,7 +440,7 @@ fn test_ffmpeg_encoder(ffmpeg_bin: &Path, encoder: &str) -> bool {
     .stdout(Stdio::null())
     .stderr(Stdio::null());
     apply_no_window(&mut cmd);
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    run_cmd_status_with_timeout(&mut cmd, Duration::from_secs(6))
 }
 
 fn test_ffmpeg_vulkan_libplacebo(ffmpeg_bin: &Path) -> bool {
@@ -450,7 +464,28 @@ fn test_ffmpeg_vulkan_libplacebo(ffmpeg_bin: &Path) -> bool {
     .stdout(Stdio::null())
     .stderr(Stdio::null());
     apply_no_window(&mut cmd);
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    run_cmd_status_with_timeout(&mut cmd, Duration::from_secs(6))
+}
+
+fn test_ffmpeg_filter_probe(ffmpeg_bin: &Path, extra_args: &[&str], vf: &str) -> bool {
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    cmd.args(extra_args);
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=320x180:d=0.1",
+        "-vf",
+        vf,
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    apply_no_window(&mut cmd);
+    run_cmd_status_with_timeout(&mut cmd, Duration::from_secs(6))
 }
 
 fn query_ffmpeg_filters(ffmpeg_bin: &Path) -> String {
@@ -544,21 +579,30 @@ pub fn probe_gpu_capabilities(
     caps.has_libplacebo = filter_list_contains(&filters, "libplacebo");
     caps.has_zscale = filter_list_contains(&filters, "zscale");
     caps.has_cas = filter_list_contains(&filters, "cas");
-    caps.has_deband = filter_list_contains(&filters, "gradfun") || filter_list_contains(&filters, "deband");
+    caps.has_gradfun = filter_list_contains(&filters, "gradfun");
+    caps.has_deband = filter_list_contains(&filters, "deband");
     caps.has_bwdif = filter_list_contains(&filters, "bwdif");
 
-    if caps.has_libplacebo {
+    if caps.has_libplacebo && caps.vendor != GpuVendor::Software {
         caps.vulkan_libplacebo_ok = test_ffmpeg_vulkan_libplacebo(ff);
     }
     // Check filter presence without triggering a 6s CUDA PTX JIT warmup during app startup
     if caps.hw_accel == HwAccel::NvencCuda {
         caps.has_scale_cuda = filter_list_contains(&filters, "scale_cuda");
     }
-    if caps.hw_accel == HwAccel::Amf {
-        caps.has_sr_amf = filter_list_contains(&filters, "sr_amf");
+    if caps.hw_accel == HwAccel::Amf && filter_list_contains(&filters, "sr_amf") {
+        caps.has_sr_amf = test_ffmpeg_filter_probe(
+            ff,
+            &["-init_hw_device", "d3d11va=amf", "-filter_hw_device", "amf"],
+            "format=nv12,hwupload,sr_amf=w=640:h=360:algorithm=sr1-1:sharpness=0.35,hwdownload,format=nv12",
+        );
     }
-    if caps.hw_accel == HwAccel::Qsv {
-        caps.has_vpp_qsv = filter_list_contains(&filters, "vpp_qsv");
+    if caps.hw_accel == HwAccel::Qsv && filter_list_contains(&filters, "vpp_qsv") {
+        caps.has_vpp_qsv = test_ffmpeg_filter_probe(
+            ff,
+            &["-init_hw_device", "qsv=qsv:hw", "-filter_hw_device", "qsv"],
+            "format=nv12,hwupload=extra_hw_frames=16,vpp_qsv=w=640:h=360:scale_mode=hq:detail=20,hwdownload,format=nv12",
+        );
     }
 
     caps.probed = true;
@@ -739,6 +783,34 @@ impl LocalUpscaleSettings {
     }
 }
 
+fn write_shader_atomic(dst: &Path, bytes: &[u8]) -> bool {
+    if let Ok(meta) = fs::metadata(dst)
+        && meta.is_file()
+        && meta.len() == bytes.len() as u64
+        && let Ok(existing) = fs::read(dst)
+        && existing == bytes
+    {
+        return true;
+    }
+    let Some(parent) = dst.parent() else {
+        return false;
+    };
+    let tmp = parent.join(format!(".shader_{}.tmp", &Uuid::new_v4().simple().to_string()[..8]));
+    if fs::write(&tmp, bytes).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    if fs::rename(&tmp, dst).is_err() {
+        // Fallback on Windows when destination exists and rename doesn't replace
+        if fs::write(dst, bytes).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    true
+}
+
 /// Stages individual `.glsl` files into `temp_dir/shaders/` and returns the ordered list of
 /// shader file paths to load into `libmpv`'s `glsl-shaders` property.
 pub fn stage_mpv_shaders(
@@ -796,7 +868,7 @@ pub fn stage_mpv_shaders(
     let mut out = Vec::new();
     for (fname, content) in files {
         let dst = shader_dir.join(fname);
-        if !dst.is_file() && fs::write(&dst, content.as_bytes()).is_err() {
+        if !write_shader_atomic(&dst, content.as_bytes()) {
             continue;
         }
         out.push(dst);
@@ -809,10 +881,23 @@ pub fn stage_mpv_shaders(
             "#define curve_height    1.0",
             &format!("#define curve_height    {strength:.2}"),
         );
-        // Include quantized strength in filename so mpv always reloads when the slider moves live!
+        // Include quantized strength in filename so mpv always reloads when the slider moves live,
+        // and prune older quantized files so slider drags do not accumulate hundreds of temp files.
         let q = (strength * 100.0).round() as u32;
-        let dst = shader_dir.join(format!("adaptive_sharpen_{q}.glsl"));
-        if fs::write(&dst, tuned.as_bytes()).is_ok() {
+        let current_name = format!("adaptive_sharpen_{q}.glsl");
+        if let Ok(entries) = fs::read_dir(&shader_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.starts_with("adaptive_sharpen_")
+                    && name.ends_with(".glsl")
+                    && name != current_name
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        let dst = shader_dir.join(&current_name);
+        if write_shader_atomic(&dst, tuned.as_bytes()) {
             out.push(dst);
         }
     }
@@ -835,7 +920,15 @@ pub fn stage_tv_libplacebo_shader(temp_dir: &Path, quality: TvUpscaleQuality, ca
             };
             (s, 0.55f32)
         }
-        TvUpscaleQuality::OldRipRescue => (SHADER_ARTCNN_C4F32_DS, 0.85f32),
+        TvUpscaleQuality::OldRipRescue => {
+            // Avoid stalling real-time 4K TV encoding on Low-tier GPUs with ArtCNN_C4F32_DS
+            let s = if caps.tier == GpuTier::Low {
+                SHADER_ARTCNN_C4F16
+            } else {
+                SHADER_ARTCNN_C4F32_DS
+            };
+            (s, 0.85f32)
+        }
     };
 
     let adaptive = SHADER_ADAPTIVE_SHARPEN.replace(
@@ -851,7 +944,9 @@ pub fn stage_tv_libplacebo_shader(temp_dir: &Path, quality: TvUpscaleQuality, ca
         TvUpscaleQuality::OldRipRescue => "tv_old_rip_rescue.glsl",
     };
     let dst = shader_dir.join(fname);
-    fs::write(&dst, combined.as_bytes()).ok()?;
+    if !write_shader_atomic(&dst, combined.as_bytes()) {
+        return None;
+    }
     Some(format!("shaders/{fname}"))
 }
 
@@ -1026,6 +1121,11 @@ mod tests {
         );
         assert_eq!(
             classify_gpu("Intel", "Intel(R) Arc(TM) A770 Graphics"),
+            (GpuVendor::Intel, GpuTier::High)
+        );
+        // Regression: "Intel Corporation" contains substring "ati" and must NOT classify as AMD!
+        assert_eq!(
+            classify_gpu("Intel Corporation", "Intel(R) Arc(TM) A770 Graphics"),
             (GpuVendor::Intel, GpuTier::High)
         );
         assert_eq!(

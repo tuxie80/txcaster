@@ -103,6 +103,8 @@ fn main() -> eframe::Result<()> {
     // when a compositor unredirects fullscreen windows. (Wayland is tear-free by protocol.)
     // Also force `LC_NUMERIC=C` before winit / GTK3 call `setlocale(LC_ALL, "")`, because
     // `libmpv`'s `mpv_create()` refuses to initialize under comma-decimal locales (e.g. `cs_CZ`).
+    // Note: POSIX gives `LC_ALL` precedence over `LC_NUMERIC`, so if `LC_ALL` is set we preserve
+    // it into `LANG`/`LC_MESSAGES` and remove `LC_ALL` while still single-threaded.
     #[cfg(target_os = "linux")]
     {
         if std::env::var_os("__GL_SYNC_TO_VBLANK").is_none() {
@@ -112,8 +114,19 @@ fn main() -> eframe::Result<()> {
         if std::env::var_os("vblank_mode").is_none() {
             unsafe { std::env::set_var("vblank_mode", "3") };
         }
+        if let Some(lc_all) = std::env::var_os("LC_ALL").filter(|v| !v.is_empty()) {
+            if std::env::var_os("LANG").is_none_or(|v| v.is_empty()) {
+                unsafe { std::env::set_var("LANG", &lc_all) };
+            }
+            if std::env::var_os("LC_MESSAGES").is_none_or(|v| v.is_empty()) {
+                unsafe { std::env::set_var("LC_MESSAGES", &lc_all) };
+            }
+            unsafe { std::env::remove_var("LC_ALL") };
+        }
         unsafe { std::env::set_var("LC_NUMERIC", "C") };
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mpv_player::ensure_c_numeric_locale_startup();
 
     let options = eframe::NativeOptions {
         viewport,

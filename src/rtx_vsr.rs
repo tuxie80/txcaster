@@ -50,7 +50,9 @@ pub fn probe_hardware_vsr() -> HardwareVsrProbe {
 
 #[cfg(windows)]
 mod win_impl {
+    use std::cell::Cell;
     use std::ffi::c_void;
+    use std::marker::PhantomData;
     use std::mem::{ManuallyDrop, size_of};
     use std::ptr;
 
@@ -101,6 +103,8 @@ mod win_impl {
     const VENDOR_NVIDIA: u32 = 0x10DE;
     const VENDOR_INTEL: u32 = 0x8086;
 
+    const MAX_VSR_DIM: u32 = 16_384;
+
     #[repr(C)]
     struct NvidiaVsrExt {
         version: u32,
@@ -111,7 +115,34 @@ mod win_impl {
     #[repr(C)]
     struct IntelVpeExt {
         function: u32,
+        #[cfg(target_pointer_width = "64")]
+        _pad: u32,
         param: *mut u32,
+    }
+
+    impl IntelVpeExt {
+        fn new(function: u32, param: *mut u32) -> Self {
+            Self {
+                function,
+                #[cfg(target_pointer_width = "64")]
+                _pad: 0,
+                param,
+            }
+        }
+    }
+
+    /// RAII guard guaranteeing `ID3D11DeviceContext::Unmap` runs even on early error or panic.
+    struct MappedSubresourceGuard<'a> {
+        context: &'a ID3D11DeviceContext,
+        resource: &'a ID3D11Resource,
+    }
+
+    impl Drop for MappedSubresourceGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                self.context.Unmap(self.resource, 0);
+            }
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,20 +159,27 @@ mod win_impl {
             }
         }
 
-        pub fn frame_bytes(self, w: u32, h: u32) -> usize {
+        pub fn checked_frame_bytes(self, w: u32, h: u32) -> Option<usize> {
+            let pixels = (w as usize).checked_mul(h as usize)?;
             match self {
-                VsrOutputFormat::Nv12 => (w as usize) * (h as usize) * 3 / 2,
-                VsrOutputFormat::Bgra => (w as usize) * (h as usize) * 4,
+                VsrOutputFormat::Nv12 => pixels.checked_mul(3).map(|n| n / 2),
+                VsrOutputFormat::Bgra => pixels.checked_mul(4),
             }
+        }
+
+        pub fn frame_bytes(self, w: u32, h: u32) -> usize {
+            self.checked_frame_bytes(w, h).unwrap_or(0)
         }
     }
 
-    fn find_best_vsr_adapter() -> Result<(IDXGIAdapter1, u32, String), String> {
+    /// Returns all candidate hardware DXGI adapters prioritized NVIDIA first, then Intel, so hybrid
+    /// or dual-GPU PCs fall through from non-RTX NVIDIA cards to Intel Iris Xe / Arc or secondary RTX.
+    fn find_vsr_adapters() -> Result<Vec<(IDXGIAdapter1, u32, String)>, String> {
         unsafe {
             let factory: IDXGIFactory1 =
                 CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
-            let mut nvidia_cand: Option<(IDXGIAdapter1, u32, String)> = None;
-            let mut intel_cand: Option<(IDXGIAdapter1, u32, String)> = None;
+            let mut nvidia_cands: Vec<(IDXGIAdapter1, u32, String)> = Vec::new();
+            let mut intel_cands: Vec<(IDXGIAdapter1, u32, String)> = Vec::new();
 
             for idx in 0..16u32 {
                 let Ok(adapter) = factory.EnumAdapters1(idx) else {
@@ -162,20 +200,35 @@ mod win_impl {
                     .trim()
                     .to_string();
 
-                if desc.VendorId == VENDOR_NVIDIA && nvidia_cand.is_none() {
-                    nvidia_cand = Some((adapter, desc.VendorId, name));
-                } else if desc.VendorId == VENDOR_INTEL && intel_cand.is_none() {
-                    intel_cand = Some((adapter, desc.VendorId, name));
+                if desc.VendorId == VENDOR_NVIDIA {
+                    nvidia_cands.push((adapter, desc.VendorId, name));
+                } else if desc.VendorId == VENDOR_INTEL {
+                    intel_cands.push((adapter, desc.VendorId, name));
                 }
             }
 
-            nvidia_cand
-                .or(intel_cand)
-                .ok_or_else(|| "No NVIDIA or Intel DXGI hardware adapter found.".to_string())
+            nvidia_cands.extend(intel_cands);
+            if nvidia_cands.is_empty() {
+                Err("No NVIDIA or Intel DXGI hardware adapter found.".to_string())
+            } else {
+                Ok(nvidia_cands)
+            }
         }
     }
 
+    fn validate_vsr_dims(w: u32, h: u32, label: &str) -> Result<(), String> {
+        if w == 0 || h == 0 || w > MAX_VSR_DIM || h > MAX_VSR_DIM {
+            return Err(format!("Invalid VSR {label} dimensions: {w}x{h}"));
+        }
+        if (w & 1) != 0 || (h & 1) != 0 {
+            return Err(format!("VSR {label} dimensions must be even for NV12: {w}x{h}"));
+        }
+        Ok(())
+    }
+
     /// Offscreen Direct3D 11 Video Processor with NVIDIA RTX VSR / Intel VSR enabled.
+    /// Fields are ordered so child views/textures drop before `video_proc`, `video_ctx`, `context`,
+    /// and `_device` for clean reverse-creation COM teardown.
     pub struct D3D11VsrProcessor {
         pub mode: HardwareVsrMode,
         pub adapter_name: String,
@@ -186,23 +239,60 @@ mod win_impl {
         pub out_fmt: VsrOutputFormat,
         frame_index: u32,
 
-        _device: ID3D11Device,
-        context: ID3D11DeviceContext,
-        _video_dev: ID3D11VideoDevice,
-        video_ctx: ID3D11VideoContext,
-        _vp_enum: ID3D11VideoProcessorEnumerator,
-        video_proc: ID3D11VideoProcessor,
-        upload_tex: ID3D11Texture2D,
-        input_tex: ID3D11Texture2D,
+        // Cached ID3D11Resource interfaces (avoid 4 QueryInterface/Release calls per frame)
+        upload_res: ID3D11Resource,
+        input_res: ID3D11Resource,
+        out_res: ID3D11Resource,
+        rb_res: ID3D11Resource,
         input_view: ID3D11VideoProcessorInputView,
-        output_tex: ID3D11Texture2D,
         output_view: ID3D11VideoProcessorOutputView,
-        readback_tex: ID3D11Texture2D,
+        _upload_tex: ID3D11Texture2D,
+        _input_tex: ID3D11Texture2D,
+        _output_tex: ID3D11Texture2D,
+        _readback_tex: ID3D11Texture2D,
+        video_proc: ID3D11VideoProcessor,
+        _vp_enum: ID3D11VideoProcessorEnumerator,
+        video_ctx: ID3D11VideoContext,
+        _video_dev: ID3D11VideoDevice,
+        context: ID3D11DeviceContext,
+        _device: ID3D11Device,
+        // Enforce !Sync at compile time because ID3D11DeviceContext is not thread-safe for concurrent access.
+        _not_sync: PhantomData<Cell<()>>,
     }
 
     impl D3D11VsrProcessor {
         pub fn new(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, fps: f64) -> Result<Self, String> {
-            let (adapter, vendor_id, adapter_name) = find_best_vsr_adapter()?;
+            validate_vsr_dims(src_w, src_h, "input")?;
+            validate_vsr_dims(dst_w, dst_h, "output")?;
+            let _ = VsrOutputFormat::Nv12
+                .checked_frame_bytes(src_w, src_h)
+                .ok_or("Input frame size overflow")?;
+            let _ = VsrOutputFormat::Bgra
+                .checked_frame_bytes(dst_w, dst_h)
+                .ok_or("Output frame size overflow")?;
+
+            let adapters = find_vsr_adapters()?;
+            let mut last_err = String::from("No compatible VSR adapter initialized.");
+            for (adapter, vendor_id, adapter_name) in adapters {
+                match Self::new_on_adapter(adapter, vendor_id, adapter_name, src_w, src_h, dst_w, dst_h, fps) {
+                    Ok(proc) => return Ok(proc),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn new_on_adapter(
+            adapter: IDXGIAdapter1,
+            vendor_id: u32,
+            adapter_name: String,
+            src_w: u32,
+            src_h: u32,
+            dst_w: u32,
+            dst_h: u32,
+            fps: f64,
+        ) -> Result<Self, String> {
             let dxgi_adapter: IDXGIAdapter = adapter
                 .cast()
                 .map_err(|e| format!("Cast IDXGIAdapter failed: {e}"))?;
@@ -236,7 +326,8 @@ mod win_impl {
                     .cast()
                     .map_err(|e| format!("ID3D11VideoContext unavailable: {e}"))?;
 
-                let fps_num = ((fps.clamp(10.0, 120.0) * 1000.0).round() as u32).max(10_000);
+                let safe_fps = if fps.is_finite() { fps.clamp(10.0, 120.0) } else { 25.0 };
+                let fps_num = ((safe_fps * 1000.0).round() as u32).max(10_000);
                 let rate = DXGI_RATIONAL {
                     Numerator: fps_num,
                     Denominator: 1000,
@@ -286,6 +377,9 @@ mod win_impl {
                     .map_err(|e| format!("Create upload staging texture failed: {e}"))?;
                 let upload_tex = upload_tex_opt.ok_or("upload_tex null")?;
 
+                let upload_res: ID3D11Resource = upload_tex
+                    .cast()
+                    .map_err(|e| format!("upload_tex cast failed: {e}"))?;
                 let input_res: ID3D11Resource = input_tex
                     .cast()
                     .map_err(|e| format!("input_tex cast failed: {e}"))?;
@@ -313,6 +407,12 @@ mod win_impl {
                 // Prefer NV12 output (half PCIe bandwidth & native NVENC format), fallback to BGRA
                 let (out_fmt, output_tex, output_view, readback_tex) =
                     create_output_surfaces(&device, &video_dev, &vp_enum, dst_w, dst_h)?;
+                let out_res: ID3D11Resource = output_tex
+                    .cast()
+                    .map_err(|e| format!("output_tex cast failed: {e}"))?;
+                let rb_res: ID3D11Resource = readback_tex
+                    .cast()
+                    .map_err(|e| format!("readback_tex cast failed: {e}"))?;
 
                 // Configure progressive rects & accurate BT.601/BT.709 color space
                 video_ctx.VideoProcessorSetStreamFrameFormat(
@@ -374,10 +474,7 @@ mod win_impl {
                     HardwareVsrMode::NvidiaRtxVsr
                 } else if vendor_id == VENDOR_INTEL {
                     let mut v_ver: u32 = 3;
-                    let ext_ver = IntelVpeExt {
-                        function: 0x01,
-                        param: &mut v_ver,
-                    };
+                    let ext_ver = IntelVpeExt::new(0x01, &mut v_ver);
                     let hr1 = video_ctx.VideoProcessorSetOutputExtension(
                         &video_proc,
                         &INTEL_VPE_INTERFACE_GUID,
@@ -389,10 +486,7 @@ mod win_impl {
                     }
 
                     let mut v_mode: u32 = 1;
-                    let ext_mode = IntelVpeExt {
-                        function: 0x20,
-                        param: &mut v_mode,
-                    };
+                    let ext_mode = IntelVpeExt::new(0x20, &mut v_mode);
                     let hr2 = video_ctx.VideoProcessorSetOutputExtension(
                         &video_proc,
                         &INTEL_VPE_INTERFACE_GUID,
@@ -404,10 +498,7 @@ mod win_impl {
                     }
 
                     let mut v_scale: u32 = 2;
-                    let ext_scale = IntelVpeExt {
-                        function: 0x37,
-                        param: &mut v_scale,
-                    };
+                    let ext_scale = IntelVpeExt::new(0x37, &mut v_scale);
                     let hr3 = video_ctx.VideoProcessorSetStreamExtension(
                         &video_proc,
                         0,
@@ -432,18 +523,23 @@ mod win_impl {
                     dst_h,
                     out_fmt,
                     frame_index: 0,
-                    _device: device,
-                    context,
-                    _video_dev: video_dev,
-                    video_ctx,
-                    _vp_enum: vp_enum,
-                    video_proc,
-                    upload_tex,
-                    input_tex,
+                    upload_res,
+                    input_res,
+                    out_res,
+                    rb_res,
                     input_view,
-                    output_tex,
                     output_view,
-                    readback_tex,
+                    _upload_tex: upload_tex,
+                    _input_tex: input_tex,
+                    _output_tex: output_tex,
+                    _readback_tex: readback_tex,
+                    video_proc,
+                    _vp_enum: vp_enum,
+                    video_ctx,
+                    _video_dev: video_dev,
+                    context,
+                    _device: device,
+                    _not_sync: PhantomData,
                 })
             }
         }
@@ -451,45 +547,58 @@ mod win_impl {
         /// Processes a single packed NV12 input frame on the GPU Tensor Cores via `VideoProcessorBlt`
         /// and writes the upscaled packed frame into `dst_buf`.
         pub fn process_frame(&mut self, src_nv12: &[u8], dst_buf: &mut [u8]) -> Result<(), String> {
-            let expected_in = (self.src_w as usize) * (self.src_h as usize) * 3 / 2;
-            let expected_out = self.out_fmt.frame_bytes(self.dst_w, self.dst_h);
+            let expected_in = VsrOutputFormat::Nv12
+                .checked_frame_bytes(self.src_w, self.src_h)
+                .ok_or("Input frame size overflow")?;
+            let expected_out = self
+                .out_fmt
+                .checked_frame_bytes(self.dst_w, self.dst_h)
+                .ok_or("Output frame size overflow")?;
             if src_nv12.len() < expected_in || dst_buf.len() < expected_out {
                 return Err("VSR frame buffer size mismatch.".to_string());
             }
 
             unsafe {
                 // 1. Upload packed NV12 -> staging texture (row-by-row respecting GPU RowPitch)
-                let upload_res: ID3D11Resource = self.upload_tex.cast().map_err(|e| format!("{e}"))?;
-                let input_res: ID3D11Resource = self.input_tex.cast().map_err(|e| format!("{e}"))?;
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
-                    .Map(&upload_res, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
+                    .Map(&self.upload_res, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))
                     .map_err(|e| format!("Map upload staging failed: {e}"))?;
-
-                let row_pitch = mapped.RowPitch as usize;
-                let sw = self.src_w as usize;
-                let sh = self.src_h as usize;
-                let dst_ptr = mapped.pData as *mut u8;
-                // Y plane
-                for y in 0..sh {
-                    ptr::copy_nonoverlapping(
-                        src_nv12.as_ptr().add(y * sw),
-                        dst_ptr.add(y * row_pitch),
-                        sw,
-                    );
+                {
+                    let _unmap_guard = MappedSubresourceGuard {
+                        context: &self.context,
+                        resource: &self.upload_res,
+                    };
+                    let row_pitch = mapped.RowPitch as usize;
+                    let sw = self.src_w as usize;
+                    let sh = self.src_h as usize;
+                    if mapped.pData.is_null() || row_pitch < sw {
+                        return Err(format!(
+                            "Invalid upload staging map (null={}, row_pitch={row_pitch}, width={sw})",
+                            mapped.pData.is_null()
+                        ));
+                    }
+                    let dst_ptr = mapped.pData as *mut u8;
+                    // Y plane
+                    for y in 0..sh {
+                        ptr::copy_nonoverlapping(
+                            src_nv12.as_ptr().add(y * sw),
+                            dst_ptr.add(y * row_pitch),
+                            sw,
+                        );
+                    }
+                    // Interleaved UV plane
+                    let uv_src_base = sw * sh;
+                    let uv_dst_base = sh * row_pitch;
+                    for y in 0..(sh / 2) {
+                        ptr::copy_nonoverlapping(
+                            src_nv12.as_ptr().add(uv_src_base + y * sw),
+                            dst_ptr.add(uv_dst_base + y * row_pitch),
+                            sw,
+                        );
+                    }
                 }
-                // Interleaved UV plane
-                let uv_src_base = sw * sh;
-                let uv_dst_base = sh * row_pitch;
-                for y in 0..(sh / 2) {
-                    ptr::copy_nonoverlapping(
-                        src_nv12.as_ptr().add(uv_src_base + y * sw),
-                        dst_ptr.add(uv_dst_base + y * row_pitch),
-                        sw,
-                    );
-                }
-                self.context.Unmap(&upload_res, 0);
-                self.context.CopyResource(&input_res, &upload_res);
+                self.context.CopyResource(&self.input_res, &self.upload_res);
 
                 // 2. Execute RTX VSR / Intel VSR hardware blit on Tensor Cores
                 let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
@@ -517,51 +626,63 @@ mod win_impl {
                 blt_res.map_err(|e| format!("VideoProcessorBlt failed: {e}"))?;
 
                 // 3. Copy upscaled GPU output -> readback staging texture -> packed CPU slice
-                let out_res: ID3D11Resource = self.output_tex.cast().map_err(|e| format!("{e}"))?;
-                let rb_res: ID3D11Resource = self.readback_tex.cast().map_err(|e| format!("{e}"))?;
-                self.context.CopyResource(&rb_res, &out_res);
+                self.context.CopyResource(&self.rb_res, &self.out_res);
 
                 let mut rb_mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
-                    .Map(&rb_res, 0, D3D11_MAP_READ, 0, Some(&mut rb_mapped))
+                    .Map(&self.rb_res, 0, D3D11_MAP_READ, 0, Some(&mut rb_mapped))
                     .map_err(|e| format!("Map readback staging failed: {e}"))?;
-
-                let out_pitch = rb_mapped.RowPitch as usize;
-                let src_ptr = rb_mapped.pData as *const u8;
-                let dw = self.dst_w as usize;
-                let dh = self.dst_h as usize;
-
-                match self.out_fmt {
-                    VsrOutputFormat::Nv12 => {
-                        for y in 0..dh {
-                            ptr::copy_nonoverlapping(
-                                src_ptr.add(y * out_pitch),
-                                dst_buf.as_mut_ptr().add(y * dw),
-                                dw,
-                            );
-                        }
-                        let uv_src = dh * out_pitch;
-                        let uv_dst = dw * dh;
-                        for y in 0..(dh / 2) {
-                            ptr::copy_nonoverlapping(
-                                src_ptr.add(uv_src + y * out_pitch),
-                                dst_buf.as_mut_ptr().add(uv_dst + y * dw),
-                                dw,
-                            );
-                        }
+                {
+                    let _unmap_guard = MappedSubresourceGuard {
+                        context: &self.context,
+                        resource: &self.rb_res,
+                    };
+                    let out_pitch = rb_mapped.RowPitch as usize;
+                    let dw = self.dst_w as usize;
+                    let dh = self.dst_h as usize;
+                    let min_row_bytes = match self.out_fmt {
+                        VsrOutputFormat::Nv12 => dw,
+                        VsrOutputFormat::Bgra => dw * 4,
+                    };
+                    if rb_mapped.pData.is_null() || out_pitch < min_row_bytes {
+                        return Err(format!(
+                            "Invalid readback staging map (null={}, out_pitch={out_pitch}, row_bytes={min_row_bytes})",
+                            rb_mapped.pData.is_null()
+                        ));
                     }
-                    VsrOutputFormat::Bgra => {
-                        let row_bytes = dw * 4;
-                        for y in 0..dh {
-                            ptr::copy_nonoverlapping(
-                                src_ptr.add(y * out_pitch),
-                                dst_buf.as_mut_ptr().add(y * row_bytes),
-                                row_bytes,
-                            );
+                    let src_ptr = rb_mapped.pData as *const u8;
+
+                    match self.out_fmt {
+                        VsrOutputFormat::Nv12 => {
+                            for y in 0..dh {
+                                ptr::copy_nonoverlapping(
+                                    src_ptr.add(y * out_pitch),
+                                    dst_buf.as_mut_ptr().add(y * dw),
+                                    dw,
+                                );
+                            }
+                            let uv_src = dh * out_pitch;
+                            let uv_dst = dw * dh;
+                            for y in 0..(dh / 2) {
+                                ptr::copy_nonoverlapping(
+                                    src_ptr.add(uv_src + y * out_pitch),
+                                    dst_buf.as_mut_ptr().add(uv_dst + y * dw),
+                                    dw,
+                                );
+                            }
+                        }
+                        VsrOutputFormat::Bgra => {
+                            let row_bytes = dw * 4;
+                            for y in 0..dh {
+                                ptr::copy_nonoverlapping(
+                                    src_ptr.add(y * out_pitch),
+                                    dst_buf.as_mut_ptr().add(y * row_bytes),
+                                    row_bytes,
+                                );
+                            }
                         }
                     }
                 }
-                self.context.Unmap(&rb_res, 0);
             }
             Ok(())
         }

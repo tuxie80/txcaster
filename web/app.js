@@ -14,9 +14,12 @@
 
   // ---- scrollspy ----
   var links = slice(document.querySelectorAll('.nav-links a'))
-    .filter(function (a) { return (a.getAttribute('href') || '').charAt(0) === '#'; });
+    .filter(function (a) {
+      var href = a.getAttribute('href') || '';
+      return href.charAt(0) === '#' && href.length > 1;
+    });
   var sections = links
-    .map(function (a) { return document.querySelector(a.getAttribute('href')); })
+    .map(function (a) { return document.getElementById(a.getAttribute('href').slice(1)); })
     .filter(Boolean);
 
   if ('IntersectionObserver' in window) {
@@ -94,8 +97,8 @@
       if (next) next.hidden = true;
       if (count) count.hidden = true;
     } else {
-      prev.addEventListener('click', function () { show(idx - 1); });
-      next.addEventListener('click', function () { show(idx + 1); });
+      if (prev) prev.addEventListener('click', function () { show(idx - 1); });
+      if (next) next.addEventListener('click', function () { show(idx + 1); });
       pane.addEventListener('keydown', function (e) {
         if (e.key === 'ArrowLeft') { e.preventDefault(); show(idx - 1); }
         else if (e.key === 'ArrowRight') { e.preventDefault(); show(idx + 1); }
@@ -126,7 +129,16 @@
       range.selectNodeContents(code);
       sel.removeAllRanges();
       sel.addRange(range);
-      feedback();
+      var copied = false;
+      try {
+        copied = document.execCommand('copy');
+      } catch (_) {
+        copied = false;
+      }
+      if (copied) {
+        sel.removeAllRanges();
+        feedback();
+      }
     }
     btn.addEventListener('click', function () {
       var text = code.textContent;
@@ -145,7 +157,7 @@
     var ctx = canvas.getContext('2d');
     var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     var dpr = Math.min(window.devicePixelRatio || 1, 2);
-    var W = 0, H = 0, raf = 0;
+    var W = 0, H = 0, raf = 0, lastTime = 0;
     var glyphs = [];
     var mouse = { x: -1e4, y: -1e4 };
 
@@ -287,6 +299,9 @@
 
     function tick(now) {
       raf = 0;
+      var dt = lastTime ? Math.min(Math.max((now - lastTime) / 16.6667, 0.25), 2.5) : 1.0;
+      lastTime = now;
+      var damp = Math.pow(0.90, dt);
       var R = 110, R2 = R * R;
       for (var gi = 0; gi < glyphs.length; gi++) {
         var g = glyphs[gi];
@@ -298,21 +313,29 @@
           var d2 = dx * dx + dy * dy;
           if (d2 < R2 && d2 > 0.01) {
             var d = Math.sqrt(d2);
-            var f = (1 - d / R) * 1.5;
+            var f = (1 - d / R) * 1.5 * dt;
             p.vx += (dx / d) * f;
             p.vy += (dy / d) * f;
           }
-          p.vx = (p.vx + (hx - p.x) * 0.016) * 0.90;
-          p.vy = (p.vy + (hy - p.y) * 0.016) * 0.90;
-          p.x += p.vx; p.y += p.vy;
+          p.vx = (p.vx + (hx - p.x) * 0.016 * dt) * damp;
+          p.vy = (p.vy + (hy - p.y) * 0.016 * dt) * damp;
+          p.x += p.vx * dt; p.y += p.vy * dt;
         }
       }
       draw(now);
       raf = requestAnimationFrame(tick);
     }
 
-    function start() { if (!raf && !reduced && !document.hidden) raf = requestAnimationFrame(tick); }
-    function stop() { if (raf) { cancelAnimationFrame(raf); raf = 0; } }
+    function start() {
+      if (!raf && !reduced && !document.hidden) {
+        lastTime = 0;
+        raf = requestAnimationFrame(tick);
+      }
+    }
+    function stop() {
+      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      lastTime = 0;
+    }
 
     window.addEventListener('pointermove', function (e) { mouse.x = e.clientX; mouse.y = e.clientY; }, { passive: true });
     document.addEventListener('pointerleave', function () { mouse.x = -1e4; mouse.y = -1e4; });
@@ -331,19 +354,32 @@
   var lbImg = document.getElementById('lbImg');
   var lbPrev = document.getElementById('lbPrev');
   var lbNext = document.getElementById('lbNext');
+  var closeBtn = document.getElementById('lbClose');
   var lbList = [];
   var current = 0;
+  var lastTrigger = null;
 
-  function showCurrent() { lbImg.src = lbList[current].getAttribute('data-lightbox'); }
-  function open(list, i) {
+  function showCurrent() {
+    var item = lbList[current];
+    if (!lbImg || !item) return;
+    var src = item.getAttribute('data-lightbox');
+    if (src) lbImg.src = src;
+    var thumbImg = item.querySelector('img');
+    var caption = item.querySelector('figcaption');
+    lbImg.alt = (thumbImg && thumbImg.alt) || (caption && caption.textContent.trim()) || '';
+  }
+  function open(list, i, trigger) {
+    if (!lb || !lbImg || !list.length) return;
+    lastTrigger = trigger || document.activeElement;
     lbList = list;
     current = (i + list.length) % list.length;
     showCurrent();
     lb.hidden = false;
     document.body.style.overflow = 'hidden';
     var multi = list.length > 1;
-    lbPrev.style.display = multi ? '' : 'none';
-    lbNext.style.display = multi ? '' : 'none';
+    if (lbPrev) lbPrev.style.display = multi ? '' : 'none';
+    if (lbNext) lbNext.style.display = multi ? '' : 'none';
+    if (closeBtn) closeBtn.focus();
   }
   function step(d) {
     if (lbList.length < 2) return;
@@ -351,19 +387,26 @@
     showCurrent();
   }
   function close() {
+    if (!lb) return;
     lb.hidden = true;
-    lbImg.src = '';
+    if (lbImg) {
+      lbImg.removeAttribute('src');
+      lbImg.alt = '';
+    }
     document.body.style.overflow = '';
+    if (lastTrigger && typeof lastTrigger.focus === 'function') {
+      lastTrigger.focus();
+    }
+    lastTrigger = null;
   }
 
   slice(document.querySelectorAll('[data-lightbox]')).forEach(function (el) {
     el.addEventListener('click', function () {
       var pane = el.closest('.shot-pane');
       var list = pane ? slice(pane.querySelectorAll('[data-lightbox]')) : [el];
-      open(list, list.indexOf(el));
+      open(list, list.indexOf(el), el);
     });
   });
-  var closeBtn = document.getElementById('lbClose');
   if (closeBtn) closeBtn.addEventListener('click', close);
   if (lbPrev) lbPrev.addEventListener('click', function (e) { e.stopPropagation(); step(-1); });
   if (lbNext) lbNext.addEventListener('click', function (e) { e.stopPropagation(); step(1); });

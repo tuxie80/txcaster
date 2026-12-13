@@ -42,6 +42,9 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let ppp = painter.pixels_per_point().max(1.0);
     let c = snap_pos(rect.center(), ppp);
     let s = rect.width().min(rect.height());
+    if !s.is_finite() || s <= 0.0 {
+        return;
+    }
     let sw = ((s * 0.115).clamp(1.3, 2.0) * ppp).round().max(1.0) / ppp;
     let stroke = Stroke::new(sw, color);
 
@@ -145,9 +148,8 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 pos2(r.left() + r.width() * 0.48, r.top() + r.height() * 0.22),
                 pos2(r.right(), r.top() + r.height() * 0.22),
                 pos2(r.right(), r.bottom()),
-                pos2(r.left(), r.bottom()),
             ];
-            painter.add(Shape::line(pts, stroke));
+            painter.add(Shape::closed_line(pts, stroke));
         }
         Icon::Subtitles => {
             let r = snap_rect(Rect::from_center_size(c, vec2(s * 0.82, s * 0.58)), ppp);
@@ -172,17 +174,20 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
         }
         Icon::Audio => {
-            // Speaker cone + two soundwave arcs
+            // Strictly convex speaker body (rect) + flared cone (trapezoid) + two soundwave arcs
             let sx = c.x - s * 0.36;
-            let spk = vec![
+            let body = Rect::from_min_max(
                 pos2(sx, c.y - s * 0.14),
+                pos2(sx + s * 0.18, c.y + s * 0.14),
+            );
+            painter.rect_filled(body, 0.5, color);
+            let cone = vec![
                 pos2(sx + s * 0.18, c.y - s * 0.14),
                 pos2(sx + s * 0.38, c.y - s * 0.32),
                 pos2(sx + s * 0.38, c.y + s * 0.32),
                 pos2(sx + s * 0.18, c.y + s * 0.14),
-                pos2(sx, c.y + s * 0.14),
             ];
-            painter.add(Shape::convex_polygon(spk, color, Stroke::NONE));
+            painter.add(Shape::convex_polygon(cone, color, Stroke::NONE));
             let origin = pos2(sx + s * 0.40, c.y);
             for rad in [s * 0.18, s * 0.32] {
                 let mut arc = Vec::with_capacity(9);
@@ -269,15 +274,18 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::VolumeMute => {
             let sx = c.x - s * 0.36;
-            let spk = vec![
+            let body = Rect::from_min_max(
                 pos2(sx, c.y - s * 0.14),
+                pos2(sx + s * 0.18, c.y + s * 0.14),
+            );
+            painter.rect_filled(body, 0.5, color);
+            let cone = vec![
                 pos2(sx + s * 0.18, c.y - s * 0.14),
                 pos2(sx + s * 0.38, c.y - s * 0.32),
                 pos2(sx + s * 0.38, c.y + s * 0.32),
                 pos2(sx + s * 0.18, c.y + s * 0.14),
-                pos2(sx, c.y + s * 0.14),
             ];
-            painter.add(Shape::convex_polygon(spk, color, Stroke::NONE));
+            painter.add(Shape::convex_polygon(cone, color, Stroke::NONE));
             let x0 = c.x + s * 0.12;
             let d = s * 0.16;
             painter.line_segment([pos2(x0, c.y - d), pos2(x0 + d * 2.0, c.y + d)], stroke);
@@ -293,14 +301,20 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([pos2(c.x, c.y + s * 0.06), pos2(c.x, c.y + s * 0.38)], stroke);
         }
         Icon::Moon => {
-            // Crescent moon for Night Mode audio normalization
-            let r = s * 0.32;
-            let mut pts = Vec::with_capacity(14);
+            // Closed crescent moon silhouette for Night Mode audio normalization
+            let r_outer = s * 0.34;
+            let r_inner = s * 0.26;
+            let inner_c = pos2(c.x + s * 0.14, c.y - s * 0.08);
+            let mut pts = Vec::with_capacity(22);
             for i in 0..=12 {
-                let a = 0.55 + (i as f32 / 12.0) * 4.5;
-                pts.push(pos2(c.x + r * a.cos(), c.y + r * a.sin()));
+                let a = 0.65 + (i as f32 / 12.0) * 4.25;
+                pts.push(pos2(c.x + r_outer * a.cos(), c.y + r_outer * a.sin()));
             }
-            painter.add(Shape::line(pts, stroke));
+            for i in (0..=8).rev() {
+                let a = 1.15 + (i as f32 / 8.0) * 3.15;
+                pts.push(pos2(inner_c.x + r_inner * a.cos(), inner_c.y + r_inner * a.sin()));
+            }
+            painter.add(Shape::closed_line(pts, stroke));
         }
         Icon::Camera => {
             // Snapshot camera icon
@@ -334,7 +348,13 @@ pub fn icon_button(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     if ui.is_rect_visible(rect) {
-        let fill = if resp.hovered() { hover_bg } else { bg };
+        let fill = if resp.is_pointer_button_down_on() {
+            hover_bg.gamma_multiply(0.85)
+        } else if resp.hovered() {
+            hover_bg
+        } else {
+            bg
+        };
         ui.painter().rect(
             rect,
             egui::CornerRadius::same(7),
@@ -344,5 +364,9 @@ pub fn icon_button(
         );
         draw(ui.painter(), rect.shrink(size * 0.22), icon, fg);
     }
-    resp.on_hover_text(tooltip)
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
 }
