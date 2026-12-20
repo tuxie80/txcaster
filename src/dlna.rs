@@ -821,7 +821,13 @@ pub fn build_didl_lite(
     seekable_bytes: bool,
     subtitle_url: Option<&str>,
 ) -> String {
-    let op_flag = if seekable_bytes { "01" } else { "00" };
+    let op_flag = if seekable_bytes {
+        "01"
+    } else if duration_sec > 0.0 {
+        "10"
+    } else {
+        "00"
+    };
     let ci_flag = if seekable_bytes { "0" } else { "1" };
     let dlna_flags = format!(
         "DLNA.ORG_OP={op_flag};DLNA.ORG_CI={ci_flag};DLNA.ORG_FLAGS=01700000000000000000000000000000"
@@ -1219,6 +1225,21 @@ mod tests {
         assert!(xml.contains("sec:CaptionInfoEx"));
         assert!(xml.contains("pv:subtitleFileUri"));
         assert!(xml.contains("01:30:00"));
+        assert!(xml.contains("DLNA.ORG_OP=01;DLNA.ORG_CI=0"));
+
+        // FFmpeg-transcoded stream with known duration advertises DLNA time-based seek (OP=10)
+        // so Samsung/LG/TCL TV remote FF/RW/Skip works instead of showing "Not available".
+        let xml_ff = build_didl_lite(
+            "Asterix",
+            "http://192.168.0.10:8200/video/abc.mkv",
+            "video/x-matroska",
+            4744.49,
+            None,
+            false,
+            None,
+        );
+        assert!(roxmltree::Document::parse(&xml_ff).is_ok());
+        assert!(xml_ff.contains("DLNA.ORG_OP=10;DLNA.ORG_CI=1"));
     }
 
     #[test]

@@ -12,6 +12,45 @@ use super::TxCasterApp;
 use super::types::{SubTelemetryMode, format_bitrate};
 
 impl TxCasterApp {
+    pub(super) fn ellipsize_to_width(
+        painter: &egui::Painter,
+        text: &str,
+        font_id: FontId,
+        max_width: f32,
+    ) -> (String, bool) {
+        if max_width <= 8.0 || text.is_empty() {
+            return (String::new(), !text.is_empty());
+        }
+        if painter
+            .layout_no_wrap(text.to_string(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= max_width
+        {
+            return (text.to_string(), false);
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let mut cand: String = chars[..mid].iter().collect();
+            cand.push('…');
+            let w = painter
+                .layout_no_wrap(cand, font_id.clone(), Color32::WHITE)
+                .size()
+                .x;
+            if w <= max_width {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let mut out: String = chars[..lo].iter().collect();
+        out.push('…');
+        (out, true)
+    }
+
     pub(super) fn draw_stream_telemetry(&self, ui: &mut egui::Ui) {
         if !self.ephemeral && !self.is_playback_active() {
             return;

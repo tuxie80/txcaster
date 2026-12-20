@@ -93,6 +93,8 @@ pub struct TxCasterApp {
     sub_extract_gen: u64,
     analyzing_media: bool,
     selected_audio: usize,
+    tv_audio_delay_ms: i32,
+    pending_tv_audio_sync: Option<Instant>,
     external_subtitle: Option<PreparedSubtitle>,
     extracted_mkv_subtitle: Option<(usize, PreparedSubtitle)>,
     sub_selection: SubSelection,
@@ -259,6 +261,8 @@ impl TxCasterApp {
             sub_extract_gen: 0,
             analyzing_media: false,
             selected_audio: 0,
+            tv_audio_delay_ms: 0,
+            pending_tv_audio_sync: None,
             external_subtitle: None,
             extracted_mkv_subtitle: None,
             sub_selection: SubSelection::None,
@@ -387,6 +391,7 @@ impl TxCasterApp {
         self.current_media = Some(MediaInfo {
             path: PathBuf::from(r"D:\Videos\19150364-uhd_3840_2160_60fps.mp4"),
             duration: 12.9,
+            start_time: 0.0,
             video_codec: "h264".to_string(),
             video_codec_tag: "avc1".to_string(),
             mp4_moov_at_end: false,
@@ -397,12 +402,14 @@ impl TxCasterApp {
             video_bitrate_bps: 25_096_386,
             audio_codec: "aac".to_string(),
             audio_channels: 2,
+            audio_sample_rate: 48_000,
             audio_bitrate_bps: 189_375,
             file_size: 40_630_393,
             audio_tracks: vec![AudioTrack {
                 audio_index: 0,
                 codec_name: "aac".into(),
                 channels: 2,
+                sample_rate: 48_000,
                 bitrate_bps: 189_375,
                 language: "und".into(),
                 title: "Stereo 48kHz".into(),
@@ -540,13 +547,17 @@ impl eframe::App for TxCasterApp {
         self.maybe_flush_prefs();
         self.maybe_flush_pending_seek();
         self.maybe_flush_pending_tv_vol();
+        self.maybe_flush_pending_tv_audio_sync();
         self.maybe_poll_tv();
         self.maybe_poll_mpv();
         self.update_sleep_inhibit();
         self.maybe_sample_telemetry();
         self.handle_local_shortcuts(&ctx);
 
-        if self.pending_seek.is_some() || self.pending_tv_vol.is_some() {
+        if self.pending_seek.is_some()
+            || self.pending_tv_vol.is_some()
+            || self.pending_tv_audio_sync.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if matches!(self.ffmpeg_modal, FfmpegModal::Downloading { .. })
             || matches!(self.mpv_modal, MpvModal::Downloading { .. })

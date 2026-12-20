@@ -929,9 +929,8 @@ impl TxCasterApp {
                                             .and_then(|p| p.file_name())
                                             .map(|n| n.to_string_lossy().into_owned())
                                             .unwrap_or_default();
-                                        ui.label(RichText::new(title).strong().size(13.0).color(Color32::WHITE));
 
-                                        if let Some(mpv) = &self.mpv {
+                                        let tele_opt = self.mpv.as_ref().map(|mpv| {
                                             let snap = &mpv.snapshot;
                                             let hw = if snap.hwdec_current.is_empty() || snap.hwdec_current == "no" {
                                                 "SW".to_string()
@@ -962,10 +961,38 @@ impl TxCasterApp {
                                             } else {
                                                 String::new()
                                             };
-                                            let tele = format!("{hw} · {fps_s}{hdr_tag}{ch_tag}{drop_tag}");
+                                            format!("{hw} · {fps_s}{hdr_tag}{ch_tag}{drop_tag}")
+                                        });
+
+                                        let tele_w = tele_opt
+                                            .as_ref()
+                                            .map(|tele| {
+                                                ui.painter()
+                                                    .layout_no_wrap(tele.clone(), FontId::proportional(11.0), p.accent)
+                                                    .size()
+                                                    .x
+                                                    + 24.0
+                                            })
+                                            .unwrap_or(0.0);
+                                        let right_btn_w = if self.is_fullscreen { 70.0 } else { 38.0 };
+                                        let title_max_w = (ui.available_width() - tele_w - right_btn_w - 16.0).max(120.0);
+                                        let (disp_title, was_truncated) = Self::ellipsize_to_width(
+                                            ui.painter(),
+                                            &title,
+                                            FontId::proportional(13.0),
+                                            title_max_w,
+                                        );
+                                        let title_resp = ui.label(
+                                            RichText::new(disp_title).strong().size(13.0).color(Color32::WHITE),
+                                        );
+                                        if was_truncated {
+                                            title_resp.on_hover_text(&title);
+                                        }
+
+                                        if let Some(tele) = &tele_opt {
                                             Self::pill(
                                                 ui,
-                                                &tele,
+                                                tele,
                                                 p.accent,
                                                 Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 28),
                                                 p.selected_border,
@@ -1021,11 +1048,25 @@ impl TxCasterApp {
                         self.load_video_file(path);
                     }
 
+                    // Precompute bottom HUD dimensions so all floating popovers sit cleanly above it
+                    // (switching to a 2-row control layout when narrow/paused/multi-audio prevents overlap).
+                    let hud_margin_x = if self.is_fullscreen { 28.0 } else { 12.0 };
+                    let hud_w = (canvas_rect.width() - hud_margin_x * 2.0).max(400.0);
+                    let hud_inner_w = hud_w - 28.0;
+                    let has_multi_audio = self.current_media.as_ref().is_some_and(|m| m.audio_tracks.len() > 1);
+                    let min_single_row_w = 920.0
+                        + if is_paused { 64.0 } else { 0.0 }
+                        + if has_multi_audio { 88.0 } else { 0.0 };
+                    let hud_two_row = hud_inner_w < min_single_row_w;
+                    let hud_h = if hud_two_row { 116.0 } else { 84.0 };
+                    let hud_bottom_gap = if self.is_fullscreen { 18.0 } else { 10.0 };
+                    let popover_bottom_pad = hud_h + hud_bottom_gap + 10.0;
+
                     // 5) Floating Sync Popover (above bottom HUD)
                     if self.show_sync_popover {
                         let sync_pos = pos2(
                             (canvas_rect.right() - 320.0).max(canvas_rect.left() + 12.0),
-                            (canvas_rect.bottom() - 196.0).max(canvas_rect.top() + 52.0),
+                            (canvas_rect.bottom() - 92.0 - popover_bottom_pad).max(canvas_rect.top() + 52.0),
                         );
                         let sync_area = egui::Area::new(egui::Id::unique("local_sync_popover"))
                             .order(egui::Order::Foreground)
@@ -1094,7 +1135,7 @@ impl TxCasterApp {
                         let panel_h_est = 440.0;
                         let color_pos = pos2(
                             (canvas_rect.right() - panel_w - 14.0).max(canvas_rect.left() + 12.0),
-                            (canvas_rect.bottom() - panel_h_est - 104.0).max(canvas_rect.top() + 48.0),
+                            (canvas_rect.bottom() - panel_h_est - popover_bottom_pad).max(canvas_rect.top() + 48.0),
                         );
                         let src_is_hdr = self
                             .mpv
@@ -1386,7 +1427,7 @@ impl TxCasterApp {
                         let panel_h_est = 370.0;
                         let up_pos = pos2(
                             (canvas_rect.right() - panel_w - 14.0).max(canvas_rect.left() + 12.0),
-                            (canvas_rect.bottom() - panel_h_est - 104.0).max(canvas_rect.top() + 48.0),
+                            (canvas_rect.bottom() - panel_h_est - popover_bottom_pad).max(canvas_rect.top() + 48.0),
                         );
                         let mut up_changed = false;
                         let mut close_up = false;
@@ -1806,12 +1847,9 @@ impl TxCasterApp {
                     }
 
                     // 6) Floating Bottom Cinema Amber Theater HUD
-                    let hud_margin_x = if self.is_fullscreen { 28.0 } else { 12.0 };
-                    let hud_w = (canvas_rect.width() - hud_margin_x * 2.0).max(400.0);
-                    let hud_h = 84.0;
                     let hud_pos = pos2(
                         canvas_rect.left() + hud_margin_x,
-                        canvas_rect.bottom() - hud_h - if self.is_fullscreen { 18.0 } else { 10.0 },
+                        canvas_rect.bottom() - hud_h - hud_bottom_gap,
                     );
 
                     let mut act_throw_tv = false;
@@ -1939,6 +1977,248 @@ impl TxCasterApp {
                                     let btn_bg = Color32::from_rgba_unmultiplied(36, 33, 30, 220);
                                     let btn_hover = Color32::from_rgba_unmultiplied(54, 49, 44, 240);
                                     let btn_border = Color32::from_rgba_unmultiplied(90, 82, 74, 170);
+                                    let (cur_vol, cur_muted, cur_speed, cur_night) = self
+                                        .mpv
+                                        .as_ref()
+                                        .map(|m| (m.volume, m.muted, m.speed, m.night_mode))
+                                        .unwrap_or((100.0, false, 1.0, false));
+
+                                    let mut draw_secondary_tools = |app: &mut Self, ui: &mut egui::Ui| {
+                                        // Always-on-Top Pin
+                                        if icons::icon_button(
+                                            ui,
+                                            Icon::Pin,
+                                            s.tip_always_on_top,
+                                            26.0,
+                                            if app.always_on_top { p.accent } else { Color32::WHITE },
+                                            if app.always_on_top { p.accent_subtle } else { btn_bg },
+                                            btn_hover,
+                                            if app.always_on_top { p.accent } else { btn_border },
+                                        )
+                                        .clicked()
+                                        {
+                                            act_toggle_pin = true;
+                                        }
+
+                                        // Screenshot
+                                        if icons::icon_button(ui, Icon::Camera, s.tip_screenshot, 26.0, Color32::WHITE, btn_bg, btn_hover, btn_border).clicked() {
+                                            act_screenshot = true;
+                                        }
+
+                                        // Night Mode audio normalizer
+                                        if icons::icon_button(
+                                            ui,
+                                            Icon::Moon,
+                                            s.tip_night_mode,
+                                            26.0,
+                                            if cur_night { p.accent } else { Color32::WHITE },
+                                            if cur_night { p.accent_subtle } else { btn_bg },
+                                            btn_hover,
+                                            if cur_night { p.accent } else { btn_border },
+                                        )
+                                        .clicked()
+                                            && let Some(mpv) = &mut app.mpv
+                                        {
+                                            let next = !cur_night;
+                                            mpv.set_night_mode(next);
+                                            app.prefs.local_night_mode = next;
+                                            app.save_prefs();
+                                            app.show_osd_toast(if next { "Night Mode ON" } else { "Night Mode OFF" });
+                                        }
+
+                                        // GPU Upscale Studio popover toggle (live neural GLSL shaders)
+                                        let up_skipped_4k = app
+                                            .mpv
+                                            .as_ref()
+                                            .map(|m| m.upscale_auto_skipped_4k)
+                                            .unwrap_or(false);
+                                        let up_active = app.show_upscale_popover
+                                            || (app.prefs.local_upscale.is_active() && !up_skipped_4k);
+                                        let up_col = if app.upscale_ab_bypass {
+                                            p.gold
+                                        } else if up_skipped_4k && !app.show_upscale_popover {
+                                            p.muted
+                                        } else if up_active {
+                                            p.accent
+                                        } else {
+                                            Color32::WHITE
+                                        };
+                                        let up_tip = if up_skipped_4k {
+                                            "GPU Upscale Studio — Auto-skipped on native 4K video"
+                                        } else {
+                                            s.tip_upscale_btn
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(s.local_upscale_btn)
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(up_col),
+                                                )
+                                                .fill(if up_active { p.accent_subtle } else { btn_bg })
+                                                .stroke(Stroke::new(1.0, if up_active { up_col } else { btn_border }))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .min_size(vec2(30.0, 26.0)),
+                                            )
+                                            .on_hover_text(up_tip)
+                                            .clicked()
+                                        {
+                                            app.show_upscale_popover = !app.show_upscale_popover;
+                                            if app.show_upscale_popover {
+                                                app.show_color_popover = false;
+                                                app.show_sync_popover = false;
+                                            }
+                                        }
+
+                                        // Color & HDR Studio popover toggle (live GPU shaders)
+                                        let color_active = app.show_color_popover
+                                            || app.prefs.local_color.is_modified();
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(s.local_color_btn)
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(if color_active { p.accent } else { Color32::WHITE }),
+                                                )
+                                                .fill(if color_active { p.accent_subtle } else { btn_bg })
+                                                .stroke(Stroke::new(1.0, if color_active { p.accent } else { btn_border }))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .min_size(vec2(38.0, 26.0)),
+                                            )
+                                            .on_hover_text(s.tip_color_btn)
+                                            .clicked()
+                                        {
+                                            app.show_color_popover = !app.show_color_popover;
+                                            if app.show_color_popover {
+                                                app.show_upscale_popover = false;
+                                                app.show_sync_popover = false;
+                                            }
+                                        }
+
+                                        // Sync popover toggle (±ms)
+                                        let sync_active = app.show_sync_popover
+                                            || app.mpv.as_ref().map(|m| m.audio_delay_ms != 0 || m.sub_delay_ms != 0).unwrap_or(false);
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(s.local_sync_btn)
+                                                        .size(11.0)
+                                                        .color(if sync_active { p.accent } else { Color32::WHITE }),
+                                                )
+                                                .fill(if sync_active { p.accent_subtle } else { btn_bg })
+                                                .stroke(Stroke::new(1.0, if sync_active { p.accent } else { btn_border }))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .min_size(vec2(42.0, 26.0)),
+                                            )
+                                            .on_hover_text(s.tip_sync_btn)
+                                            .clicked()
+                                        {
+                                            app.show_sync_popover = !app.show_sync_popover;
+                                            if app.show_sync_popover {
+                                                app.show_color_popover = false;
+                                                app.show_upscale_popover = false;
+                                            }
+                                        }
+
+                                        // Subtitle Style (applies live!)
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Aa").strong().size(11.5).color(Color32::WHITE),
+                                                )
+                                                .fill(btn_bg)
+                                                .stroke(Stroke::new(1.0, btn_border))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .min_size(vec2(28.0, 26.0)),
+                                            )
+                                            .on_hover_text(s.sub_style_btn)
+                                            .clicked()
+                                        {
+                                            act_open_sub_style = true;
+                                        }
+
+                                        // Quick Subtitle track dropdown
+                                        let embedded_list: Vec<EmbeddedSubtitle> = app
+                                            .current_media
+                                            .as_ref()
+                                            .map(|m| m.embedded_subtitles.clone())
+                                            .unwrap_or_default();
+                                        let ext_lbl = app.external_subtitle.as_ref().map(|sub| {
+                                            let fname = sub.original_path.file_name().unwrap_or_default().to_string_lossy();
+                                            format!("[SRT] {fname}")
+                                        });
+                                        let sub_short = match app.sub_selection {
+                                            SubSelection::None => "SUB: Off".to_string(),
+                                            SubSelection::External => "SUB: SRT".to_string(),
+                                            SubSelection::Embedded(idx) => embedded_list
+                                                .get(idx)
+                                                .map(|sub| format!("SUB: {}", sub.language.to_uppercase()))
+                                                .unwrap_or_else(|| "SUB".to_string()),
+                                        };
+                                        let mut next_sub = app.sub_selection;
+                                        let mut close_sub_popup = false;
+                                        egui::ComboBox::from_id_salt("local_hud_sub_sel")
+                                            .selected_text(sub_short)
+                                            .width(88.0)
+                                            .height(260.0)
+                                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                            .show_ui(ui, |ui| {
+                                                if ui.selectable_value(&mut next_sub, SubSelection::None, s.subs_off).clicked() {
+                                                    close_sub_popup = true;
+                                                }
+                                                if let Some(lbl) = &ext_lbl
+                                                    && ui.selectable_value(&mut next_sub, SubSelection::External, lbl).clicked()
+                                                {
+                                                    close_sub_popup = true;
+                                                }
+                                                for (idx, sub) in embedded_list.iter().enumerate() {
+                                                    if ui
+                                                        .selectable_value(&mut next_sub, SubSelection::Embedded(idx), sub.display_label())
+                                                        .clicked()
+                                                    {
+                                                        close_sub_popup = true;
+                                                    }
+                                                }
+                                                ui.separator();
+                                                if ui.button(s.pick_srt).clicked() {
+                                                    act_pick_srt = true;
+                                                    close_sub_popup = true;
+                                                }
+                                            });
+                                        if close_sub_popup {
+                                            egui::Popup::close_all(ui.ctx());
+                                        }
+                                        if next_sub != app.sub_selection {
+                                            act_sub_changed = Some(next_sub);
+                                        }
+
+                                        // Quick Audio track dropdown (only when 2+ tracks)
+                                        let audio_list: Vec<AudioTrack> = app
+                                            .current_media
+                                            .as_ref()
+                                            .map(|m| m.audio_tracks.clone())
+                                            .unwrap_or_default();
+                                        if audio_list.len() > 1 {
+                                            let cur_a = audio_list
+                                                .get(app.selected_audio)
+                                                .map(|t| format!("AUD: {}", t.language.to_uppercase()))
+                                                .unwrap_or_else(|| "AUD".to_string());
+                                            let mut next_a = app.selected_audio;
+                                            egui::ComboBox::from_id_salt("local_hud_audio_sel")
+                                                .selected_text(cur_a)
+                                                .width(82.0)
+                                                .show_ui(ui, |ui| {
+                                                    for (idx, tr) in audio_list.iter().enumerate() {
+                                                        ui.selectable_value(&mut next_a, idx, tr.display_label());
+                                                    }
+                                                });
+                                            if next_a != app.selected_audio {
+                                                act_audio_changed = Some(next_a);
+                                            }
+                                        }
+                                    };
 
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -2006,12 +2286,6 @@ impl TxCasterApp {
                                         ui.add_space(4.0);
 
                                         // Precision Volume: Mute + [−] + 115px Slider + [+] + Readout (wheel-scrollable)
-                                        let (cur_vol, cur_muted, cur_speed, cur_night) = self
-                                            .mpv
-                                            .as_ref()
-                                            .map(|m| (m.volume, m.muted, m.speed, m.night_mode))
-                                            .unwrap_or((100.0, false, 1.0, false));
-
                                         let vol_ic = if cur_muted || cur_vol < 0.5 { Icon::VolumeMute } else { Icon::Audio };
                                         if icons::icon_button(
                                             ui,
@@ -2187,242 +2461,21 @@ impl TxCasterApp {
                                                 act_throw_tv = true;
                                             }
 
-                                            // Always-on-Top Pin
-                                            if icons::icon_button(
-                                                ui,
-                                                Icon::Pin,
-                                                s.tip_always_on_top,
-                                                26.0,
-                                                if self.always_on_top { p.accent } else { Color32::WHITE },
-                                                if self.always_on_top { p.accent_subtle } else { btn_bg },
-                                                btn_hover,
-                                                if self.always_on_top { p.accent } else { btn_border },
-                                            )
-                                            .clicked()
-                                            {
-                                                act_toggle_pin = true;
-                                            }
-
-                                            // Screenshot
-                                            if icons::icon_button(ui, Icon::Camera, s.tip_screenshot, 26.0, Color32::WHITE, btn_bg, btn_hover, btn_border).clicked() {
-                                                act_screenshot = true;
-                                            }
-
-                                            // Night Mode audio normalizer
-                                            if icons::icon_button(
-                                                ui,
-                                                Icon::Moon,
-                                                s.tip_night_mode,
-                                                26.0,
-                                                if cur_night { p.accent } else { Color32::WHITE },
-                                                if cur_night { p.accent_subtle } else { btn_bg },
-                                                btn_hover,
-                                                if cur_night { p.accent } else { btn_border },
-                                            )
-                                            .clicked()
-                                                && let Some(mpv) = &mut self.mpv
-                                            {
-                                                let next = !cur_night;
-                                                mpv.set_night_mode(next);
-                                                self.prefs.local_night_mode = next;
-                                                self.save_prefs();
-                                                self.show_osd_toast(if next { "Night Mode ON" } else { "Night Mode OFF" });
-                                            }
-
-                                            // GPU Upscale Studio popover toggle (live neural GLSL shaders)
-                                            let up_skipped_4k = self
-                                                .mpv
-                                                .as_ref()
-                                                .map(|m| m.upscale_auto_skipped_4k)
-                                                .unwrap_or(false);
-                                            let up_active = self.show_upscale_popover
-                                                || (self.prefs.local_upscale.is_active() && !up_skipped_4k);
-                                            let up_col = if self.upscale_ab_bypass {
-                                                p.gold
-                                            } else if up_skipped_4k && !self.show_upscale_popover {
-                                                p.muted
-                                            } else if up_active {
-                                                p.accent
-                                            } else {
-                                                Color32::WHITE
-                                            };
-                                            let up_tip = if up_skipped_4k {
-                                                "GPU Upscale Studio — Auto-skipped on native 4K video"
-                                            } else {
-                                                s.tip_upscale_btn
-                                            };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(s.local_upscale_btn)
-                                                            .size(11.0)
-                                                            .strong()
-                                                            .color(up_col),
-                                                    )
-                                                    .fill(if up_active { p.accent_subtle } else { btn_bg })
-                                                    .stroke(Stroke::new(1.0, if up_active { up_col } else { btn_border }))
-                                                    .corner_radius(CornerRadius::same(6))
-                                                    .min_size(vec2(30.0, 26.0)),
-                                                )
-                                                .on_hover_text(up_tip)
-                                                .clicked()
-                                            {
-                                                self.show_upscale_popover = !self.show_upscale_popover;
-                                                if self.show_upscale_popover {
-                                                    self.show_color_popover = false;
-                                                    self.show_sync_popover = false;
-                                                }
-                                            }
-
-                                            // Color & HDR Studio popover toggle (live GPU shaders)
-                                            let color_active = self.show_color_popover
-                                                || self.prefs.local_color.is_modified();
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(s.local_color_btn)
-                                                            .size(11.0)
-                                                            .strong()
-                                                            .color(if color_active { p.accent } else { Color32::WHITE }),
-                                                    )
-                                                    .fill(if color_active { p.accent_subtle } else { btn_bg })
-                                                    .stroke(Stroke::new(1.0, if color_active { p.accent } else { btn_border }))
-                                                    .corner_radius(CornerRadius::same(6))
-                                                    .min_size(vec2(38.0, 26.0)),
-                                                )
-                                                .on_hover_text(s.tip_color_btn)
-                                                .clicked()
-                                            {
-                                                self.show_color_popover = !self.show_color_popover;
-                                                if self.show_color_popover {
-                                                    self.show_upscale_popover = false;
-                                                    self.show_sync_popover = false;
-                                                }
-                                            }
-
-                                            // Sync popover toggle (±ms)
-                                            let sync_active = self.show_sync_popover
-                                                || self.mpv.as_ref().map(|m| m.audio_delay_ms != 0 || m.sub_delay_ms != 0).unwrap_or(false);
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(s.local_sync_btn)
-                                                            .size(11.0)
-                                                            .color(if sync_active { p.accent } else { Color32::WHITE }),
-                                                    )
-                                                    .fill(if sync_active { p.accent_subtle } else { btn_bg })
-                                                    .stroke(Stroke::new(1.0, if sync_active { p.accent } else { btn_border }))
-                                                    .corner_radius(CornerRadius::same(6))
-                                                    .min_size(vec2(42.0, 26.0)),
-                                                )
-                                                .on_hover_text(s.tip_sync_btn)
-                                                .clicked()
-                                            {
-                                                self.show_sync_popover = !self.show_sync_popover;
-                                                if self.show_sync_popover {
-                                                    self.show_color_popover = false;
-                                                    self.show_upscale_popover = false;
-                                                }
-                                            }
-
-                                            // Subtitle Style (applies live!)
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("Aa").strong().size(11.5).color(Color32::WHITE),
-                                                    )
-                                                    .fill(btn_bg)
-                                                    .stroke(Stroke::new(1.0, btn_border))
-                                                    .corner_radius(CornerRadius::same(6))
-                                                    .min_size(vec2(28.0, 26.0)),
-                                                )
-                                                .on_hover_text(s.sub_style_btn)
-                                                .clicked()
-                                            {
-                                                act_open_sub_style = true;
-                                            }
-
-                                            // Quick Subtitle track dropdown
-                                            let embedded_list: Vec<EmbeddedSubtitle> = self
-                                                .current_media
-                                                .as_ref()
-                                                .map(|m| m.embedded_subtitles.clone())
-                                                .unwrap_or_default();
-                                            let ext_lbl = self.external_subtitle.as_ref().map(|sub| {
-                                                let fname = sub.original_path.file_name().unwrap_or_default().to_string_lossy();
-                                                format!("[SRT] {fname}")
-                                            });
-                                            let sub_short = match self.sub_selection {
-                                                SubSelection::None => "SUB: Off".to_string(),
-                                                SubSelection::External => "SUB: SRT".to_string(),
-                                                SubSelection::Embedded(idx) => embedded_list
-                                                    .get(idx)
-                                                    .map(|sub| format!("SUB: {}", sub.language.to_uppercase()))
-                                                    .unwrap_or_else(|| "SUB".to_string()),
-                                            };
-                                            let mut next_sub = self.sub_selection;
-                                            let mut close_sub_popup = false;
-                                            egui::ComboBox::from_id_salt("local_hud_sub_sel")
-                                                .selected_text(sub_short)
-                                                .width(88.0)
-                                                .height(260.0)
-                                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                                .show_ui(ui, |ui| {
-                                                    if ui.selectable_value(&mut next_sub, SubSelection::None, s.subs_off).clicked() {
-                                                        close_sub_popup = true;
-                                                    }
-                                                    if let Some(lbl) = &ext_lbl
-                                                        && ui.selectable_value(&mut next_sub, SubSelection::External, lbl).clicked()
-                                                    {
-                                                        close_sub_popup = true;
-                                                    }
-                                                    for (idx, sub) in embedded_list.iter().enumerate() {
-                                                        if ui
-                                                            .selectable_value(&mut next_sub, SubSelection::Embedded(idx), sub.display_label())
-                                                            .clicked()
-                                                        {
-                                                            close_sub_popup = true;
-                                                        }
-                                                    }
-                                                    ui.separator();
-                                                    if ui.button(s.pick_srt).clicked() {
-                                                        act_pick_srt = true;
-                                                        close_sub_popup = true;
-                                                    }
-                                                });
-                                            if close_sub_popup {
-                                                egui::Popup::close_all(ui.ctx());
-                                            }
-                                            if next_sub != self.sub_selection {
-                                                act_sub_changed = Some(next_sub);
-                                            }
-
-                                            // Quick Audio track dropdown (only when 2+ tracks)
-                                            let audio_list: Vec<AudioTrack> = self
-                                                .current_media
-                                                .as_ref()
-                                                .map(|m| m.audio_tracks.clone())
-                                                .unwrap_or_default();
-                                            if audio_list.len() > 1 {
-                                                let cur_a = audio_list
-                                                    .get(self.selected_audio)
-                                                    .map(|t| format!("AUD: {}", t.language.to_uppercase()))
-                                                    .unwrap_or_else(|| "AUD".to_string());
-                                                let mut next_a = self.selected_audio;
-                                                egui::ComboBox::from_id_salt("local_hud_audio_sel")
-                                                    .selected_text(cur_a)
-                                                    .width(82.0)
-                                                    .show_ui(ui, |ui| {
-                                                        for (idx, tr) in audio_list.iter().enumerate() {
-                                                            ui.selectable_value(&mut next_a, idx, tr.display_label());
-                                                        }
-                                                    });
-                                                if next_a != self.selected_audio {
-                                                    act_audio_changed = Some(next_a);
-                                                }
+                                            if !hud_two_row {
+                                                draw_secondary_tools(self, ui);
                                             }
                                         });
                                     });
+
+                                    if hud_two_row {
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                draw_secondary_tools(self, ui);
+                                            });
+                                        });
+                                    }
                                 });
                         });
 

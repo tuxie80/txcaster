@@ -24,9 +24,31 @@ use crate::upscale::{
 pub const HDR_TO_SDR_TONEMAP_VF: &str =
     "zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p";
 
+/// Maximum audio sample rate (Hz) universally supported by Smart TV DLNA decoders
+/// (Samsung Tizen, LG webOS, TCL, Sony, Hisense). Hi-res 88.2 / 96 / 192 kHz tracks must be
+/// transcoded & resampled to 48 kHz or TVs fail to decode audio / play silently.
+pub const MAX_TV_AUDIO_SAMPLE_RATE: u32 = 48_000;
+
 const INCOMPATIBLE_AUDIO: &[&str] = &[
-    "dts", "dca", "truehd", "mlp", "pcm_bluray", "pcm_dvd", "vorbis", "opus", "flac", "alac",
+    "dts", "dca", "truehd", "mlp", "vorbis", "opus", "flac", "alac", "ape", "wavpack", "tta",
+    "tak", "wmalossless", "wmapro", "wmav1", "wmav2", "wmavoice", "amr_nb", "amr_wb", "cook",
+    "ra_144", "ra_288", "sipr", "nellymoser", "speex", "musepack7", "musepack8", "atrac1",
+    "atrac3", "atrac3p", "ac4",
 ];
+
+/// Returns `true` when an audio codec or sample rate is unsupported by Smart TV DLNA decoders
+/// (e.g. DTS, TrueHD, any raw PCM like `pcm_s24le`/`pcm_s16le`/`pcm_bluray`, FLAC, Opus,
+/// or hi-res > 48 kHz tracks such as 88.2 / 96 / 192 kHz).
+pub fn is_audio_incompatible_for_tv(codec_name: &str, sample_rate: u32) -> bool {
+    if sample_rate > MAX_TV_AUDIO_SAMPLE_RATE {
+        return true;
+    }
+    let lower = codec_name.to_ascii_lowercase();
+    lower.starts_with("pcm_")
+        || lower.starts_with("adpcm_")
+        || lower.starts_with("dsd_")
+        || INCOMPATIBLE_AUDIO.contains(&lower.as_str())
+}
 /// Legacy video codecs unsupported by modern Smart TVs (Samsung Tizen, TCL, LG webOS dropped
 /// DivX/XviD/MPEG-4 ASP & WMV) — transcoded on the fly to universal H.264.
 const INCOMPATIBLE_VIDEO: &[&str] = &[
@@ -389,6 +411,7 @@ pub struct AudioTrack {
     pub audio_index: usize,
     pub codec_name: String,
     pub channels: u32,
+    pub sample_rate: u32,
     pub bitrate_bps: u64,
     pub language: String,
     pub title: String,
@@ -397,8 +420,7 @@ pub struct AudioTrack {
 
 impl AudioTrack {
     pub fn needs_transcode(&self) -> bool {
-        let lower = self.codec_name.to_lowercase();
-        INCOMPATIBLE_AUDIO.contains(&lower.as_str())
+        is_audio_incompatible_for_tv(&self.codec_name, self.sample_rate)
     }
 
     pub fn display_label(&self) -> String {
@@ -407,6 +429,9 @@ impl AudioTrack {
             parts.push(self.language.to_uppercase());
         }
         parts.push(format!("{} {}ch", self.codec_name.to_uppercase(), self.channels));
+        if self.sample_rate > MAX_TV_AUDIO_SAMPLE_RATE {
+            parts.push(format!("{}kHz", self.sample_rate / 1000));
+        }
         if self.bitrate_bps >= 1_000 {
             parts.push(format!("{}k", (self.bitrate_bps as f64 / 1000.0).round() as u64));
         }
@@ -440,6 +465,7 @@ pub struct VideoChapter {
 pub struct MediaInfo {
     pub path: PathBuf,
     pub duration: f64,
+    pub start_time: f64,
     pub video_codec: String,
     pub video_codec_tag: String,
     pub mp4_moov_at_end: bool,
@@ -450,6 +476,7 @@ pub struct MediaInfo {
     pub video_bitrate_bps: u64,
     pub audio_codec: String,
     pub audio_channels: u32,
+    pub audio_sample_rate: u32,
     pub audio_bitrate_bps: u64,
     pub file_size: u64,
     pub audio_tracks: Vec<AudioTrack>,
@@ -498,8 +525,7 @@ impl MediaInfo {
     }
 
     pub fn audio_needs_transcode(&self) -> bool {
-        let lower = self.audio_codec.to_lowercase();
-        INCOMPATIBLE_AUDIO.contains(&lower.as_str())
+        is_audio_incompatible_for_tv(&self.audio_codec, self.audio_sample_rate)
     }
 
     pub fn video_needs_transcode(&self) -> bool {
@@ -541,13 +567,18 @@ impl MediaInfo {
         } else {
             "unknown".to_string()
         };
+        let sr = if self.audio_sample_rate > MAX_TV_AUDIO_SAMPLE_RATE {
+            format!(" {}kHz", self.audio_sample_rate / 1000)
+        } else {
+            String::new()
+        };
         let warn = if self.audio_needs_transcode() {
             " [transcode audio]"
         } else {
             ""
         };
         format!(
-            "Video: {} ({res}) | Audio: {} ({}ch){warn} | Duration: {dur}",
+            "Video: {} ({res}) | Audio: {} ({}ch{sr}){warn} | Duration: {dur}",
             self.video_codec.to_uppercase(),
             self.audio_codec.to_uppercase(),
             self.audio_channels
@@ -776,6 +807,8 @@ pub struct StreamSession {
     pub gpu_caps: GpuCapabilities,
     pub tv_upscale: TvUpscaleSettings,
     pub selected_audio_index: usize,
+    /// Manual A/V sync offset in milliseconds (`+` delays audio, `-` advances audio; clamped ±10s).
+    pub audio_delay_ms: i32,
     pub force_ffmpeg: bool,
     /// Set when resuming a Direct Play file from `start_sec > 0.5` via server-side FFmpeg `-ss`:
     /// ensures MIME type, container extension, and DLNA flags match the remuxed stream without
@@ -913,6 +946,7 @@ impl StreamSession {
         }
         if self.force_ffmpeg
             || self.server_side_seek
+            || self.audio_delay_ms != 0
             || self.video_requires_transcode()
             || self.selected_audio_needs_transcode()
             || (self.ffmpeg_bin.is_some() && self.needs_stereo_downmix())
@@ -1529,6 +1563,10 @@ impl StreamSession {
         if self.media.needs_genpts() {
             args.extend(["-fflags".to_string(), "+genpts".to_string()]);
         }
+        if self.audio_delay_ms != 0 {
+            let delay_sec = self.audio_delay_ms.clamp(-10_000, 10_000) as f64 / 1000.0;
+            args.extend(["-itsoffset".to_string(), format!("{delay_sec:.3}")]);
+        }
         if start_seconds > 0.5 {
             args.extend(["-ss".to_string(), format!("{start_seconds:.2}")]);
         }
@@ -1604,6 +1642,10 @@ impl StreamSession {
         if self.media.needs_genpts() {
             args.extend(["-fflags".to_string(), "+genpts".to_string()]);
         }
+        if self.audio_delay_ms != 0 {
+            let delay_sec = self.audio_delay_ms.clamp(-10_000, 10_000) as f64 / 1000.0;
+            args.extend(["-itsoffset".to_string(), format!("{delay_sec:.3}")]);
+        }
         if start_seconds > 0.5 {
             args.extend(["-ss".to_string(), format!("{start_seconds:.2}")]);
         }
@@ -1660,16 +1702,23 @@ impl StreamSession {
         ]);
         // When seeking mid-file in 3-stage VSR, transcode audio so accurate `-ss` trimming keeps
         // audio sample-aligned with Stage 1's accurately-seeked rawvideo pipe (no keyframe A/V drift).
-        self.push_audio_and_mux_args(&mut args, true, start_seconds > 0.5);
+        self.push_audio_and_mux_args(&mut args, start_seconds, true, start_seconds > 0.5);
         args
     }
 
     fn push_audio_and_mux_args(
         &self,
         args: &mut Vec<String>,
+        start_seconds: f64,
         add_shortest: bool,
         force_audio_transcode: bool,
     ) {
+        // When starting from the beginning on a 0-origin file (with no manual sync offset),
+        // pad leading silence for delayed audio tracks (e.g. a +10s dubbing offset) so Smart TVs
+        // receive audio frames right away during initial live-stream probing while keeping exact lip-sync.
+        let pad_initial_silence =
+            start_seconds <= 0.5 && self.media.start_time.abs() <= 0.5 && self.audio_delay_ms == 0;
+
         if force_audio_transcode
             || self.selected_audio_needs_transcode()
             || self.selected_audio_codec() == "unknown"
@@ -1680,44 +1729,66 @@ impl StreamSession {
             match self.audio_target {
                 AudioTarget::Ac3 => {
                     let br = if channels >= 6 { "640k" } else { "384k" };
+                    if pad_initial_silence {
+                        args.extend(["-af".to_string(), "aresample=first_pts=0".to_string()]);
+                    }
                     args.extend([
                         "-c:a".to_string(),
                         "ac3".to_string(),
                         "-ac".to_string(),
                         channels.to_string(),
+                        "-ar".to_string(),
+                        MAX_TV_AUDIO_SAMPLE_RATE.to_string(),
                         "-b:a".to_string(),
                         br.to_string(),
                     ]);
                 }
                 AudioTarget::Aac => {
                     let br = if channels >= 6 { "384k" } else { "192k" };
+                    if pad_initial_silence {
+                        args.extend(["-af".to_string(), "aresample=first_pts=0".to_string()]);
+                    }
                     args.extend([
                         "-c:a".to_string(),
                         "aac".to_string(),
                         "-ac".to_string(),
                         channels.to_string(),
+                        "-ar".to_string(),
+                        MAX_TV_AUDIO_SAMPLE_RATE.to_string(),
                         "-b:a".to_string(),
                         br.to_string(),
                     ]);
                 }
                 AudioTarget::Stereo20 => {
                     if self.selected_audio_channels() > 2 {
+                        let af = if pad_initial_silence {
+                            format!("{DIALOGUE_DOWNMIX_AF}:first_pts=0")
+                        } else {
+                            DIALOGUE_DOWNMIX_AF.to_string()
+                        };
                         args.extend([
                             "-af".to_string(),
-                            DIALOGUE_DOWNMIX_AF.to_string(),
+                            af,
                             "-c:a".to_string(),
                             "aac".to_string(),
                             "-ac".to_string(),
                             "2".to_string(),
+                            "-ar".to_string(),
+                            MAX_TV_AUDIO_SAMPLE_RATE.to_string(),
                             "-b:a".to_string(),
                             "256k".to_string(),
                         ]);
                     } else {
+                        if pad_initial_silence {
+                            args.extend(["-af".to_string(), "aresample=first_pts=0".to_string()]);
+                        }
                         args.extend([
                             "-c:a".to_string(),
                             "aac".to_string(),
                             "-ac".to_string(),
                             "2".to_string(),
+                            "-ar".to_string(),
+                            MAX_TV_AUDIO_SAMPLE_RATE.to_string(),
                             "-b:a".to_string(),
                             "192k".to_string(),
                         ]);
@@ -1729,6 +1800,8 @@ impl StreamSession {
         }
 
         args.extend([
+            "-disposition:a:0".to_string(),
+            "default".to_string(),
             "-avoid_negative_ts".to_string(),
             "make_zero".to_string(),
             "-max_muxing_queue_size".to_string(),
@@ -1780,7 +1853,9 @@ impl StreamSession {
             args.extend(init_hw.iter().cloned());
         }
 
-        let audio_map = format!("0:a:{}?", self.effective_audio_index());
+        let audio_idx = self.effective_audio_index();
+        let has_audio_delay = self.audio_delay_ms != 0;
+        let audio_delay_sec = self.audio_delay_ms.clamp(-10_000, 10_000) as f64 / 1000.0;
         let want_hdr_tonemap = self.media.is_hdr && self.hdr_tonemap_burn_in && self.can_tonemap_hdr();
 
         if let Some(sub_idx) = self.embedded_bitmap_sub {
@@ -1807,6 +1882,9 @@ impl StreamSession {
                 #[cfg(not(windows))]
                 args.extend(["-hwaccel".to_string(), "auto".to_string()]);
             }
+            if has_audio_delay {
+                args.push("-an".to_string());
+            }
             args.extend(["-sn".to_string(), "-i".to_string(), media_str.clone()]);
 
             args.extend([
@@ -1832,7 +1910,22 @@ impl StreamSession {
                     format!("{}x{}", self.media.width, self.media.height),
                 ]);
             }
-            args.extend(["-i".to_string(), media_str]);
+            args.extend(["-i".to_string(), media_str.clone()]);
+
+            let audio_map = if has_audio_delay {
+                if self.media.needs_genpts() {
+                    args.extend(["-fflags".to_string(), "+genpts".to_string()]);
+                }
+                args.extend(["-itsoffset".to_string(), format!("{audio_delay_sec:.3}")]);
+                if start_seconds > 0.5 {
+                    args.push("-ss".to_string());
+                    args.push(format!("{start_seconds:.2}"));
+                }
+                args.extend(["-vn".to_string(), "-sn".to_string(), "-i".to_string(), media_str]);
+                format!("2:a:{audio_idx}?")
+            } else {
+                format!("0:a:{audio_idx}?")
+            };
 
             let src_w = if self.media.width >= 320 { self.media.width & !1 } else { 1920 };
             let src_h = if self.media.height >= 240 { self.media.height & !1 } else { 1080 };
@@ -1943,8 +2036,10 @@ impl StreamSession {
                 args.extend(["-fflags".to_string(), "+genpts".to_string()]);
             }
 
+            let use_noaccurate_seek =
+                start_seconds > 0.5 && !doing_text_burn_in && !transcode_video && !doing_upscale;
             if start_seconds > 0.5 {
-                if !doing_text_burn_in && !transcode_video && !doing_upscale {
+                if use_noaccurate_seek {
                     // For -c:v copy seeks, snap video & audio together to the exact same keyframe
                     // so audio never lags behind video across GOP boundaries.
                     args.push("-noaccurate_seek".to_string());
@@ -1959,7 +2054,25 @@ impl StreamSession {
                 args.extend(["-hwaccel".to_string(), "auto".to_string()]);
             }
             args.push("-i".to_string());
-            args.push(media_str);
+            args.push(media_str.clone());
+
+            let audio_map = if has_audio_delay {
+                if self.media.needs_genpts() {
+                    args.extend(["-fflags".to_string(), "+genpts".to_string()]);
+                }
+                args.extend(["-itsoffset".to_string(), format!("{audio_delay_sec:.3}")]);
+                if start_seconds > 0.5 {
+                    if use_noaccurate_seek {
+                        args.push("-noaccurate_seek".to_string());
+                    }
+                    args.push("-ss".to_string());
+                    args.push(format!("{start_seconds:.2}"));
+                }
+                args.extend(["-vn".to_string(), "-sn".to_string(), "-i".to_string(), media_str]);
+                format!("1:a:{audio_idx}?")
+            } else {
+                format!("0:a:{audio_idx}?")
+            };
             args.extend(["-map".to_string(), "0:V:0".to_string(), "-map".to_string(), audio_map]);
 
             if doing_text_burn_in {
@@ -2057,7 +2170,7 @@ impl StreamSession {
             }
         }
 
-        self.push_audio_and_mux_args(&mut args, false, false);
+        self.push_audio_and_mux_args(&mut args, start_seconds, false, false);
         args
     }
 }
@@ -2633,6 +2746,7 @@ struct FfprobeChapter {
 #[derive(Deserialize)]
 struct FfprobeFormat {
     duration: Option<String>,
+    start_time: Option<String>,
     bit_rate: Option<String>,
 }
 
@@ -2655,6 +2769,7 @@ struct FfprobeStream {
     avg_frame_rate: Option<String>,
     r_frame_rate: Option<String>,
     channels: Option<u32>,
+    sample_rate: Option<String>,
     bit_rate: Option<String>,
     tags: Option<HashMap<String, String>>,
     disposition: Option<FfprobeDisposition>,
@@ -2845,6 +2960,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
     let mut info = MediaInfo {
         path: video_path.to_path_buf(),
         duration: 0.0,
+        start_time: 0.0,
         video_codec: "unknown".to_string(),
         video_codec_tag: String::new(),
         mp4_moov_at_end: detect_mp4_moov_at_end(video_path),
@@ -2855,6 +2971,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         video_bitrate_bps: 0,
         audio_codec: "unknown".to_string(),
         audio_channels: 2,
+        audio_sample_rate: 0,
         audio_bitrate_bps: 0,
         file_size,
         audio_tracks: Vec::new(),
@@ -2898,6 +3015,11 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
         if let Some(dur) = fmt.duration.and_then(|d| d.parse::<f64>().ok()) {
             info.duration = dur;
         }
+        if let Some(st) = fmt.start_time.and_then(|s| s.parse::<f64>().ok())
+            && st.is_finite()
+        {
+            info.start_time = st;
+        }
         if let Some(br) = fmt.bit_rate.and_then(|b| b.parse::<u64>().ok()) {
             format_bitrate_bps = br;
         }
@@ -2931,6 +3053,11 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                 Some("audio") => {
                     let codec = s.codec_name.unwrap_or_else(|| "unknown".into()).to_lowercase();
                     let channels = s.channels.unwrap_or(2);
+                    let sample_rate = s
+                        .sample_rate
+                        .as_deref()
+                        .and_then(|sr| sr.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
                     let bitrate_bps = parse_stream_bitrate(s.bit_rate.as_deref(), s.tags.as_ref());
                     let tags = s.tags.unwrap_or_default();
                     let get_tag = |k: &str| {
@@ -2949,12 +3076,14 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
                     if audio_index == 0 {
                         info.audio_codec = codec.clone();
                         info.audio_channels = channels;
+                        info.audio_sample_rate = sample_rate;
                         info.audio_bitrate_bps = bitrate_bps;
                     }
                     info.audio_tracks.push(AudioTrack {
                         audio_index,
                         codec_name: codec,
                         channels,
+                        sample_rate,
                         bitrate_bps,
                         language,
                         title,
@@ -3151,6 +3280,7 @@ mod tests {
             media: MediaInfo {
                 path: PathBuf::from("movie.mkv"),
                 duration: 5400.0,
+                start_time: 0.0,
                 video_codec: "hevc".into(),
                 video_codec_tag: String::new(),
                 mp4_moov_at_end: false,
@@ -3161,12 +3291,14 @@ mod tests {
                 video_bitrate_bps: 18_500_000,
                 audio_codec: "dts".into(),
                 audio_channels: 6,
+                audio_sample_rate: 48_000,
                 audio_bitrate_bps: 1_536_000,
                 file_size: 1000,
                 audio_tracks: vec![AudioTrack {
                     audio_index: 0,
                     codec_name: "dts".into(),
                     channels: 6,
+                    sample_rate: 48_000,
                     bitrate_bps: 1_536_000,
                     language: "eng".into(),
                     title: String::new(),
@@ -3188,6 +3320,7 @@ mod tests {
             gpu_caps: GpuCapabilities::default(),
             tv_upscale: TvUpscaleSettings::default(),
             selected_audio_index: 0,
+            audio_delay_ms: 0,
             force_ffmpeg: false,
             server_side_seek: false,
             start_sec: 0.0,
@@ -3291,6 +3424,7 @@ mod tests {
             media: MediaInfo {
                 path: src,
                 duration: 1.0,
+                start_time: 0.0,
                 video_codec: "h264".into(),
                 video_codec_tag: String::new(),
                 mp4_moov_at_end: false,
@@ -3301,6 +3435,7 @@ mod tests {
                 video_bitrate_bps: 500_000,
                 audio_codec: "unknown".into(),
                 audio_channels: 2,
+                audio_sample_rate: 0,
                 audio_bitrate_bps: 0,
                 file_size: 1000,
                 audio_tracks: Vec::new(),
@@ -3329,6 +3464,7 @@ mod tests {
             gpu_caps: GpuCapabilities::default(),
             tv_upscale: TvUpscaleSettings::default(),
             selected_audio_index: 0,
+            audio_delay_ms: 0,
             force_ffmpeg: false,
             server_side_seek: false,
             start_sec: 0.0,
@@ -3389,6 +3525,7 @@ mod tests {
                 audio_index: 0,
                 codec_name: "aac".into(),
                 channels: 2,
+                sample_rate: 48_000,
                 bitrate_bps: 128_000,
                 language: "ces".into(),
                 title: String::new(),
@@ -3398,6 +3535,7 @@ mod tests {
                 audio_index: 1,
                 codec_name: "aac".into(),
                 channels: 2,
+                sample_rate: 48_000,
                 bitrate_bps: 128_000,
                 language: "fra".into(),
                 title: String::new(),
@@ -3444,6 +3582,7 @@ mod tests {
             audio_index: 0,
             codec_name: "aac".into(),
             channels: 2,
+            sample_rate: 48_000,
             bitrate_bps: 128_000,
             language: "und".into(),
             title: String::new(),
@@ -3525,6 +3664,7 @@ mod tests {
             audio_index: 0,
             codec_name: "aac".into(),
             channels: 2,
+            sample_rate: 48_000,
             bitrate_bps: 128_000,
             language: "und".into(),
             title: String::new(),
@@ -3674,6 +3814,7 @@ mod tests {
             media: MediaInfo {
                 path: PathBuf::from("movie.mp4"),
                 duration: 3600.0,
+                start_time: 0.0,
                 video_codec: "h264".to_string(),
                 video_codec_tag: "avc1".to_string(),
                 mp4_moov_at_end: false,
@@ -3684,6 +3825,7 @@ mod tests {
                 video_bitrate_bps: 20_000_000,
                 audio_codec: "ac3".to_string(),
                 audio_channels: 6,
+                audio_sample_rate: 48_000,
                 audio_bitrate_bps: 640_000,
                 file_size: 8_000_000_000,
                 audio_tracks: Vec::new(),
@@ -3699,6 +3841,7 @@ mod tests {
             gpu_caps: GpuCapabilities::default(),
             tv_upscale: TvUpscaleSettings::default(),
             selected_audio_index: 0,
+            audio_delay_ms: 0,
             force_ffmpeg: false,
             server_side_seek: false,
             start_sec: 0.0,
@@ -3714,15 +3857,101 @@ mod tests {
         assert!(sess.use_ffmpeg());
         let args = sess.build_ffmpeg_args(0.0);
         assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
-        assert!(args.windows(2).any(|w| w == ["-af", DIALOGUE_DOWNMIX_AF]));
+        assert!(args.windows(2).any(|w| w[0] == "-af" && w[1].starts_with(DIALOGUE_DOWNMIX_AF)));
         assert!(args.windows(2).any(|w| w == ["-ac", "2"]));
+        assert!(args.windows(2).any(|w| w == ["-ar", "48000"]));
         assert!(args.windows(2).any(|w| w == ["-b:a", "256k"]));
+        assert!(args.windows(2).any(|w| w == ["-disposition:a:0", "default"]));
 
-        // Already 2.0 AAC MP4 + Stereo20 target -> stays Direct Play (zero re-encoding!)
+        // Seeking mid-movie must NOT apply first_pts=0 padding (keeps exact seek A/V sync)
+        let seek_args = sess.build_ffmpeg_args(600.0);
+        assert!(seek_args.windows(2).any(|w| w == ["-af", DIALOGUE_DOWNMIX_AF]));
+
+        // Already 2.0 48kHz AAC MP4 + Stereo20 target -> stays Direct Play (zero re-encoding!)
         sess.media.audio_codec = "aac".to_string();
         sess.media.audio_channels = 2;
+        sess.media.audio_sample_rate = 48_000;
         assert!(!sess.needs_stereo_downmix());
         assert!(!sess.use_ffmpeg());
+    }
+
+    #[test]
+    fn test_pcm_s24le_and_hires_96khz_audio_triggers_48khz_transcode() {
+        let mut s = sample_session(false);
+        s.subtitle = None;
+        s.audio_target = AudioTarget::Stereo20;
+        s.media.audio_codec = "pcm_s24le".into();
+        s.media.audio_channels = 2;
+        s.media.audio_sample_rate = 96_000;
+        s.media.audio_tracks = vec![AudioTrack {
+            audio_index: 0,
+            codec_name: "pcm_s24le".into(),
+            channels: 2,
+            sample_rate: 96_000,
+            bitrate_bps: 4_608_000,
+            language: "cze".into(),
+            title: String::new(),
+            is_default: false,
+        }];
+
+        // Raw PCM 24-bit 96 kHz MUST auto-transcode even when force_ffmpeg is false
+        assert!(s.selected_audio_needs_transcode());
+        assert!(s.use_ffmpeg());
+        assert!(s.media.audio_tracks[0].display_label().contains("96kHz"));
+        assert!(s.media.audio_tracks[0].display_label().contains("[Transcode]"));
+
+        // At start=0 on a 0-origin MKV: resamples to 48 kHz, pads delayed audio from t=0, marks default
+        let args0 = s.build_ffmpeg_args(0.0);
+        assert!(args0.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args0.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(args0.windows(2).any(|w| w == ["-ar", "48000"]));
+        assert!(args0.windows(2).any(|w| w == ["-af", "aresample=first_pts=0"]));
+        assert!(args0.windows(2).any(|w| w == ["-disposition:a:0", "default"]));
+
+        // At seek=637.14s: still resamples to 48 kHz & marks default, but MUST NOT add first_pts=0
+        let args_seek = s.build_ffmpeg_args(637.14);
+        assert!(args_seek.windows(2).any(|w| w == ["-ar", "48000"]));
+        assert!(!args_seek.iter().any(|a| a.contains("first_pts=0")));
+        assert!(args_seek.windows(2).any(|w| w == ["-disposition:a:0", "default"]));
+
+        // Non-zero-origin capture (e.g. MPEG-TS PCR starting at 600s) MUST NOT add first_pts=0
+        s.media.start_time = 600.0;
+        let args_ts = s.build_ffmpeg_args(0.0);
+        assert!(!args_ts.iter().any(|a| a.contains("first_pts=0")));
+
+        // Even AAC at 96 kHz must trigger transcoding down to 48 kHz; 48 kHz AAC stays Direct Play
+        s.media.start_time = 0.0;
+        s.media.audio_codec = "aac".into();
+        s.media.audio_tracks[0].codec_name = "aac".into();
+        s.media.audio_tracks[0].sample_rate = 96_000;
+        assert!(s.selected_audio_needs_transcode());
+        assert!(s.use_ffmpeg());
+
+        s.media.audio_sample_rate = 48_000;
+        s.media.audio_tracks[0].sample_rate = 48_000;
+        assert!(!s.selected_audio_needs_transcode());
+        assert!(!s.use_ffmpeg());
+
+        // Any other PCM variant (pcm_s16le, pcm_f32le, adpcm_ima_wav) must also transcode
+        assert!(is_audio_incompatible_for_tv("pcm_s16le", 48_000));
+        assert!(is_audio_incompatible_for_tv("pcm_f32le", 44_100));
+        assert!(is_audio_incompatible_for_tv("adpcm_ima_wav", 44_100));
+        assert!(!is_audio_incompatible_for_tv("ac3", 48_000));
+        assert!(!is_audio_incompatible_for_tv("eac3", 48_000));
+
+        // Manual TV audio sync offset triggers FFmpeg lossless -itsoffset remux even on Direct Play
+        s.audio_delay_ms = 350;
+        assert!(s.use_ffmpeg());
+        let args_pos = s.build_ffmpeg_args(60.0);
+        assert!(args_pos.windows(2).any(|w| w == ["-itsoffset", "0.350"]));
+        assert!(args_pos.windows(2).any(|w| w == ["-map", "1:a:0?"]));
+        assert!(args_pos.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args_pos.windows(2).any(|w| w == ["-c:a", "copy"]));
+
+        s.audio_delay_ms = -250;
+        let args_neg = s.build_ffmpeg_args(0.0);
+        assert!(args_neg.windows(2).any(|w| w == ["-itsoffset", "-0.250"]));
+        assert!(!args_neg.iter().any(|a| a.contains("first_pts=0")));
     }
 
     #[test]

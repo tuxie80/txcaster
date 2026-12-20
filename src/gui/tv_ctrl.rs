@@ -172,6 +172,7 @@ impl TxCasterApp {
         self.save_tv_resume_position();
         let my_gen = self.cast_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.pending_seek = None;
+        self.pending_tv_audio_sync = None;
         self.user_stopped_cast = true;
         self.was_playing_movie = false;
         self.playback_state = "STOPPED".to_string();
@@ -801,6 +802,7 @@ impl TxCasterApp {
             gpu_caps: self.gpu_caps.clone(),
             tv_upscale: self.prefs.tv_upscale.clone(),
             selected_audio_index: self.selected_audio,
+            audio_delay_ms: self.tv_audio_delay_ms,
             force_ffmpeg: self.prefs.force_ffmpeg,
             server_side_seek: effective_start > 0.5,
             start_sec: effective_start,
@@ -832,6 +834,7 @@ impl TxCasterApp {
         };
 
         self.pending_seek = None;
+        self.pending_tv_audio_sync = None;
         let my_gen = self.cast_gen.fetch_add(1, Ordering::AcqRel) + 1;
 
         self.telemetry.reset();
@@ -911,7 +914,12 @@ impl TxCasterApp {
             "Direct Play (HTTP Range)".to_string()
         };
 
-        self.push_log(format!("Casting -> {} | {mode_desc}", device.friendly_name));
+        let sync_tag = if session.audio_delay_ms != 0 {
+            format!(" · Sync {:+}ms", session.audio_delay_ms)
+        } else {
+            String::new()
+        };
+        self.push_log(format!("Casting -> {} | {mode_desc}{sync_tag}", device.friendly_name));
         self.push_log(format!("Stream URL: {video_url}"));
         if let Some(su) = &sub_url {
             self.push_log(format!("Subtitles URL: {su}"));
@@ -1069,6 +1077,38 @@ impl TxCasterApp {
         self.execute_tv_seek(target_sec);
     }
 
+    /// Updates manual TV audio sync (`±ms`) and debounces a live stream restart at the current
+    /// playback position (550 ms window) so rapid `-100`/`+100` taps coalesce into one clean re-cast.
+    pub(super) fn queue_tv_audio_delay_ms(&mut self, ms: i32) {
+        let clamped = ms.clamp(-10_000, 10_000);
+        if clamped == self.tv_audio_delay_ms {
+            return;
+        }
+        self.tv_audio_delay_ms = clamped;
+        if self.is_playback_active() || self.playback_state == "CONNECTING" {
+            self.pending_tv_audio_sync = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn maybe_flush_pending_tv_audio_sync(&mut self) {
+        let Some(queued_at) = self.pending_tv_audio_sync else {
+            return;
+        };
+        if queued_at.elapsed() < Duration::from_millis(550) {
+            return;
+        }
+        self.pending_tv_audio_sync = None;
+        if self.is_playback_active() || self.playback_state == "CONNECTING" {
+            let resume_at = self.current_pos_sec.max(0.0);
+            self.push_log(format!(
+                "Live TV audio sync {:+} ms -> resuming at {}",
+                self.tv_audio_delay_ms,
+                format_hms(resume_at)
+            ));
+            self.cast_to_tv(resume_at);
+        }
+    }
+
     pub(super) fn execute_tv_seek(&mut self, clamped: f64) {
         let Some(ctrl) = self.controller.clone() else {
             return;
@@ -1175,6 +1215,9 @@ impl TxCasterApp {
             return;
         };
         let snap = srv.stats_snapshot();
+        if snap.tv_time_seek_active && self.stream_offset_sec > 0.0 {
+            self.stream_offset_sec = 0.0;
+        }
         let delta = snap.media_bytes.saturating_sub(self.telemetry.prev_media_bytes);
         self.telemetry.prev_media_bytes = snap.media_bytes;
         self.telemetry.sub_served = snap.sub_served;
@@ -1428,6 +1471,8 @@ impl TxCasterApp {
                         ));
                     }
                     self.selected_audio = self.pick_best_audio_track(&info.audio_tracks);
+                    self.tv_audio_delay_ms = 0;
+                    self.pending_tv_audio_sync = None;
                     if !info.embedded_subtitles.is_empty() {
                         let list: Vec<String> = info
                             .embedded_subtitles
@@ -1592,7 +1637,6 @@ impl TxCasterApp {
                         continue;
                     }
                     let mut trigger_outro = false;
-                    let mut auto_next_path: Option<PathBuf> = None;
                     let prev_state = self.playback_state.clone();
                     if state != "UNKNOWN" {
                         if state == "PAUSED_PLAYBACK" && prev_state == "PLAYING" {
@@ -1634,23 +1678,9 @@ impl TxCasterApp {
                                 && !self.user_stopped_cast
                                 && !self.outro_cast_sent
                                 && near_end
+                                && self.prefs.show_outro_card
                             {
-                                if self.prefs.auto_next_episode
-                                    && let Some(cur) = self.active_cast_path.as_ref()
-                                {
-                                    let cached_next = self
-                                        .current_media
-                                        .as_ref()
-                                        .filter(|m| &m.path == cur)
-                                        .and_then(|_| self.cached_adjacent_eps.1.clone());
-                                    if let Some(next) = cached_next.or_else(|| find_adjacent_video(cur, 1)) {
-                                        auto_next_path = Some(next);
-                                    } else if self.prefs.show_outro_card {
-                                        trigger_outro = true;
-                                    }
-                                } else if self.prefs.show_outro_card {
-                                    trigger_outro = true;
-                                }
+                                trigger_outro = true;
                             }
                             self.was_playing_movie = false;
                             self.active_cast_path = None;
@@ -1693,12 +1723,7 @@ impl TxCasterApp {
                             pos
                         };
                     }
-                    if let Some(next_ep) = auto_next_path {
-                        let fname = next_ep.file_name().unwrap_or_default().to_string_lossy();
-                        self.push_log(format!("Auto-Next episode -> {fname}"));
-                        self.autoplay_pending = true;
-                        self.load_video_file(next_ep);
-                    } else if trigger_outro {
+                    if trigger_outro {
                         self.cast_outro_card_to_tv();
                     }
                 }

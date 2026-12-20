@@ -29,6 +29,7 @@ pub struct Preferences {
     pub burn_in: bool,
     pub hdr_tonemap_burn_in: bool,
     pub force_ffmpeg: bool,
+    #[allow(dead_code)]
     pub auto_next_episode: bool,
     pub show_log: bool,
     pub last_manual_ip: String,
@@ -58,7 +59,7 @@ impl Default for Preferences {
             burn_in: false,
             hdr_tonemap_burn_in: true,
             force_ffmpeg: false,
-            auto_next_episode: true,
+            auto_next_episode: false,
             show_log: true,
             last_manual_ip: String::new(),
             stream_cache_mb: 64,

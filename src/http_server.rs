@@ -28,6 +28,7 @@ pub struct StreamStats {
     pub sub_served: bool,
     pub buffer_bytes: u64,
     pub buffer_cap_bytes: u64,
+    pub tv_time_seek_active: bool,
 }
 
 struct BufferTracker {
@@ -62,6 +63,7 @@ struct ServerState {
     bytes_sent_media: AtomicU64,
     bytes_sent_sub: AtomicU64,
     sub_served: AtomicBool,
+    tv_time_seek_active: AtomicBool,
     port: u16,
     log_cb: Arc<dyn Fn(String) + Send + Sync>,
 }
@@ -283,6 +285,7 @@ impl DLNAHTTPServer {
             bytes_sent_media: AtomicU64::new(0),
             bytes_sent_sub: AtomicU64::new(0),
             sub_served: AtomicBool::new(false),
+            tv_time_seek_active: AtomicBool::new(false),
             port,
             log_cb,
         });
@@ -373,6 +376,7 @@ impl DLNAHTTPServer {
         self.state.bytes_sent_media.store(0, Ordering::Relaxed);
         self.state.bytes_sent_sub.store(0, Ordering::Relaxed);
         self.state.sub_served.store(false, Ordering::Relaxed);
+        self.state.tv_time_seek_active.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = self.state.session.write() {
             *guard = Some(session);
         }
@@ -398,6 +402,7 @@ impl DLNAHTTPServer {
             sub_served: self.state.sub_served.load(Ordering::Relaxed),
             buffer_bytes,
             buffer_cap_bytes,
+            tv_time_seek_active: self.state.tv_time_seek_active.load(Ordering::Relaxed),
         }
     }
 
@@ -664,7 +669,12 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
             }
         }
 
-        if session.use_ffmpeg() || start_sec > 0.5 {
+        let time_seek_req = headers
+            .get("timeseekrange.dlna.org")
+            .and_then(|v| parse_time_seek_range(v));
+        let want_avail_seek = headers.contains_key("getavailableseekrange.dlna.org");
+
+        if session.use_ffmpeg() || start_sec > 0.5 || (time_seek_req.is_some() && session.ffmpeg_bin.is_some()) {
             serve_ffmpeg_stream(
                 &mut stream,
                 &state,
@@ -672,6 +682,8 @@ fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                 &lan_ip,
                 start_sec,
                 headers.get("range"),
+                time_seek_req,
+                want_avail_seek,
                 send_body,
             );
         } else {
@@ -732,7 +744,12 @@ fn dlna_video_headers(
     is_transcoded: bool,
 ) -> String {
     let cf = if is_transcoded {
-        "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        if session.media.duration > 0.0 {
+            // OP=10 enables DLNA Time-Based Seek (TimeSeekRange.dlna.org) so TV remote FF/RW/Skip works
+            "DLNA.ORG_OP=10;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        } else {
+            "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+        }
     } else {
         "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
     };
@@ -742,6 +759,59 @@ fn dlna_video_headers(
         out.push_str(&format!("CaptionInfo.sec: {sub_url}\r\n"));
     }
     out
+}
+
+/// Parses a DLNA `TimeSeekRange.dlna.org` header (e.g. `npt=00:10:30.000-`, `npt=630.5-`,
+/// `npt=0:10:30-01:19:04.490`) and returns the requested start time in seconds.
+pub(crate) fn parse_time_seek_range(hdr: &str) -> Option<f64> {
+    let trimmed = hdr.trim();
+    let after_npt = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("npt=") {
+        &trimmed[4..]
+    } else {
+        trimmed
+    };
+    let start_part = after_npt
+        .split_whitespace()
+        .next()?
+        .split('-')
+        .next()?
+        .trim();
+    if start_part.is_empty() {
+        return None;
+    }
+    if start_part.contains(':') {
+        let mut parts = start_part.split(':');
+        let a = parts.next()?.parse::<f64>().ok()?;
+        let b = parts.next()?.parse::<f64>().ok()?;
+        let sec = if let Some(c_str) = parts.next() {
+            let c = c_str.parse::<f64>().ok()?;
+            a * 3600.0 + b * 60.0 + c
+        } else {
+            a * 60.0 + b
+        };
+        if sec.is_finite() && sec >= 0.0 {
+            Some(sec)
+        } else {
+            None
+        }
+    } else {
+        let sec = start_part.parse::<f64>().ok()?;
+        if sec.is_finite() && sec >= 0.0 {
+            Some(sec)
+        } else {
+            None
+        }
+    }
+}
+
+fn format_npt_hms(sec: f64) -> String {
+    let total_ms = (sec.max(0.0) * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let h = total_s / 3600;
+    let m = (total_s % 3600) / 60;
+    let s = total_s % 60;
+    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
 }
 
 fn serve_subtitle(stream: &mut TcpStream, state: &Arc<ServerState>, session: &StreamSession, send_body: bool) {
@@ -1340,6 +1410,7 @@ fn serve_direct_file(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_ffmpeg_stream(
     stream: &mut TcpStream,
     state: &Arc<ServerState>,
@@ -1347,9 +1418,45 @@ fn serve_ffmpeg_stream(
     lan_ip: &str,
     start_sec: f64,
     range_header: Option<&String>,
+    time_seek_req: Option<f64>,
+    want_avail_seek: bool,
     send_body: bool,
 ) {
+    let dur = session.media.duration.max(0.0);
+    let max_seek = if dur > 1.0 { (dur - 1.0).max(0.0) } else { f64::MAX };
+    let mut effective_start = start_sec;
+    let mut time_seek_applied = false;
+    if let Some(req_sec) = time_seek_req {
+        // If TxCaster resumed from `session.start_sec > 0.5` and the TV sends an initial
+        // `TimeSeekRange: npt=0-` before any media bytes have been served, keep the Resume offset
+        // and echo it back so the TV adopts the true timeline for subsequent remote seeks.
+        let is_initial_zero_probe = req_sec <= 0.5
+            && session.start_sec > 0.5
+            && state.bytes_sent_media.load(Ordering::Relaxed) == 0;
+        if !is_initial_zero_probe {
+            effective_start = req_sec.clamp(0.0, max_seek);
+            time_seek_applied = true;
+        }
+    }
+
     let dlna_hdrs = dlna_video_headers(state, session, lan_ip, true);
+    let mut seek_hdrs = String::new();
+    if dur > 0.0 {
+        if time_seek_req.is_some() {
+            seek_hdrs.push_str(&format!(
+                "TimeSeekRange.dlna.org: npt={}-{}/{}\r\n",
+                format_npt_hms(effective_start),
+                format_npt_hms(dur),
+                format_npt_hms(dur),
+            ));
+        }
+        if want_avail_seek {
+            seek_hdrs.push_str(&format!(
+                "availableSeekRange.dlna.org: 1 npt=00:00:00.000-{}\r\n",
+                format_npt_hms(dur),
+            ));
+        }
+    }
     let ffmpeg_mime = match session.container_format {
         ContainerFormat::MpegTs => "video/mp2t",
         ContainerFormat::Matroska => "video/x-matroska",
@@ -1360,6 +1467,7 @@ fn serve_ffmpeg_stream(
          Accept-Ranges: none\r\n\
          Transfer-Encoding: chunked\r\n\
          {dlna_hdrs}\
+         {seek_hdrs}\
          Connection: close\r\n\r\n"
     );
     if !send_body {
@@ -1370,7 +1478,9 @@ fn serve_ffmpeg_stream(
 
     // Protect an active live playback stream from secondary byte Range probes (e.g. a TV demuxer
     // attempting to inspect MKV tail Cues or a small 0-64KB header window while already streaming).
-    if let Some(rh) = range_header
+    // Never reject genuine DLNA `TimeSeekRange.dlna.org` remote seeks!
+    if time_seek_req.is_none()
+        && let Some(rh) = range_header
         && is_secondary_probe_range(rh)
         && state.active_stream_count_for_token(&session.token) > 0
     {
@@ -1378,6 +1488,11 @@ fn serve_ffmpeg_stream(
         let _ = stream.write_all(resp.as_bytes());
         let _ = stream.flush();
         return;
+    }
+
+    if time_seek_applied {
+        state.tv_time_seek_active.store(true, Ordering::Relaxed);
+        (state.log_cb)(format!("TV remote TimeSeek -> {}", format_hms(effective_start)));
     }
 
     let Some(ff_bin) = &session.ffmpeg_bin else {
@@ -1401,7 +1516,7 @@ fn serve_ffmpeg_stream(
 
     #[cfg(windows)]
     if session.use_hw_vsr_pipeline()
-        && try_serve_hw_vsr_stream(stream, state, session, ff_bin, start_sec, my_epoch, &header)
+        && try_serve_hw_vsr_stream(stream, state, session, ff_bin, effective_start, my_epoch, &header)
     {
         return;
     }
@@ -1410,10 +1525,10 @@ fn serve_ffmpeg_stream(
         return;
     }
 
-    let args = session.build_ffmpeg_args(start_sec);
+    let args = session.build_ffmpeg_args(effective_start);
     (state.log_cb)(format!(
         "FFmpeg stream (start={}): {} {}",
-        format_hms(start_sec),
+        format_hms(effective_start),
         ff_bin.display(),
         args.join(" ")
     ));
@@ -1710,6 +1825,21 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_and_format_dlna_time_seek_range() {
+        assert_eq!(parse_time_seek_range("npt=00:10:30.000-"), Some(630.0));
+        assert_eq!(parse_time_seek_range("npt=0:10:30.500-01:19:04.490"), Some(630.5));
+        assert_eq!(parse_time_seek_range("npt=630.25-"), Some(630.25));
+        assert_eq!(parse_time_seek_range("NPT=0-"), Some(0.0));
+        assert_eq!(parse_time_seek_range("npt=12:34-"), Some(754.0));
+        assert_eq!(parse_time_seek_range("npt=00:05:00- bytes=0-"), Some(300.0));
+        assert_eq!(parse_time_seek_range("invalid"), None);
+
+        assert_eq!(format_npt_hms(0.0), "00:00:00.000");
+        assert_eq!(format_npt_hms(630.5), "00:10:30.500");
+        assert_eq!(format_npt_hms(4744.49), "01:19:04.490");
+    }
+
+    #[test]
     fn test_parse_byte_range() {
         assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
         assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
@@ -1754,6 +1884,7 @@ mod tests {
             media: MediaInfo {
                 path: PathBuf::from("test.mkv"),
                 duration: 120.0,
+                start_time: 0.0,
                 video_codec: "h264".to_string(),
                 video_codec_tag: String::new(),
                 mp4_moov_at_end: false,
@@ -1764,6 +1895,7 @@ mod tests {
                 video_bitrate_bps: 8_000_000,
                 audio_codec: "ac3".to_string(),
                 audio_channels: 2,
+                audio_sample_rate: 48_000,
                 audio_bitrate_bps: 384_000,
                 file_size: 1024,
                 audio_tracks: Vec::new(),
@@ -1779,6 +1911,7 @@ mod tests {
             gpu_caps: crate::upscale::GpuCapabilities::default(),
             tv_upscale: crate::upscale::TvUpscaleSettings::default(),
             selected_audio_index: 0,
+            audio_delay_ms: 0,
             force_ffmpeg: false,
             server_side_seek: false,
             start_sec: 125.0,

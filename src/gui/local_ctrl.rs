@@ -519,23 +519,6 @@ impl TxCasterApp {
         }
         if trigger_next_ep {
             self.save_local_resume_position();
-            if self.prefs.auto_next_episode {
-                let next_ep = self.cached_adjacent_eps.1.clone().or_else(|| {
-                    self.mpv
-                        .as_ref()
-                        .and_then(|m| m.loaded_path.as_deref())
-                        .and_then(|cur| find_adjacent_video(cur, 1))
-                });
-                if let Some(next_path) = next_ep {
-                    let fname = next_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    self.show_osd_toast(format!("⏭ {fname}"));
-                    self.load_video_file(next_path);
-                }
-            }
         }
     }
 

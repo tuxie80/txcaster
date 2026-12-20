@@ -10,7 +10,9 @@ use eframe::egui::{
 };
 
 use crate::APP_VERSION;
-use crate::ffmpeg::{AudioTarget, AudioTrack, ContainerFormat, EmbeddedSubtitle};
+use crate::ffmpeg::{
+    AudioTarget, AudioTrack, ContainerFormat, EmbeddedSubtitle, MAX_TV_AUDIO_SAMPLE_RATE,
+};
 use crate::i18n::{self, Lang};
 use crate::icons::{self, Icon};
 use crate::net_utils::format_hms;
@@ -201,11 +203,12 @@ impl TxCasterApp {
 
                         ui.add_space(6.0);
 
-                        // Theme picker with live swatch dot
+                        // Theme picker with live swatch dot (adapts cleanly down to 840px min width)
                         let mut chosen_theme = self.prefs.theme;
+                        let theme_w = if ui.available_width() < 420.0 { 116.0 } else { 142.0 };
                         egui::ComboBox::from_id_salt("theme_picker")
                             .selected_text(chosen_theme.name())
-                            .width(142.0)
+                            .width(theme_w)
                             .show_ui(ui, |ui| {
                                 for &tid in ThemeId::ALL {
                                     let tp = tid.palette();
@@ -438,7 +441,7 @@ impl TxCasterApp {
                         // Mute + [−] + 132px Slider + [+] + Live Numeric Readout + Scroll Wheel ±1
                         if tv_has_vol {
                             if show_telemetry {
-                                let vol_est_w = 264.0;
+                                let vol_est_w = 280.0;
                                 let gap = (ui.available_width() - vol_est_w).max(12.0);
                                 ui.add_space(gap);
                             }
@@ -845,30 +848,55 @@ impl TxCasterApp {
                         .as_ref()
                         .map(|m| m.path.to_string_lossy().into_owned());
 
-                    if let Some(full) = sub_path {
+                    let text_max_w = (drop_rect.width() - 28.0).max(80.0);
+                    if let Some(full) = &sub_path {
+                        let (disp_title, _) = Self::ellipsize_to_width(
+                            ui.painter(),
+                            &title_text,
+                            FontId::proportional(13.5),
+                            text_max_w,
+                        );
+                        let (disp_full, _) = Self::ellipsize_to_width(
+                            ui.painter(),
+                            full,
+                            FontId::monospace(10.5),
+                            text_max_w,
+                        );
                         ui.painter().text(
                             pos2(drop_rect.left() + 14.0, drop_rect.top() + 18.0),
                             Align2::LEFT_CENTER,
-                            title_text,
+                            disp_title,
                             FontId::proportional(13.5),
                             p.text,
                         );
                         ui.painter().text(
                             pos2(drop_rect.left() + 14.0, drop_rect.top() + 37.0),
                             Align2::LEFT_CENTER,
-                            full,
+                            disp_full,
                             FontId::monospace(10.5),
                             p.muted,
                         );
                     } else {
+                        let (disp_prompt, _) = Self::ellipsize_to_width(
+                            ui.painter(),
+                            &title_text,
+                            FontId::proportional(13.0),
+                            text_max_w,
+                        );
                         ui.painter().text(
                             drop_rect.center(),
                             Align2::CENTER_CENTER,
-                            title_text,
+                            disp_prompt,
                             FontId::proportional(13.0),
                             p.text_secondary,
                         );
                     }
+
+                    let drop_resp = if let Some(full) = &sub_path {
+                        drop_resp.on_hover_text(full)
+                    } else {
+                        drop_resp
+                    };
 
                     if drop_resp.clicked()
                         && let Some(path) = rfd::FileDialog::new()
@@ -899,18 +927,43 @@ impl TxCasterApp {
                             if m.is_hdr {
                                 Self::pill(ui, "HDR", p.gold, p.gold_bg, p.gold_border);
                             }
-                            let (audio_codec_lbl, audio_ch, audio_transcode) = m
+                            let (audio_codec_lbl, audio_ch, audio_sr, audio_transcode) = m
                                 .audio_track(self.selected_audio)
-                                .map(|tr| (tr.codec_name.to_uppercase(), tr.channels, tr.needs_transcode()))
+                                .map(|tr| {
+                                    (
+                                        tr.codec_name.to_uppercase(),
+                                        tr.channels,
+                                        tr.sample_rate,
+                                        tr.needs_transcode(),
+                                    )
+                                })
                                 .unwrap_or_else(|| {
-                                    (m.audio_codec.to_uppercase(), m.audio_channels, m.audio_needs_transcode())
+                                    (
+                                        m.audio_codec.to_uppercase(),
+                                        m.audio_channels,
+                                        m.audio_sample_rate,
+                                        m.audio_needs_transcode(),
+                                    )
                                 });
-                            let audio_txt = format!("{audio_codec_lbl} {audio_ch}ch");
+                            let audio_txt = if audio_sr > MAX_TV_AUDIO_SAMPLE_RATE {
+                                format!("{audio_codec_lbl} {audio_ch}ch {}kHz", audio_sr / 1000)
+                            } else {
+                                format!("{audio_codec_lbl} {audio_ch}ch")
+                            };
                             if audio_transcode {
                                 Self::pill(ui, &audio_txt, p.gold, p.gold_bg, p.gold_border);
                                 Self::pill(ui, s.dts_transcode_badge, p.gold, p.gold_bg, p.gold_border);
                             } else {
                                 Self::pill(ui, &audio_txt, p.text_secondary, p.surface, p.border);
+                            }
+                            if self.tv_audio_delay_ms != 0 {
+                                Self::pill(
+                                    ui,
+                                    &format!("Sync {:+}ms", self.tv_audio_delay_ms),
+                                    p.gold,
+                                    p.gold_bg,
+                                    p.gold_border,
+                                );
                             }
                             if m.duration > 0.0 {
                                 Self::pill(ui, &format_hms(m.duration), p.text_secondary, p.surface, p.border);
@@ -953,6 +1006,7 @@ impl TxCasterApp {
                                     s.stereo_downmix_badge
                                 } else if self.prefs.force_ffmpeg
                                     || audio_transcode
+                                    || self.tv_audio_delay_ms != 0
                                     || (self.ffmpeg_bin.is_some()
                                         && (!m.embedded_subtitles.is_empty()
                                             || self.selected_audio > 0
@@ -1130,7 +1184,7 @@ impl TxCasterApp {
 
                         let mut new_sel = self.sub_selection;
                         let mut close_sub_combo = false;
-                        let right_reserve = if has_active_sub { 166.0 } else { 104.0 };
+                        let right_reserve = if has_active_sub { 184.0 } else { 114.0 };
                         egui::ComboBox::from_id_salt("sub_selector")
                             .selected_text(selected_sub_text)
                             .width((ui.available_width() - right_reserve).max(200.0))
@@ -1357,17 +1411,109 @@ impl TxCasterApp {
                     });
                     ui.horizontal(|ui| {
                         if ui
-                            .checkbox(&mut self.prefs.auto_next_episode, s.auto_next_label)
-                            .changed()
-                        {
-                            self.save_prefs();
-                        }
-                        ui.add_space(12.0);
-                        if ui
                             .checkbox(&mut self.prefs.hdr_tonemap_burn_in, s.hdr_tonemap_burn_in_label)
                             .changed()
                         {
                             changed = true;
+                        }
+
+                        // Live manual TV Audio Sync (±ms, applies automatically while casting)
+                        let shift_held = ctx.input(|i| i.modifiers.shift);
+                        let fine_step = if shift_held { 250 } else { 50 };
+                        let coarse_step = if shift_held { 500 } else { 100 };
+                        let mut next_delay: Option<i32> = None;
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let sync_tip = "Live TV audio sync: + delays audio, − advances audio (Shift: ±250/±500 ms). Applies automatically while casting.";
+
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(format!("+{coarse_step}")).monospace().size(10.5).color(p.text))
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(vec2(38.0, 22.0)),
+                                )
+                                .on_hover_text(sync_tip)
+                                .clicked()
+                            {
+                                next_delay = Some(self.tv_audio_delay_ms + coarse_step);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(format!("+{fine_step}")).monospace().size(10.5).color(p.text))
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(vec2(32.0, 22.0)),
+                                )
+                                .on_hover_text(sync_tip)
+                                .clicked()
+                            {
+                                next_delay = Some(self.tv_audio_delay_ms + fine_step);
+                            }
+
+                            let delay_active = self.tv_audio_delay_ms != 0;
+                            let delay_lbl = if delay_active {
+                                format!("{:+} ms", self.tv_audio_delay_ms)
+                            } else {
+                                "0 ms".to_string()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(delay_lbl)
+                                            .monospace()
+                                            .strong()
+                                            .size(11.0)
+                                            .color(if delay_active { p.gold } else { p.text_secondary }),
+                                    )
+                                    .fill(if delay_active { p.gold_bg } else { p.surface })
+                                    .stroke(Stroke::new(1.0, if delay_active { p.gold_border } else { p.border }))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(vec2(62.0, 22.0)),
+                                )
+                                .on_hover_text("Click to reset TV audio sync to 0 ms")
+                                .clicked()
+                                && delay_active
+                            {
+                                next_delay = Some(0);
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(format!("-{fine_step}")).monospace().size(10.5).color(p.text))
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(vec2(32.0, 22.0)),
+                                )
+                                .on_hover_text(sync_tip)
+                                .clicked()
+                            {
+                                next_delay = Some(self.tv_audio_delay_ms - fine_step);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(format!("-{coarse_step}")).monospace().size(10.5).color(p.text))
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(vec2(38.0, 22.0)),
+                                )
+                                .on_hover_text(sync_tip)
+                                .clicked()
+                            {
+                                next_delay = Some(self.tv_audio_delay_ms - coarse_step);
+                            }
+
+                            ui.label(RichText::new(s.local_audio_delay).small().color(p.muted))
+                                .on_hover_text(sync_tip);
+                        });
+
+                        if let Some(ms) = next_delay {
+                            self.queue_tv_audio_delay_ms(ms);
                         }
                     });
                     // Smart TV AI / GPU Upscaling row (probed dynamically per GPU & FFmpeg build;
