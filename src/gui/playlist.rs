@@ -4,12 +4,19 @@ use std::path::{Path, PathBuf};
 use super::types::VIDEO_EXTS;
 
 /// Natural alphanumeric comparator so `S01E2.mp4` sorts before `S01E10.mp4`.
+/// Uses Unicode case folding for Czech/German/etc. filenames and deterministic tie-breaking
+/// (digit-token length, then raw string comparison) so `"ep01.mp4"` vs `"ep1.mp4"` is total.
 pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let mut ia = a.chars().peekable();
     let mut ib = b.chars().peekable();
+    let mut len_tie: Option<std::cmp::Ordering> = None;
     loop {
         match (ia.peek(), ib.peek()) {
-            (None, None) => return std::cmp::Ordering::Equal,
+            (None, None) => {
+                return len_tie
+                    .filter(|&o| o != std::cmp::Ordering::Equal)
+                    .unwrap_or_else(|| a.cmp(b));
+            }
             (None, Some(_)) => return std::cmp::Ordering::Less,
             (Some(_), None) => return std::cmp::Ordering::Greater,
             (Some(&ca), Some(&cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
@@ -37,9 +44,12 @@ pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
                 }
+                if len_tie.is_none() && na.len() != nb.len() {
+                    len_tie = Some(na.len().cmp(&nb.len()));
+                }
             }
             (Some(&ca), Some(&cb)) => {
-                let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+                let ord = ca.to_lowercase().cmp(cb.to_lowercase());
                 if ord != std::cmp::Ordering::Equal {
                     return ord;
                 }
@@ -117,6 +127,35 @@ mod tests {
         let mut list = vec!["Show_S01E10.mp4", "Show_S01E2.mp4", "Show_S01E1.mp4"];
         list.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(list, vec!["Show_S01E1.mp4", "Show_S01E2.mp4", "Show_S01E10.mp4"]);
+    }
+
+    #[test]
+    fn test_natural_cmp_deterministic_tie_breaking() {
+        // Equal numeric values must break deterministically by digit-token length,
+        // satisfying antisymmetry and reflexivity.
+        assert_eq!(natural_cmp("ep1.mp4", "ep01.mp4"), std::cmp::Ordering::Less);
+        assert_eq!(natural_cmp("ep01.mp4", "ep1.mp4"), std::cmp::Ordering::Greater);
+        assert_eq!(natural_cmp("ep01.mp4", "ep01.mp4"), std::cmp::Ordering::Equal);
+
+        let mut list = vec!["ep001.mp4", "ep1.mp4", "ep01.mp4", "ep2.mp4"];
+        list.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(list, vec!["ep1.mp4", "ep01.mp4", "ep001.mp4", "ep2.mp4"]);
+    }
+
+    #[test]
+    fn test_natural_cmp_unicode_czech_german_case_folding() {
+        // Czech & German diacritics must fold case uniformly via Unicode to_lowercase()
+        // and fall back deterministically to raw string comparison on case-only ties.
+        assert_eq!(natural_cmp("Český_2.mp4", "český_10.mp4"), std::cmp::Ordering::Less);
+        assert_eq!(natural_cmp("český_2.mp4", "Český_10.mp4"), std::cmp::Ordering::Less);
+        assert_eq!(natural_cmp("Übung_2.mp4", "übung_10.mp4"), std::cmp::Ordering::Less);
+        assert_eq!(natural_cmp("übung_2.mp4", "Übung_10.mp4"), std::cmp::Ordering::Less);
+
+        // Case-only tie breaks deterministically via raw string comparison
+        let ab = natural_cmp("Část.mp4", "část.mp4");
+        let ba = natural_cmp("část.mp4", "Část.mp4");
+        assert_ne!(ab, std::cmp::Ordering::Equal);
+        assert_eq!(ab, ba.reverse());
     }
 
     #[test]

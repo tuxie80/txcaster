@@ -24,6 +24,8 @@ pub enum Icon {
     Pin,
     Moon,
     Camera,
+    Shade,
+    Unshade,
 }
 
 fn snap_px(v: f32, ppp: f32) -> f32 {
@@ -39,7 +41,7 @@ fn snap_rect(r: Rect, ppp: f32) -> Rect {
 }
 
 pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
-    let ppp = painter.pixels_per_point().max(1.0);
+    let ppp = painter.pixels_per_point().max(0.1);
     let c = snap_pos(rect.center(), ppp);
     let s = rect.width().min(rect.height());
     if !s.is_finite() || s <= 0.0 {
@@ -52,9 +54,9 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Play => {
             let r = s * 0.36;
             let pts = vec![
-                pos2(c.x - r * 0.65, c.y - r),
-                pos2(c.x + r * 0.95, c.y),
-                pos2(c.x - r * 0.65, c.y + r),
+                snap_pos(pos2(c.x - r * 0.65, c.y - r), ppp),
+                snap_pos(pos2(c.x + r * 0.95, c.y), ppp),
+                snap_pos(pos2(c.x - r * 0.65, c.y + r), ppp),
             ];
             painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
         }
@@ -82,9 +84,9 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let r = s * 0.30;
             for dx in [-r * 0.62, r * 0.52] {
                 let pts = vec![
-                    pos2(c.x + dx + r * 0.55, c.y - r * 0.9),
-                    pos2(c.x + dx - r * 0.75, c.y),
-                    pos2(c.x + dx + r * 0.55, c.y + r * 0.9),
+                    snap_pos(pos2(c.x + dx + r * 0.55, c.y - r * 0.9), ppp),
+                    snap_pos(pos2(c.x + dx - r * 0.75, c.y), ppp),
+                    snap_pos(pos2(c.x + dx + r * 0.55, c.y + r * 0.9), ppp),
                 ];
                 painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
             }
@@ -93,9 +95,9 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let r = s * 0.30;
             for dx in [-r * 0.52, r * 0.62] {
                 let pts = vec![
-                    pos2(c.x + dx - r * 0.55, c.y - r * 0.9),
-                    pos2(c.x + dx + r * 0.75, c.y),
-                    pos2(c.x + dx - r * 0.55, c.y + r * 0.9),
+                    snap_pos(pos2(c.x + dx - r * 0.55, c.y - r * 0.9), ppp),
+                    snap_pos(pos2(c.x + dx + r * 0.75, c.y), ppp),
+                    snap_pos(pos2(c.x + dx - r * 0.55, c.y + r * 0.9), ppp),
                 ];
                 painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
             }
@@ -176,24 +178,27 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Audio => {
             // Strictly convex speaker body (rect) + flared cone (trapezoid) + two soundwave arcs
             let sx = c.x - s * 0.36;
-            let body = Rect::from_min_max(
-                pos2(sx, c.y - s * 0.14),
-                pos2(sx + s * 0.18, c.y + s * 0.14),
+            let body = snap_rect(
+                Rect::from_min_max(
+                    pos2(sx, c.y - s * 0.14),
+                    pos2(sx + s * 0.18, c.y + s * 0.14),
+                ),
+                ppp,
             );
             painter.rect_filled(body, 0.5, color);
             let cone = vec![
-                pos2(sx + s * 0.18, c.y - s * 0.14),
-                pos2(sx + s * 0.38, c.y - s * 0.32),
-                pos2(sx + s * 0.38, c.y + s * 0.32),
-                pos2(sx + s * 0.18, c.y + s * 0.14),
+                snap_pos(pos2(sx + s * 0.18, c.y - s * 0.14), ppp),
+                snap_pos(pos2(sx + s * 0.38, c.y - s * 0.32), ppp),
+                snap_pos(pos2(sx + s * 0.38, c.y + s * 0.32), ppp),
+                snap_pos(pos2(sx + s * 0.18, c.y + s * 0.14), ppp),
             ];
             painter.add(Shape::convex_polygon(cone, color, Stroke::NONE));
-            let origin = pos2(sx + s * 0.40, c.y);
+            let origin = snap_pos(pos2(sx + s * 0.40, c.y), ppp);
             for rad in [s * 0.18, s * 0.32] {
                 let mut arc = Vec::with_capacity(9);
                 for i in 0..=8 {
                     let a = -0.82 + (i as f32 / 8.0) * 1.64;
-                    arc.push(pos2(origin.x + rad * a.cos(), origin.y + rad * a.sin()));
+                    arc.push(snap_pos(pos2(origin.x + rad * a.cos(), origin.y + rad * a.sin()), ppp));
                 }
                 painter.add(Shape::line(arc, stroke));
             }
@@ -258,47 +263,71 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let k = s * 0.20;
             // 4 outward corner brackets
             for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let corner = pos2(c.x + sx * d, c.y + sy * d);
-                painter.line_segment([corner, pos2(corner.x - sx * k, corner.y)], stroke);
-                painter.line_segment([corner, pos2(corner.x, corner.y - sy * k)], stroke);
+                let corner = snap_pos(pos2(c.x + sx * d, c.y + sy * d), ppp);
+                painter.line_segment([corner, snap_pos(pos2(corner.x - sx * k, corner.y), ppp)], stroke);
+                painter.line_segment([corner, snap_pos(pos2(corner.x, corner.y - sy * k), ppp)], stroke);
             }
         }
         Icon::ExitFullscreen => {
             let d = s * 0.16;
             let k = s * 0.20;
             for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let corner = pos2(c.x + sx * d, c.y + sy * d);
-                painter.line_segment([corner, pos2(corner.x + sx * k, corner.y)], stroke);
-                painter.line_segment([corner, pos2(corner.x, corner.y + sy * k)], stroke);
+                let corner = snap_pos(pos2(c.x + sx * d, c.y + sy * d), ppp);
+                painter.line_segment([corner, snap_pos(pos2(corner.x + sx * k, corner.y), ppp)], stroke);
+                painter.line_segment([corner, snap_pos(pos2(corner.x, corner.y + sy * k), ppp)], stroke);
             }
         }
         Icon::VolumeMute => {
             let sx = c.x - s * 0.36;
-            let body = Rect::from_min_max(
-                pos2(sx, c.y - s * 0.14),
-                pos2(sx + s * 0.18, c.y + s * 0.14),
+            let body = snap_rect(
+                Rect::from_min_max(
+                    pos2(sx, c.y - s * 0.14),
+                    pos2(sx + s * 0.18, c.y + s * 0.14),
+                ),
+                ppp,
             );
             painter.rect_filled(body, 0.5, color);
             let cone = vec![
-                pos2(sx + s * 0.18, c.y - s * 0.14),
-                pos2(sx + s * 0.38, c.y - s * 0.32),
-                pos2(sx + s * 0.38, c.y + s * 0.32),
-                pos2(sx + s * 0.18, c.y + s * 0.14),
+                snap_pos(pos2(sx + s * 0.18, c.y - s * 0.14), ppp),
+                snap_pos(pos2(sx + s * 0.38, c.y - s * 0.32), ppp),
+                snap_pos(pos2(sx + s * 0.38, c.y + s * 0.32), ppp),
+                snap_pos(pos2(sx + s * 0.18, c.y + s * 0.14), ppp),
             ];
             painter.add(Shape::convex_polygon(cone, color, Stroke::NONE));
             let x0 = c.x + s * 0.12;
             let d = s * 0.16;
-            painter.line_segment([pos2(x0, c.y - d), pos2(x0 + d * 2.0, c.y + d)], stroke);
-            painter.line_segment([pos2(x0 + d * 2.0, c.y - d), pos2(x0, c.y + d)], stroke);
+            painter.line_segment(
+                [snap_pos(pos2(x0, c.y - d), ppp), snap_pos(pos2(x0 + d * 2.0, c.y + d), ppp)],
+                stroke,
+            );
+            painter.line_segment(
+                [snap_pos(pos2(x0 + d * 2.0, c.y - d), ppp), snap_pos(pos2(x0, c.y + d), ppp)],
+                stroke,
+            );
         }
         Icon::Pin => {
             // Minimal thumbtack / always-on-top pin
-            let top = pos2(c.x, c.y - s * 0.32);
-            painter.line_segment([pos2(c.x - s * 0.22, top.y), pos2(c.x + s * 0.22, top.y)], stroke);
-            painter.line_segment([pos2(c.x - s * 0.14, top.y), pos2(c.x - s * 0.24, c.y + s * 0.06)], stroke);
-            painter.line_segment([pos2(c.x + s * 0.14, top.y), pos2(c.x + s * 0.24, c.y + s * 0.06)], stroke);
-            painter.line_segment([pos2(c.x - s * 0.28, c.y + s * 0.06), pos2(c.x + s * 0.28, c.y + s * 0.06)], stroke);
-            painter.line_segment([pos2(c.x, c.y + s * 0.06), pos2(c.x, c.y + s * 0.38)], stroke);
+            let top = snap_pos(pos2(c.x, c.y - s * 0.32), ppp);
+            painter.line_segment(
+                [snap_pos(pos2(c.x - s * 0.22, top.y), ppp), snap_pos(pos2(c.x + s * 0.22, top.y), ppp)],
+                stroke,
+            );
+            painter.line_segment(
+                [snap_pos(pos2(c.x - s * 0.14, top.y), ppp), snap_pos(pos2(c.x - s * 0.24, c.y + s * 0.06), ppp)],
+                stroke,
+            );
+            painter.line_segment(
+                [snap_pos(pos2(c.x + s * 0.14, top.y), ppp), snap_pos(pos2(c.x + s * 0.24, c.y + s * 0.06), ppp)],
+                stroke,
+            );
+            painter.line_segment(
+                [snap_pos(pos2(c.x - s * 0.28, c.y + s * 0.06), ppp), snap_pos(pos2(c.x + s * 0.28, c.y + s * 0.06), ppp)],
+                stroke,
+            );
+            painter.line_segment(
+                [snap_pos(pos2(c.x, c.y + s * 0.06), ppp), snap_pos(pos2(c.x, c.y + s * 0.38), ppp)],
+                stroke,
+            );
         }
         Icon::Moon => {
             // Closed crescent moon silhouette for Night Mode audio normalization
@@ -332,6 +361,44 @@ pub fn draw(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
             );
         }
+        Icon::Shade => {
+            // Winamp Windowshade collapse icon (top bar + upward chevron)
+            let bar = snap_rect(
+                Rect::from_center_size(pos2(c.x, c.y - s * 0.24), vec2(s * 0.72, (s * 0.14).max(2.0))),
+                ppp,
+            );
+            painter.rect_filled(bar, 1.0, color);
+            let cy = c.y + s * 0.12;
+            let hw = s * 0.24;
+            let hh = s * 0.16;
+            painter.add(Shape::line(
+                vec![
+                    snap_pos(pos2(c.x - hw, cy + hh), ppp),
+                    snap_pos(pos2(c.x, cy - hh), ppp),
+                    snap_pos(pos2(c.x + hw, cy + hh), ppp),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Unshade => {
+            // Winamp Windowshade expand icon (top bar + downward chevron)
+            let bar = snap_rect(
+                Rect::from_center_size(pos2(c.x, c.y - s * 0.24), vec2(s * 0.72, (s * 0.14).max(2.0))),
+                ppp,
+            );
+            painter.rect_filled(bar, 1.0, color);
+            let cy = c.y + s * 0.12;
+            let hw = s * 0.24;
+            let hh = s * 0.16;
+            painter.add(Shape::line(
+                vec![
+                    snap_pos(pos2(c.x - hw, cy - hh), ppp),
+                    snap_pos(pos2(c.x, cy + hh), ppp),
+                    snap_pos(pos2(c.x + hw, cy - hh), ppp),
+                ],
+                stroke,
+            ));
+        }
     }
 }
 
@@ -348,21 +415,42 @@ pub fn icon_button(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     if ui.is_rect_visible(rect) {
-        let fill = if resp.is_pointer_button_down_on() {
-            hover_bg.gamma_multiply(0.85)
+        let pressed = resp.is_pointer_button_down_on();
+        let fill = if pressed {
+            hover_bg.gamma_multiply(0.82)
         } else if resp.hovered() {
             hover_bg
         } else {
             bg
         };
-        ui.painter().rect(
+        let p = ui.painter();
+        p.rect(
             rect,
-            egui::CornerRadius::same(7),
+            egui::CornerRadius::same(5),
             fill,
             Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
-        draw(ui.painter(), rect.shrink(size * 0.22), icon, fg);
+        // Subtle machined top bevel highlight (Winamp/TxPlayer tactile keycap feel)
+        if !pressed {
+            let hi = Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 30 } else { 18 });
+            p.line_segment(
+                [
+                    pos2(rect.left() + 3.0, rect.top() + 1.5),
+                    pos2(rect.right() - 3.0, rect.top() + 1.5),
+                ],
+                Stroke::new(1.0, hi),
+            );
+        }
+        let icon_rect = if pressed {
+            rect.shrink(size * 0.22).translate(vec2(0.0, 0.75))
+        } else {
+            rect.shrink(size * 0.22)
+        };
+        draw(p, icon_rect, icon, fg);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if tooltip.is_empty() {
         resp

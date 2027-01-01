@@ -284,17 +284,27 @@ impl SubtitleStyle {
     }
 }
 
-/// Escapes a value for FFmpeg filtergraph option syntax (`\`, `:`, `'`, `,`, `[`, `]`, `;`).
+/// Escapes a value for FFmpeg two-level filtergraph + option syntax:
+/// normalizes Windows `\` separators to `/` and applies two-level escaping for `:`, `'`, `=`,
+/// plus filtergraph-level escaping for `,`, `[`, `]`, `;` so arbitrary paths never break
+/// `subtitles=` / `ass=` / `fontsdir=` filter parsing.
 fn escape_ffmpeg_filter_value(val: &str) -> String {
-    let mut out = String::with_capacity(val.len() + 8);
+    let mut out = String::with_capacity(val.len() + 16);
     for ch in val.chars() {
         if ch.is_control() {
             continue;
         }
-        if matches!(ch, '\\' | ':' | '\'' | ',' | '[' | ']' | ';') {
-            out.push('\\');
+        match ch {
+            '\\' => out.push('/'),
+            ':' => out.push_str(r"\\:"),
+            '\'' => out.push_str(r"\\\'"),
+            '=' => out.push_str(r"\\="),
+            ',' | '[' | ']' | ';' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
         }
-        out.push(ch);
     }
     out
 }
@@ -637,6 +647,93 @@ impl HwAccel {
     }
 }
 
+/// Runs a subprocess while draining stdout/stderr concurrently on helper threads (preventing
+/// pipe buffer deadlocks), enforcing both a hard watchdog `timeout` and optional cooperative
+/// `cancel` flag, and killing + reaping the child on timeout or cancellation.
+pub(crate) fn run_cmd_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<std::process::Output, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("Operation cancelled by user.".to_string());
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn subprocess: {e}"))?;
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err("Operation cancelled by user.".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!("Subprocess timed out after {}s.", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("Failed waiting for subprocess: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Runs a short probe command with a hard watchdog timeout so a hung GPU driver or stalled NAS
 /// mount can never block background capability probing indefinitely.
 pub fn run_cmd_status_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
@@ -788,6 +885,13 @@ pub fn detect_hw_accel(ffmpeg_bin: &Path) -> HwAccel {
     }
 
     HwAccel::Cpu
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoEncodeProfile {
+    Standard,
+    UpscaleHevc,
+    UpscaleH264,
 }
 
 #[derive(Debug, Clone)]
@@ -1074,283 +1178,160 @@ impl StreamSession {
     }
 
     fn push_video_encode_args(args: &mut Vec<String>, hw_accel: HwAccel) {
-        match hw_accel {
-            HwAccel::NvencCuda => {
-                // Omit hardcoded `-level:v 5.1` so NVENC auto-selects 4.1/4.2 for 1080p (compatible
-                // with pre-2016 TVs) and 5.2 for 4K@60fps without init failures.
-                args.extend([
-                    "-c:v".to_string(),
-                    "h264_nvenc".to_string(),
-                    "-profile:v".to_string(),
-                    "high".to_string(),
-                    "-g".to_string(),
-                    "48".to_string(),
-                    "-bf".to_string(),
-                    "0".to_string(),
-                    "-preset".to_string(),
-                    "p2".to_string(),
-                    "-rc".to_string(),
-                    "vbr".to_string(),
-                    "-cq".to_string(),
-                    "22".to_string(),
-                    "-maxrate".to_string(),
-                    "22M".to_string(),
-                    "-bufsize".to_string(),
-                    "44M".to_string(),
-                    "-pix_fmt".to_string(),
-                    "nv12".to_string(),
-                ]);
-            }
-            HwAccel::Qsv => {
-                args.extend([
-                    "-c:v".to_string(),
-                    "h264_qsv".to_string(),
-                    "-profile:v".to_string(),
-                    "high".to_string(),
-                    "-g".to_string(),
-                    "48".to_string(),
-                    "-bf".to_string(),
-                    "0".to_string(),
-                    "-preset".to_string(),
-                    "veryfast".to_string(),
-                    "-global_quality".to_string(),
-                    "22".to_string(),
-                    "-maxrate".to_string(),
-                    "22M".to_string(),
-                    "-bufsize".to_string(),
-                    "44M".to_string(),
-                    "-pix_fmt".to_string(),
-                    "nv12".to_string(),
-                ]);
-            }
-            HwAccel::Amf => {
-                // Use `vbr_peak` instead of `cqp` so `-maxrate`/`-bufsize` actually cap LAN spikes.
-                args.extend([
-                    "-c:v".to_string(),
-                    "h264_amf".to_string(),
-                    "-profile:v".to_string(),
-                    "high".to_string(),
-                    "-g".to_string(),
-                    "48".to_string(),
-                    "-bf".to_string(),
-                    "0".to_string(),
-                    "-quality".to_string(),
-                    "speed".to_string(),
-                    "-rc".to_string(),
-                    "vbr_peak".to_string(),
-                    "-b:v".to_string(),
-                    "16M".to_string(),
-                    "-maxrate".to_string(),
-                    "22M".to_string(),
-                    "-bufsize".to_string(),
-                    "44M".to_string(),
-                    "-pix_fmt".to_string(),
-                    "nv12".to_string(),
-                ]);
-            }
-            HwAccel::Vaapi => {
-                args.extend([
-                    "-c:v".to_string(),
-                    "h264_vaapi".to_string(),
-                    "-profile:v".to_string(),
-                    "high".to_string(),
-                    "-g".to_string(),
-                    "48".to_string(),
-                    "-bf".to_string(),
-                    "0".to_string(),
-                    "-qp".to_string(),
-                    "22".to_string(),
-                ]);
-            }
-            HwAccel::VideoToolbox => {
-                args.extend([
-                    "-c:v".to_string(),
-                    "h264_videotoolbox".to_string(),
-                    "-profile:v".to_string(),
-                    "high".to_string(),
-                    "-g".to_string(),
-                    "48".to_string(),
-                    "-b:v".to_string(),
-                    "16M".to_string(),
-                    "-maxrate".to_string(),
-                    "22M".to_string(),
-                    "-bufsize".to_string(),
-                    "44M".to_string(),
-                    "-pix_fmt".to_string(),
-                    "yuv420p".to_string(),
-                ]);
-            }
-            HwAccel::Cpu => {
-                args.extend([
-                    "-c:v".to_string(),
-                    "libx264".to_string(),
-                    "-profile:v".to_string(),
-                    "high".to_string(),
-                    "-g".to_string(),
-                    "48".to_string(),
-                    "-bf".to_string(),
-                    "0".to_string(),
-                    "-preset".to_string(),
-                    "superfast".to_string(),
-                    "-crf".to_string(),
-                    "21".to_string(),
-                    "-maxrate".to_string(),
-                    "16M".to_string(),
-                    "-bufsize".to_string(),
-                    "32M".to_string(),
-                    "-pix_fmt".to_string(),
-                    "yuv420p".to_string(),
-                ]);
-            }
-        }
+        Self::push_video_encode_args_with_profile(args, hw_accel, VideoEncodeProfile::Standard);
     }
 
     /// High-quality GPU encoder settings for upscaled 1080p/4K Smart TV streams:
     /// prefers hardware HEVC (`hevc_nvenc` / `hevc_qsv` / `hevc_amf` / `hevc_videotoolbox`) when
     /// enabled and supported so reconstructed neural detail is not crushed by low-bitrate H.264.
     fn push_upscale_video_encode_args(&self, args: &mut Vec<String>) {
-        if self.use_hevc_for_upscale() {
-            match self.hw_accel {
-                HwAccel::NvencCuda => {
-                    args.extend([
-                        "-c:v".to_string(),
-                        "hevc_nvenc".to_string(),
-                        "-profile:v".to_string(),
-                        "main".to_string(),
-                        "-tier".to_string(),
-                        "high".to_string(),
-                        "-g".to_string(),
-                        "48".to_string(),
-                        "-bf".to_string(),
-                        "0".to_string(),
-                        "-preset".to_string(),
-                        "p4".to_string(),
-                        "-rc".to_string(),
-                        "vbr".to_string(),
-                        "-cq".to_string(),
-                        "19".to_string(),
-                        "-maxrate".to_string(),
-                        "35M".to_string(),
-                        "-bufsize".to_string(),
-                        "70M".to_string(),
-                        "-pix_fmt".to_string(),
-                        "nv12".to_string(),
-                    ]);
-                    return;
-                }
-                HwAccel::Qsv => {
-                    args.extend([
-                        "-c:v".to_string(),
-                        "hevc_qsv".to_string(),
-                        "-profile:v".to_string(),
-                        "main".to_string(),
-                        "-g".to_string(),
-                        "48".to_string(),
-                        "-bf".to_string(),
-                        "0".to_string(),
-                        "-preset".to_string(),
-                        "faster".to_string(),
-                        "-global_quality".to_string(),
-                        "20".to_string(),
-                        "-maxrate".to_string(),
-                        "35M".to_string(),
-                        "-bufsize".to_string(),
-                        "70M".to_string(),
-                        "-pix_fmt".to_string(),
-                        "nv12".to_string(),
-                    ]);
-                    return;
-                }
-                HwAccel::Amf => {
-                    args.extend([
-                        "-c:v".to_string(),
-                        "hevc_amf".to_string(),
-                        "-profile:v".to_string(),
-                        "main".to_string(),
-                        "-g".to_string(),
-                        "48".to_string(),
-                        "-bf".to_string(),
-                        "0".to_string(),
-                        "-quality".to_string(),
-                        "balanced".to_string(),
-                        "-rc".to_string(),
-                        "vbr_peak".to_string(),
-                        "-b:v".to_string(),
-                        "24M".to_string(),
-                        "-maxrate".to_string(),
-                        "35M".to_string(),
-                        "-bufsize".to_string(),
-                        "70M".to_string(),
-                        "-pix_fmt".to_string(),
-                        "nv12".to_string(),
-                    ]);
-                    return;
-                }
-                HwAccel::Vaapi => {
-                    args.extend([
-                        "-c:v".to_string(),
-                        "hevc_vaapi".to_string(),
-                        "-profile:v".to_string(),
-                        "main".to_string(),
-                        "-g".to_string(),
-                        "48".to_string(),
-                        "-bf".to_string(),
-                        "0".to_string(),
-                        "-qp".to_string(),
-                        "20".to_string(),
-                    ]);
-                    return;
-                }
-                HwAccel::VideoToolbox => {
-                    args.extend([
-                        "-c:v".to_string(),
-                        "hevc_videotoolbox".to_string(),
-                        "-tag:v".to_string(),
-                        "hvc1".to_string(),
-                        "-g".to_string(),
-                        "48".to_string(),
-                        "-b:v".to_string(),
-                        "24M".to_string(),
-                        "-maxrate".to_string(),
-                        "35M".to_string(),
-                        "-bufsize".to_string(),
-                        "70M".to_string(),
-                        "-pix_fmt".to_string(),
-                        "yuv420p".to_string(),
-                    ]);
-                    return;
-                }
-                HwAccel::Cpu => {}
-            }
-        }
+        let profile = if self.use_hevc_for_upscale() {
+            VideoEncodeProfile::UpscaleHevc
+        } else {
+            VideoEncodeProfile::UpscaleH264
+        };
+        Self::push_video_encode_args_with_profile(args, self.hw_accel, profile);
+    }
 
-        // High-quality H.264 fallback (compatible with every TV, including pre-2016 models)
-        match self.hw_accel {
-            HwAccel::NvencCuda => {
-                args.extend([
-                    "-c:v".to_string(),
-                    "h264_nvenc".to_string(),
-                    "-profile:v".to_string(),
-                    "high".to_string(),
-                    "-g".to_string(),
-                    "48".to_string(),
-                    "-bf".to_string(),
-                    "0".to_string(),
-                    "-preset".to_string(),
-                    "p4".to_string(),
-                    "-rc".to_string(),
-                    "vbr".to_string(),
-                    "-cq".to_string(),
-                    "19".to_string(),
-                    "-maxrate".to_string(),
-                    "32M".to_string(),
-                    "-bufsize".to_string(),
-                    "64M".to_string(),
-                    "-pix_fmt".to_string(),
-                    "nv12".to_string(),
-                ]);
+    fn push_video_encode_args_with_profile(
+        args: &mut Vec<String>,
+        hw_accel: HwAccel,
+        profile: VideoEncodeProfile,
+    ) {
+        let extend_strs = |dst: &mut Vec<String>, items: &[&str]| {
+            dst.extend(items.iter().map(|s| (*s).to_string()));
+        };
+
+        // CPU fallback never emits hardware HEVC; reuse standard libx264 profile.
+        let effective_profile = if hw_accel == HwAccel::Cpu {
+            VideoEncodeProfile::Standard
+        } else {
+            profile
+        };
+
+        match (hw_accel, effective_profile) {
+            (HwAccel::NvencCuda, VideoEncodeProfile::UpscaleHevc) => {
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "hevc_nvenc", "-profile:v", "main", "-tier", "high", "-g", "48",
+                        "-bf", "0", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-maxrate", "35M",
+                        "-bufsize", "70M", "-pix_fmt", "nv12",
+                    ],
+                );
             }
-            _ => Self::push_video_encode_args(args, self.hw_accel),
+            (HwAccel::NvencCuda, VideoEncodeProfile::UpscaleH264) => {
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "h264_nvenc", "-profile:v", "high", "-g", "48", "-bf", "0",
+                        "-preset", "p4", "-rc", "vbr", "-cq", "19", "-maxrate", "32M", "-bufsize",
+                        "64M", "-pix_fmt", "nv12",
+                    ],
+                );
+            }
+            (HwAccel::NvencCuda, VideoEncodeProfile::Standard) => {
+                // Omit hardcoded `-level:v 5.1` so NVENC auto-selects 4.1/4.2 for 1080p (compatible
+                // with pre-2016 TVs) and 5.2 for 4K@60fps without init failures.
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "h264_nvenc", "-profile:v", "high", "-g", "48", "-bf", "0",
+                        "-preset", "p2", "-rc", "vbr", "-cq", "22", "-maxrate", "22M", "-bufsize",
+                        "44M", "-pix_fmt", "nv12",
+                    ],
+                );
+            }
+            (HwAccel::Qsv, VideoEncodeProfile::UpscaleHevc) => {
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "hevc_qsv", "-profile:v", "main", "-g", "48", "-bf", "0",
+                        "-preset", "faster", "-global_quality", "20", "-maxrate", "35M",
+                        "-bufsize", "70M", "-pix_fmt", "nv12",
+                    ],
+                );
+            }
+            (HwAccel::Qsv, VideoEncodeProfile::Standard | VideoEncodeProfile::UpscaleH264) => {
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "h264_qsv", "-profile:v", "high", "-g", "48", "-bf", "0",
+                        "-preset", "veryfast", "-global_quality", "22", "-maxrate", "22M",
+                        "-bufsize", "44M", "-pix_fmt", "nv12",
+                    ],
+                );
+            }
+            (HwAccel::Amf, VideoEncodeProfile::UpscaleHevc) => {
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "hevc_amf", "-profile:v", "main", "-g", "48", "-bf", "0",
+                        "-quality", "balanced", "-rc", "vbr_peak", "-b:v", "24M", "-maxrate",
+                        "35M", "-bufsize", "70M", "-pix_fmt", "nv12",
+                    ],
+                );
+            }
+            (HwAccel::Amf, VideoEncodeProfile::Standard | VideoEncodeProfile::UpscaleH264) => {
+                // Use `vbr_peak` instead of `cqp` so `-maxrate`/`-bufsize` actually cap LAN spikes.
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "h264_amf", "-profile:v", "high", "-g", "48", "-bf", "0",
+                        "-quality", "speed", "-rc", "vbr_peak", "-b:v", "16M", "-maxrate", "22M",
+                        "-bufsize", "44M", "-pix_fmt", "nv12",
+                    ],
+                );
+            }
+            (HwAccel::Vaapi, VideoEncodeProfile::UpscaleHevc) => {
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "hevc_vaapi", "-profile:v", "main", "-g", "48", "-bf", "0", "-qp",
+                        "20",
+                    ],
+                );
+            }
+            (HwAccel::Vaapi, VideoEncodeProfile::Standard | VideoEncodeProfile::UpscaleH264) => {
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "h264_vaapi", "-profile:v", "high", "-g", "48", "-bf", "0", "-qp",
+                        "22",
+                    ],
+                );
+            }
+            (HwAccel::VideoToolbox, VideoEncodeProfile::UpscaleHevc) => {
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "hevc_videotoolbox", "-tag:v", "hvc1", "-g", "48", "-b:v", "24M",
+                        "-maxrate", "35M", "-bufsize", "70M", "-pix_fmt", "yuv420p",
+                    ],
+                );
+            }
+            (
+                HwAccel::VideoToolbox,
+                VideoEncodeProfile::Standard | VideoEncodeProfile::UpscaleH264,
+            ) => {
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "h264_videotoolbox", "-profile:v", "high", "-g", "48", "-b:v",
+                        "16M", "-maxrate", "22M", "-bufsize", "44M", "-pix_fmt", "yuv420p",
+                    ],
+                );
+            }
+            (HwAccel::Cpu, _) => {
+                extend_strs(
+                    args,
+                    &[
+                        "-c:v", "libx264", "-profile:v", "high", "-g", "48", "-bf", "0",
+                        "-preset", "superfast", "-crf", "21", "-maxrate", "16M", "-bufsize", "32M",
+                        "-pix_fmt", "yuv420p",
+                    ],
+                );
+            }
         }
     }
 
@@ -1398,7 +1379,7 @@ impl StreamSession {
                 .unwrap_or_default();
                 let hdr_opt = if self.media.is_hdr {
                     handles_hdr_tonemap = true;
-                    ":color_primaries=bt709:color_trc=bt709:colorspace=bt709:tonemapping=bt.2390"
+                    ":color_primaries=bt709:color_trc=bt709:colorspace=bt709:tonemapping=bt.2390:format=yuv420p"
                 } else {
                     ""
                 };
@@ -1427,7 +1408,7 @@ impl StreamSession {
                     steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
                     handles_hdr_tonemap = true;
                 }
-                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
+                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue && self.gpu_caps.has_hqdn3d {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
                 if self.gpu_caps.has_zscale {
@@ -1443,17 +1424,16 @@ impl StreamSession {
                 }
             }
             TvUpscaleBackend::AmdSrAmf => {
-                init_args.extend([
-                    "-init_hw_device".to_string(),
-                    "amf=amf:0".to_string(),
-                    "-filter_hw_device".to_string(),
-                    "amf".to_string(),
-                ]);
+                init_args.extend(
+                    crate::upscale::amd_amf_hw_device_args()
+                        .iter()
+                        .map(|s| (*s).to_string()),
+                );
                 if self.media.is_hdr && self.can_tonemap_hdr() {
                     steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
                     handles_hdr_tonemap = true;
                 }
-                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
+                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue && self.gpu_caps.has_hqdn3d {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
                 let sharp = match self.tv_upscale.quality {
@@ -1499,7 +1479,7 @@ impl StreamSession {
                     steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
                     handles_hdr_tonemap = true;
                 }
-                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
+                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue && self.gpu_caps.has_hqdn3d {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
                 steps.push(format!(
@@ -1514,7 +1494,7 @@ impl StreamSession {
                     steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
                     handles_hdr_tonemap = true;
                 }
-                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
+                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue && self.gpu_caps.has_hqdn3d {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
                 steps.push(format!("zscale=w={dst_w}:h={dst_h}:f=lanczos"));
@@ -1535,7 +1515,7 @@ impl StreamSession {
                     steps.push(HDR_TO_SDR_TONEMAP_VF.to_string());
                     handles_hdr_tonemap = true;
                 }
-                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue {
+                if self.tv_upscale.quality == TvUpscaleQuality::OldRipRescue && self.gpu_caps.has_hqdn3d {
                     steps.push("hqdn3d=1.2:1.2:2.5:2.5".to_string());
                 }
                 steps.push(format!("scale={dst_w}:{dst_h}:flags=lanczos"));
@@ -1563,10 +1543,8 @@ impl StreamSession {
         if self.media.needs_genpts() {
             args.extend(["-fflags".to_string(), "+genpts".to_string()]);
         }
-        if self.audio_delay_ms != 0 {
-            let delay_sec = self.audio_delay_ms.clamp(-10_000, 10_000) as f64 / 1000.0;
-            args.extend(["-itsoffset".to_string(), format!("{delay_sec:.3}")]);
-        }
+        // NOTE: Do NOT apply `-itsoffset` on Stage 1 video decoding — Stage 1 emits rawvideo
+        // frames (which drop PTS), and Stage 3 already applies `-itsoffset` to the audio input!
         if start_seconds > 0.5 {
             args.extend(["-ss".to_string(), format!("{start_seconds:.2}")]);
         }
@@ -2297,17 +2275,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -2441,8 +2416,351 @@ pub fn get_ffmpeg_download_plans(os_key: &str, arch_key: &str) -> Vec<Vec<&'stat
     }
 }
 
+const MAX_FFMPEG_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_XZ_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+
+// =============================================================================
+// Zero-dependency FIPS 180-4 SHA-256 (streaming + slice helper)
+// =============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Streaming FIPS 180-4 SHA-256 hasher so large downloaded archives can be hashed without loading
+/// hundreds of megabytes into RAM.
+pub(crate) struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, slot) in w.iter_mut().enumerate().take(16) {
+            let j = i * 4;
+            *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = need.min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
+        let total_bits = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn finalize_hex(self) -> String {
+        let digest = self.finalize();
+        let mut s = String::with_capacity(64);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for b in digest {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        s
+    }
+}
+
+/// Computes lowercase hex SHA-256 (FIPS 180-4) over `data`.
+#[allow(dead_code)]
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+/// Validates and normalizes a 64-character hexadecimal SHA-256 digest string.
+pub(crate) fn parse_sha256_hex(token: &str) -> Option<String> {
+    let clean = token.trim().trim_start_matches("sha256:");
+    if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(clean.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Strict redirect host allowlist for official FFmpeg/libmpv binary download mirrors.
+pub(crate) fn is_allowed_download_redirect_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "codeload.github.com"
+            | "www.gyan.dev"
+            | "gyan.dev"
+            | "johnvansickle.com"
+            | "www.johnvansickle.com"
+            | "ffmpeg.martin-riedl.de"
+            | "evermeet.cx"
+            | "www.evermeet.cx"
+    )
+}
+
+/// Creates a newly-allocated, unpredictable temporary directory (full 128-bit UUID, `0o700` on Unix)
+/// so downloads never touch predictable paths in shared temp directories.
+pub(crate) fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("{prefix}_{}", Uuid::new_v4().simple()));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|e| format!("Cannot create temporary directory {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+fn parse_sha256_text(text: &str, expected_filename: Option<&str>) -> Option<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    if let Some(want_name) = expected_filename {
+        for line in &lines {
+            let mut parts = line.split_whitespace();
+            let Some(hash_tok) = parts.next() else {
+                continue;
+            };
+            let Some(hash) = parse_sha256_hex(hash_tok) else {
+                continue;
+            };
+            if let Some(fname_tok) = parts.next() {
+                let clean_name = fname_tok.trim_start_matches('*');
+                let base = Path::new(clean_name)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(clean_name);
+                if base.eq_ignore_ascii_case(want_name) {
+                    return Some(hash);
+                }
+            }
+        }
+    }
+    if lines.len() == 1
+        && let Some(first_tok) = lines[0].split_whitespace().next()
+    {
+        return parse_sha256_hex(first_tok);
+    }
+    None
+}
+
+fn fetch_expected_sha256(client: &Client, url: &str) -> Option<String> {
+    let asset_name = url.rsplit('/').next().filter(|s| !s.is_empty());
+
+    // 1. Direct companion `<url>.sha256` (published by gyan.dev, evermeet.cx, etc.)
+    let sidecar_url = format!("{url}.sha256");
+    if let Ok(resp) = client.get(&sidecar_url).timeout(Duration::from_secs(12)).send()
+        && resp.status().is_success()
+        && let Ok(text) = resp.text()
+        && let Some(digest) = parse_sha256_text(&text, asset_name)
+    {
+        return Some(digest);
+    }
+
+    // 2. BtbN GitHub Releases companion `checksums.sha256`
+    if let Some((prefix, fname)) = url.rsplit_once('/')
+        && prefix.contains("github.com/BtbN/FFmpeg-Builds/releases/download/")
+    {
+        let sums_url = format!("{prefix}/checksums.sha256");
+        if let Ok(resp) = client.get(&sums_url).timeout(Duration::from_secs(12)).send()
+            && resp.status().is_success()
+            && let Ok(text) = resp.text()
+            && let Some(digest) = parse_sha256_text(&text, Some(fname))
+        {
+            return Some(digest);
+        }
+    }
+
+    None
+}
+
+/// Validates platform executable magic bytes before installing a downloaded binary.
+fn verify_binary_magic(head: &[u8], target_name: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if head.len() < 2 || &head[..2] != b"MZ" {
+            return Err(format!(
+                "Extracted binary {target_name} failed PE magic verification (missing MZ header)."
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if head.len() < 4 || &head[..4] != b"\x7fELF" {
+            return Err(format!(
+                "Extracted binary {target_name} failed ELF magic verification."
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ok = head.len() >= 4
+            && matches!(
+                &head[..4],
+                [0xFE, 0xED, 0xFA, 0xCE]
+                    | [0xFE, 0xED, 0xFA, 0xCF]
+                    | [0xCE, 0xFA, 0xED, 0xFE]
+                    | [0xCF, 0xFA, 0xED, 0xFE]
+                    | [0xCA, 0xFE, 0xBA, 0xBE]
+                    | [0xBE, 0xBA, 0xFE, 0xCA]
+                    | [0xCA, 0xFE, 0xBA, 0xBF]
+                    | [0xBF, 0xBA, 0xFE, 0xCA]
+            );
+        if !ok {
+            return Err(format!(
+                "Extracted binary {target_name} failed Mach-O magic verification."
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (head, target_name);
+        Ok(())
+    }
+}
+
+/// Rejects Zip Slip / Tar Slip path traversal entries (`..`, leading `/` or `\`, drive prefixes).
+fn is_safe_archive_entry_path(raw_name: &str) -> bool {
+    if raw_name.is_empty() || raw_name.starts_with('/') || raw_name.starts_with('\\') {
+        return false;
+    }
+    // Check normalized segments on both `/` and `\` regardless of host OS.
+    for seg in raw_name.split(['/', '\\']) {
+        if seg == ".." {
+            return false;
+        }
+        if seg.contains(':') {
+            return false;
+        }
+    }
+    for comp in Path::new(raw_name).components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return false;
+        }
+    }
+    true
+}
 
 struct LimitedWriter<W> {
     inner: W,
@@ -2464,23 +2782,53 @@ impl<W: Write> Write for LimitedWriter<W> {
     }
 }
 
-fn write_binary_atomic(reader: &mut dyn Read, install_dir: &Path, target_name: &str) -> Result<PathBuf, String> {
+fn write_binary_atomic(
+    reader: &mut dyn Read,
+    install_dir: &Path,
+    target_name: &str,
+    verify_magic: bool,
+    sha256_verified: bool,
+) -> Result<PathBuf, String> {
     let target = install_dir.join(target_name);
-    let part = install_dir.join(format!(
-        ".{target_name}.{}_{}.part",
-        std::process::id(),
-        &Uuid::new_v4().simple().to_string()[..8]
-    ));
+    let uid = Uuid::new_v4().simple().to_string();
+    let part = install_dir.join(format!(".{target_name}.{uid}.part"));
+    let backup = install_dir.join(format!(".{target_name}.{uid}.old"));
+
     let res = (|| -> Result<(), String> {
-        let mut out = File::create(&part).map_err(|e| format!("Cannot create {}: {e}", part.display()))?;
+        let mut out =
+            File::create(&part).map_err(|e| format!("Cannot create {}: {e}", part.display()))?;
         let mut limited = reader.take(MAX_EXTRACTED_BINARY_BYTES + 1);
-        let written = io::copy(&mut limited, &mut out)
-            .map_err(|e| format!("Write error for {target_name}: {e}"))?;
-        if written > MAX_EXTRACTED_BINARY_BYTES {
-            return Err(format!("Extracted binary {target_name} exceeds safety size limit."));
+        let mut total_written = 0u64;
+        let mut magic_head = [0u8; 4];
+        let mut magic_len = 0usize;
+        let mut buf = [0u8; 65_536];
+        loop {
+            let n = limited
+                .read(&mut buf)
+                .map_err(|e| format!("Read error for {target_name}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            if magic_len < magic_head.len() {
+                let take = (magic_head.len() - magic_len).min(n);
+                magic_head[magic_len..magic_len + take].copy_from_slice(&buf[..take]);
+                magic_len += take;
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("Write error for {target_name}: {e}"))?;
+            total_written = total_written.saturating_add(n as u64);
+            if total_written > MAX_EXTRACTED_BINARY_BYTES {
+                return Err(format!(
+                    "Extracted binary {target_name} exceeds safety size limit."
+                ));
+            }
         }
         out.flush().map_err(|e| format!("Flush error: {e}"))?;
         drop(out);
+
+        if verify_magic {
+            verify_binary_magic(&magic_head[..magic_len], target_name)?;
+        }
 
         #[cfg(unix)]
         {
@@ -2488,16 +2836,40 @@ fn write_binary_atomic(reader: &mut dyn Read, install_dir: &Path, target_name: &
             let _ = fs::set_permissions(&part, fs::Permissions::from_mode(0o755));
         }
 
-        fs::rename(&part, &target).map_err(|e| format!("Cannot install {target_name}: {e}"))?;
+        // Safe rename-aside so upgrading an existing binary on Windows never deletes a working
+        // binary before the replacement is safely moved into place.
+        let moved_old = if target.exists() {
+            fs::rename(&target, &backup)
+                .map_err(|e| format!("Cannot move existing {target_name} aside: {e}"))?;
+            true
+        } else {
+            false
+        };
+
+        if let Err(e) = fs::rename(&part, &target) {
+            if moved_old {
+                let _ = fs::rename(&backup, &target);
+            }
+            return Err(format!("Cannot install {target_name}: {e}"));
+        }
+        if moved_old {
+            let _ = fs::remove_file(&backup);
+        }
 
         #[cfg(target_os = "macos")]
         {
-            let _ = Command::new("xattr")
-                .args(["-d", "com.apple.quarantine"])
-                .arg(&target)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            if sha256_verified {
+                let _ = Command::new("xattr")
+                    .args(["-d", "com.apple.quarantine"])
+                    .arg(&target)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = sha256_verified;
         }
         Ok(())
     })();
@@ -2532,28 +2904,57 @@ fn detect_archive_kind(archive_path: &Path) -> Result<&'static str, String> {
     }
 }
 
+#[allow(dead_code)]
 pub fn extract_ffmpeg_from_archive(
     archive_path: &Path,
     install_dir: &Path,
     wanted: &HashSet<String>,
 ) -> Result<Vec<PathBuf>, String> {
+    extract_ffmpeg_from_archive_verified(archive_path, install_dir, wanted, false, false)
+}
+
+fn extract_ffmpeg_from_archive_verified(
+    archive_path: &Path,
+    install_dir: &Path,
+    wanted: &HashSet<String>,
+    verify_magic: bool,
+    sha256_verified: bool,
+) -> Result<Vec<PathBuf>, String> {
     let kind = detect_archive_kind(archive_path)?;
     let mut extracted = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
     if kind == "zip" {
         let file = File::open(archive_path).map_err(|e| format!("Cannot open ZIP: {e}"))?;
         let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Invalid ZIP: {e}"))?;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).map_err(|e| format!("ZIP entry error: {e}"))?;
+            let raw_name = entry.name().to_string();
+            if entry.enclosed_name().is_none() || !is_safe_archive_entry_path(&raw_name) {
+                return Err(format!(
+                    "Archive rejected: unsafe path traversal entry '{raw_name}'."
+                ));
+            }
             if entry.is_dir() {
                 continue;
             }
-            let fname = Path::new(entry.name())
+            let fname = Path::new(&raw_name)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             if wanted.contains(&fname) {
-                extracted.push(write_binary_atomic(&mut entry, install_dir, &fname)?);
+                if !seen.insert(fname.clone()) {
+                    return Err(format!(
+                        "Archive rejected: duplicate entry for '{fname}'."
+                    ));
+                }
+                extracted.push(write_binary_atomic(
+                    &mut entry,
+                    install_dir,
+                    &fname,
+                    verify_magic,
+                    sha256_verified,
+                )?);
             }
         }
     } else if kind == "tar.xz" {
@@ -2575,16 +2976,36 @@ pub fn extract_ffmpeg_from_archive(
             let mut archive = tar::Archive::new(tar_file);
             for entry_res in archive.entries().map_err(|e| format!("TAR error: {e}"))? {
                 let mut entry = entry_res.map_err(|e| format!("TAR entry error: {e}"))?;
+                let entry_path = entry
+                    .path()
+                    .map_err(|e| format!("Invalid TAR entry path: {e}"))?
+                    .into_owned();
+                let raw_name = entry_path.to_string_lossy().into_owned();
+                if !is_safe_archive_entry_path(&raw_name) {
+                    return Err(format!(
+                        "Archive rejected: unsafe path traversal entry '{raw_name}'."
+                    ));
+                }
                 if !entry.header().entry_type().is_file() {
                     continue;
                 }
-                let fname = entry
-                    .path()
-                    .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+                let fname = entry_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
                     .unwrap_or_default();
                 if wanted.contains(&fname) {
-                    extracted.push(write_binary_atomic(&mut entry, install_dir, &fname)?);
+                    if !seen.insert(fname.clone()) {
+                        return Err(format!(
+                            "Archive rejected: duplicate entry for '{fname}'."
+                        ));
+                    }
+                    extracted.push(write_binary_atomic(
+                        &mut entry,
+                        install_dir,
+                        &fname,
+                        verify_magic,
+                        sha256_verified,
+                    )?);
                 }
             }
             Ok(())
@@ -2617,8 +3038,26 @@ pub fn download_and_install_ffmpeg(
     fs::create_dir_all(install_dir)
         .map_err(|e| format!("Cannot create install folder {}: {e}", install_dir.display()))?;
 
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many HTTP redirects");
+        }
+        let next = attempt.url();
+        if next.scheme() != "https" {
+            return attempt.error("Blocked redirect to non-HTTPS URL");
+        }
+        let Some(host) = next.host_str().map(str::to_string) else {
+            return attempt.error("Blocked redirect with missing host");
+        };
+        if !is_allowed_download_redirect_host(&host) {
+            return attempt.error(format!("Blocked redirect to untrusted host: {host}"));
+        }
+        attempt.follow()
+    });
+
     let client = Client::builder()
         .https_only(true)
+        .redirect(redirect_policy)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
         .user_agent(format!("TxCaster/{APP_VERSION}"))
@@ -2630,13 +3069,7 @@ pub fn download_and_install_ffmpeg(
         if cancel.load(Ordering::Relaxed) {
             return Err("Download cancelled by user.".to_string());
         }
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "txcaster_dl_{}_{}_{}",
-            std::process::id(),
-            plan_idx,
-            &Uuid::new_v4().simple().to_string()[..6]
-        ));
-        let _ = fs::create_dir_all(&tmp_dir);
+        let tmp_dir = create_private_temp_dir("txcaster_ffmpeg_dl")?;
 
         let attempt: Result<(PathBuf, PathBuf), String> = (|| {
             for (idx, url) in urls.iter().enumerate() {
@@ -2651,6 +3084,7 @@ pub fn download_and_install_ffmpeg(
                 log_cb(format!("Downloading FFmpeg{part_lbl}: {url}"));
                 progress_cb(format!("Connecting{part_lbl}..."), 0, 0);
 
+                let expected_sha256 = fetch_expected_sha256(&client, url);
                 let mut resp = client
                     .get(*url)
                     .send()
@@ -2660,11 +3094,17 @@ pub fn download_and_install_ffmpeg(
                 }
 
                 let total = resp.content_length().unwrap_or(0);
+                if total > MAX_FFMPEG_DOWNLOAD_BYTES {
+                    return Err(format!(
+                        "FFmpeg archive size ({total} bytes) exceeds safety limit ({MAX_FFMPEG_DOWNLOAD_BYTES} bytes)."
+                    ));
+                }
                 // Archive format is detected from magic bytes in `extract_ffmpeg_from_archive`,
                 // so a clean local filename is immune to redirect URL path quirks.
                 let archive_path = tmp_dir.join(format!("ffmpeg_part_{idx}.archive"));
 
                 let mut out = File::create(&archive_path).map_err(|e| format!("Cannot save archive: {e}"))?;
+                let mut hasher = Sha256::new();
                 let mut downloaded = 0u64;
                 let mut buf = vec![0u8; 131_072];
                 loop {
@@ -2675,15 +3115,43 @@ pub fn download_and_install_ffmpeg(
                     if n == 0 {
                         break;
                     }
+                    downloaded = downloaded.saturating_add(n as u64);
+                    if downloaded > MAX_FFMPEG_DOWNLOAD_BYTES {
+                        return Err(format!(
+                            "FFmpeg download exceeded safety limit ({MAX_FFMPEG_DOWNLOAD_BYTES} bytes)."
+                        ));
+                    }
+                    hasher.update(&buf[..n]);
                     out.write_all(&buf[..n]).map_err(|e| format!("Disk write error: {e}"))?;
-                    downloaded += n as u64;
                     progress_cb(format!("Downloading FFmpeg{part_lbl}..."), downloaded, total);
                 }
                 out.flush().map_err(|e| format!("Flush error: {e}"))?;
                 drop(out);
 
+                let computed_sha256 = hasher.finalize_hex();
+                let sha256_verified = if let Some(expected) = expected_sha256 {
+                    if computed_sha256 != expected {
+                        return Err(format!(
+                            "SHA-256 verification failed for {url}: expected {expected}, got {computed_sha256}"
+                        ));
+                    }
+                    log_cb(format!("SHA-256 verified for FFmpeg{part_lbl}: {computed_sha256}"));
+                    true
+                } else {
+                    log_cb(format!(
+                        "No companion SHA-256 published for FFmpeg{part_lbl} (computed {computed_sha256})."
+                    ));
+                    false
+                };
+
                 progress_cb(format!("Extracting FFmpeg{part_lbl}..."), 100, 100);
-                extract_ffmpeg_from_archive(&archive_path, install_dir, &wanted)?;
+                extract_ffmpeg_from_archive_verified(
+                    &archive_path,
+                    install_dir,
+                    &wanted,
+                    true,
+                    sha256_verified,
+                )?;
             }
 
             let ff_path = install_dir.join(ff_name);
@@ -2696,11 +3164,11 @@ pub fn download_and_install_ffmpeg(
                 let mut cmd = Command::new(bin);
                 cmd.arg("-version").stdout(Stdio::null()).stderr(Stdio::null());
                 apply_no_window(&mut cmd);
-                let status = cmd
-                    .status()
-                    .map_err(|e| format!("Cannot execute {}: {e}", bin.display()))?;
-                if !status.success() {
-                    return Err(format!("Binary {} exited with {status}.", bin.display()));
+                if !run_cmd_status_with_timeout(&mut cmd, Duration::from_secs(10)) {
+                    return Err(format!(
+                        "Installed binary {} failed -version verification (or timed out).",
+                        bin.display()
+                    ));
                 }
             }
 
@@ -2945,7 +3413,7 @@ fn probe_audio_bitrate_from_packets(video_path: &Path, ffprobe_bin: &Path, audio
     .stderr(Stdio::null());
     apply_no_window(&mut cmd);
 
-    let Ok(output) = cmd.output() else {
+    let Ok(output) = run_cmd_output_with_timeout(&mut cmd, Duration::from_secs(10), None) else {
         return 0;
     };
     if !output.status.success() {
@@ -2998,7 +3466,7 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
     .stderr(Stdio::null());
     apply_no_window(&mut cmd);
 
-    let Ok(output) = cmd.output() else {
+    let Ok(output) = run_cmd_output_with_timeout(&mut cmd, Duration::from_secs(30), None) else {
         return info;
     };
     if !output.status.success() {
@@ -3204,25 +3672,24 @@ pub fn probe_media(video_path: &Path, ffprobe_bin: Option<&Path>) -> MediaInfo {
     info
 }
 
-/// Extracts an embedded text subtitle track (`0:s:{sub_index}`) from an MKV/MP4 container
-/// into a clean UTF-8 `.srt` file in `temp_dir` for DLNA `CaptionInfoEx` / `pv:subtitleFileUri` or Burn-in.
-pub fn extract_embedded_subtitle_to_srt(
-    video_path: &Path,
-    sub: &EmbeddedSubtitle,
+/// Extracts an embedded text subtitle track (`0:s:{sub_stream_index}`) from an MKV/MP4 container
+/// into a clean UTF-8 `.srt` file in `temp_dir`, with cooperative cancellation and a 180s watchdog
+/// timeout so slow NAS reads or cancelled UI selections never leave orphan FFmpeg processes behind.
+pub fn extract_embedded_subtitle_to_srt_cancellable(
     ffmpeg_bin: &Path,
+    video_path: &Path,
+    sub_stream_index: usize,
     temp_dir: &Path,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PreparedSubtitle, String> {
-    if !sub.is_text {
-        return Err(format!(
-            "Subtitle codec '{}' is image-based and cannot be extracted to .srt (use Burn-in).",
-            sub.codec_name
-        ));
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("Subtitle extraction cancelled by user.".to_string());
     }
 
     fs::create_dir_all(temp_dir).map_err(|e| format!("Cannot create temp directory: {e}"))?;
     let unique_name = format!(
         "subs_mkv_{}_{}.srt",
-        sub.sub_index,
+        sub_stream_index,
         &Uuid::new_v4().simple().to_string()[..8]
     );
     let out_path = temp_dir.join(unique_name);
@@ -3230,15 +3697,26 @@ pub fn extract_embedded_subtitle_to_srt(
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(video_path)
-        .args(["-vn", "-an", "-map", &format!("0:s:{}", sub.sub_index), "-c:s", "srt"])
+        .args([
+            "-vn",
+            "-an",
+            "-map",
+            &format!("0:s:{sub_stream_index}"),
+            "-c:s",
+            "srt",
+        ])
         .arg(&out_path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     apply_no_window(&mut cmd);
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to run FFmpeg for subtitle extraction: {e}"))?;
+    let output = match run_cmd_output_with_timeout(&mut cmd, Duration::from_secs(180), cancel) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = fs::remove_file(&out_path);
+            return Err(format!("Subtitle extraction aborted: {e}"));
+        }
+    };
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let _ = fs::remove_file(&out_path);
@@ -3253,7 +3731,8 @@ pub fn extract_embedded_subtitle_to_srt(
     // strip any UTF-8 BOM, normalize line endings (\r\n + trailing blank line), and strip inline tags.
     let raw = fs::read(&out_path).map_err(|e| format!("Cannot read extracted subtitle: {e}"))?;
     let (decoded, _) = crate::subtitles::decode_subtitle_bytes(&raw);
-    let text = crate::subtitles::strip_inline_font_overrides(decoded.trim_start_matches('\u{FEFF}'));
+    let text =
+        crate::subtitles::strip_inline_font_overrides(decoded.trim_start_matches('\u{FEFF}'));
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
@@ -3261,13 +3740,38 @@ pub fn extract_embedded_subtitle_to_srt(
         return Err("Extracted subtitle track is empty.".to_string());
     }
     let final_srt = format!("{}\r\n\r\n", trimmed.replace('\n', "\r\n"));
-    fs::write(&out_path, final_srt.as_bytes()).map_err(|e| format!("Cannot normalize extracted subtitle: {e}"))?;
+    fs::write(&out_path, final_srt.as_bytes())
+        .map_err(|e| format!("Cannot normalize extracted subtitle: {e}"))?;
 
     Ok(PreparedSubtitle {
         original_path: video_path.to_path_buf(),
         utf8_path: out_path,
-        detected_encoding: format!("MKV #{}", sub.sub_index + 1),
+        detected_encoding: format!("MKV #{}", sub_stream_index + 1),
     })
+}
+
+/// Extracts an embedded text subtitle track (`0:s:{sub_index}`) from an MKV/MP4 container
+/// into a clean UTF-8 `.srt` file in `temp_dir` for DLNA `CaptionInfoEx` / `pv:subtitleFileUri` or Burn-in.
+#[allow(dead_code)]
+pub fn extract_embedded_subtitle_to_srt(
+    video_path: &Path,
+    sub: &EmbeddedSubtitle,
+    ffmpeg_bin: &Path,
+    temp_dir: &Path,
+) -> Result<PreparedSubtitle, String> {
+    if !sub.is_text {
+        return Err(format!(
+            "Subtitle codec '{}' is image-based and cannot be extracted to .srt (use Burn-in).",
+            sub.codec_name
+        ));
+    }
+    extract_embedded_subtitle_to_srt_cancellable(
+        ffmpeg_bin,
+        video_path,
+        sub.sub_index,
+        temp_dir,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -4016,6 +4520,7 @@ mod tests {
         sess.gpu_caps.vulkan_libplacebo_ok = true;
         sess.gpu_caps.has_zscale = true;
         sess.gpu_caps.has_cas = true;
+        sess.gpu_caps.has_hqdn3d = true;
         sess.gpu_caps.has_gradfun = true;
         sess.gpu_caps.has_deband = true;
         sess.gpu_caps.tier = GpuTier::Ultra;
@@ -4153,6 +4658,175 @@ mod tests {
         assert!(args_avi.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sha256_nist_vectors() {
+        // FIPS 180-4 / NIST official SHA-256 test vectors
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Multi-block streaming in uneven chunk sizes (> 128 bytes)
+        let msg = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        let expected = "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1";
+        assert_eq!(sha256_hex(msg), expected);
+        let mut h = Sha256::new();
+        h.update(&msg[..13]);
+        h.update(&msg[13..77]);
+        h.update(&msg[77..]);
+        assert_eq!(h.finalize_hex(), expected);
+    }
+
+    #[test]
+    fn test_vsr_decoder_omits_itsoffset_and_encoder_keeps_it() {
+        let mut s = sample_session(false);
+        s.audio_delay_ms = 350;
+        let dec = s.build_vsr_decoder_args(60.0, 1280, 720, 24.0);
+        assert!(
+            !dec.iter().any(|a| a == "-itsoffset"),
+            "Stage 1 VSR decoder must NOT emit -itsoffset: {dec:?}"
+        );
+        let enc = s.build_vsr_encoder_args(60.0, 3840, 2160, 24.0, "nv12");
+        assert!(
+            enc.windows(2).any(|w| w == ["-itsoffset", "0.350"]),
+            "Stage 3 VSR encoder MUST keep -itsoffset on audio input: {enc:?}"
+        );
+    }
+
+    #[test]
+    fn test_escape_ffmpeg_filter_value_windows_and_special_chars() {
+        assert_eq!(escape_ffmpeg_filter_value("subs_1234.srt"), "subs_1234.srt");
+        assert_eq!(
+            escape_ffmpeg_filter_value(r"C:\Movies\O'Brien [1080p]\sub=1,2;3.srt"),
+            r"C\\:/Movies/O\\\'Brien \[1080p\]/sub\\=1\,2\;3.srt"
+        );
+    }
+
+    #[test]
+    fn test_amd_amf_filter_uses_shared_hw_device_args() {
+        use crate::upscale::TvUpscaleTarget;
+
+        let mut s = sample_session(false);
+        s.hw_accel = HwAccel::Amf;
+        s.gpu_caps.hw_accel = HwAccel::Amf;
+        s.gpu_caps.has_sr_amf = true;
+        s.gpu_caps.has_hevc_amf = true;
+        s.media.width = 1280;
+        s.media.height = 720;
+        s.tv_upscale = TvUpscaleSettings {
+            target: TvUpscaleTarget::AutoLowRes4K,
+            quality: TvUpscaleQuality::CinemaNeural,
+            prefer_hevc: true,
+        };
+        let args = s.build_ffmpeg_args(0.0);
+        let shared = crate::upscale::amd_amf_hw_device_args();
+        let expected: Vec<String> = shared.iter().map(|x| (*x).to_string()).collect();
+        assert!(
+            args.windows(expected.len()).any(|w| w == expected.as_slice()),
+            "AMD AMF args must match upscale::amd_amf_hw_device_args(): {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "amf=amf:0"),
+            "Legacy mismatched amf=amf:0 must not be emitted: {args:?}"
+        );
+    }
+
+    #[test]
+    fn test_lgpl_old_rip_rescue_omits_gpl_hqdn3d_and_gradfun_and_hdr_libplacebo_format() {
+        use crate::upscale::TvUpscaleTarget;
+
+        let mut s = sample_session(false);
+        s.media.width = 640;
+        s.media.height = 360;
+        s.gpu_caps.has_zscale = true;
+        s.gpu_caps.has_cas = true;
+        s.gpu_caps.has_hqdn3d = false;
+        s.gpu_caps.has_gradfun = false;
+        s.gpu_caps.has_deband = true;
+        s.tv_upscale = TvUpscaleSettings {
+            target: TvUpscaleTarget::AutoLowRes1080p,
+            quality: TvUpscaleQuality::OldRipRescue,
+            prefer_hevc: false,
+        };
+        let args = s.build_ffmpeg_args(0.0);
+        let vf = args.windows(2).find(|w| w[0] == "-vf").unwrap()[1].clone();
+        assert!(!vf.contains("hqdn3d"), "LGPL build must NOT emit hqdn3d: {vf}");
+        assert!(!vf.contains("gradfun"), "LGPL build must NOT emit gradfun: {vf}");
+        assert!(vf.contains("deband"), "Expected LGPL deband filter: {vf}");
+
+        // Verify HDR libplacebo emits explicit `:format=yuv420p` to avoid 10-bit p010le PCIe readback
+        s.media.is_hdr = true;
+        s.gpu_caps.has_libplacebo = true;
+        s.gpu_caps.vulkan_libplacebo_ok = true;
+        let args_hdr = s.build_ffmpeg_args(0.0);
+        let vf_hdr = args_hdr.windows(2).find(|w| w[0] == "-vf").unwrap()[1].clone();
+        assert!(
+            vf_hdr.contains("tonemapping=bt.2390:format=yuv420p"),
+            "Expected explicit :format=yuv420p on HDR libplacebo: {vf_hdr}"
+        );
+    }
+
+    #[test]
+    fn test_extract_archive_rejects_zip_slip_and_duplicate_entries() {
+        let dir = std::env::temp_dir().join(format!("txcaster_zipslip_test_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let wanted: HashSet<String> = ["ffmpeg.exe".into()].into_iter().collect();
+
+        // 1. Zip Slip path traversal (`../../evil.exe`) must be rejected loudly
+        let zslip = dir.join("slip.zip");
+        {
+            let f = File::create(&zslip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../../evil.exe", opts).unwrap();
+            zw.write_all(b"MZ_EVIL").unwrap();
+            zw.finish().unwrap();
+        }
+        let err = extract_ffmpeg_from_archive(&zslip, &out, &wanted).unwrap_err();
+        assert!(err.contains("unsafe path traversal"), "Got: {err}");
+        assert!(!dir.join("evil.exe").exists());
+
+        // 2. Duplicate matching entries must be rejected
+        let zdup = dir.join("dup.zip");
+        {
+            let f = File::create(&zdup).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("a/ffmpeg.exe", opts).unwrap();
+            zw.write_all(b"MZ_ONE").unwrap();
+            zw.start_file("b/ffmpeg.exe", opts).unwrap();
+            zw.write_all(b"MZ_TWO").unwrap();
+            zw.finish().unwrap();
+        }
+        let err2 = extract_ffmpeg_from_archive(&zdup, &out, &wanted).unwrap_err();
+        assert!(err2.contains("duplicate"), "Got: {err2}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_download_redirect_host_allowlist() {
+        assert!(is_allowed_download_redirect_host("github.com"));
+        assert!(is_allowed_download_redirect_host("OBJECTS.GITHUBUSERCONTENT.COM."));
+        assert!(is_allowed_download_redirect_host("release-assets.githubusercontent.com"));
+        assert!(is_allowed_download_redirect_host("www.gyan.dev"));
+        assert!(is_allowed_download_redirect_host("johnvansickle.com"));
+        assert!(is_allowed_download_redirect_host("ffmpeg.martin-riedl.de"));
+        assert!(is_allowed_download_redirect_host("evermeet.cx"));
+        assert!(!is_allowed_download_redirect_host("github.com.evil.example"));
+        assert!(!is_allowed_download_redirect_host("evilgithub.com"));
+        assert!(!is_allowed_download_redirect_host("127.0.0.1"));
     }
 
     #[cfg(target_os = "linux")]

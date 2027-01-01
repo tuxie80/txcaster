@@ -19,7 +19,7 @@ use crate::upscale::{LocalUpscaleSettings, UpscalePreset};
 
 use super::TxCasterApp;
 use super::playlist::find_adjacent_video;
-use super::types::{AppEvent, AppMode, FfmpegModal, MpvModal, SubSelection};
+use super::types::{AppEvent, AppMode, FfmpegModal, MpvModal, ScreenshotState, SubSelection};
 
 impl TxCasterApp {
     pub(super) fn apply_local_upscale(&mut self) {
@@ -147,11 +147,22 @@ impl TxCasterApp {
     }
 
     pub(super) fn save_local_resume_position(&mut self) {
+        if self.ephemeral {
+            return;
+        }
         if let Some(mpv) = &self.mpv
             && let Some(path) = mpv.loaded_path.clone()
         {
             let pos = mpv.snapshot.time_pos;
-            let dur = mpv.snapshot.duration.max(self.total_dur_sec);
+            let dur = if mpv.snapshot.duration.is_finite() && mpv.snapshot.duration > 0.0 {
+                mpv.snapshot.duration
+            } else {
+                self.current_media
+                    .as_ref()
+                    .filter(|m| m.path == path)
+                    .map(|m| m.duration)
+                    .unwrap_or(0.0)
+            };
             self.prefs.record_resume_position(&path, pos, dur);
             self.save_prefs();
         }
@@ -191,7 +202,7 @@ impl TxCasterApp {
                 self.current_pos_sec = target;
                 self.show_osd_toast(label);
             }
-        } else if self.controller.is_some() {
+        } else if self.is_playback_active() {
             self.push_log(label);
             self.cmd_seek_absolute(target);
         } else {
@@ -205,8 +216,12 @@ impl TxCasterApp {
             return;
         };
         if !self.ensure_mpv_ready() {
+            if explicit_start_sec.is_some() {
+                self.pending_pull_pos_sec = explicit_start_sec;
+            }
             return;
         }
+        self.pending_pull_pos_sec = None;
         self.save_local_resume_position();
         let start_sec = explicit_start_sec
             .unwrap_or_else(|| self.prefs.get_resume_position(&media.path).unwrap_or(0.0));
@@ -331,7 +346,18 @@ impl TxCasterApp {
         let Some(cur) = cur_path else {
             return;
         };
-        if let Some(next_path) = find_adjacent_video(&cur, step) {
+        let cache_matches = self
+            .current_media
+            .as_ref()
+            .is_some_and(|m| m.path == cur);
+        let next_path = if cache_matches && step == -1 {
+            self.cached_adjacent_eps.0.clone()
+        } else if cache_matches && step == 1 {
+            self.cached_adjacent_eps.1.clone()
+        } else {
+            find_adjacent_video(&cur, step)
+        };
+        if let Some(next_path) = next_path {
             let fname = next_path
                 .file_name()
                 .unwrap_or_default()
@@ -382,6 +408,8 @@ impl TxCasterApp {
         if self.mode == AppMode::LocalPlayer {
             return;
         }
+        self.pending_resume_after_extract = None;
+        self.autoplay_pending = false;
         let was_casting = self.is_playback_active() || self.playback_state == "CONNECTING";
         let handoff_pos = if was_casting {
             Some(self.current_pos_sec.max(0.0))
@@ -402,8 +430,13 @@ impl TxCasterApp {
                 .unwrap_or(false);
             if was_casting || !already_loaded {
                 self.play_current_media_locally(handoff_pos);
-            } else if let Some(mpv) = &self.mpv {
-                mpv.set_paused(false);
+            } else {
+                // Keep the user's paused state intact when returning to an already-loaded local
+                // video, while syncing any audio/subtitle changes made in Smart TV mode.
+                if let Some(mpv) = &self.mpv {
+                    mpv.set_audio_track(self.selected_audio);
+                }
+                self.sync_local_subtitle_selection();
             }
         } else if self.mpv_lib_path.is_none() {
             self.open_mpv_confirm_modal();
@@ -414,6 +447,7 @@ impl TxCasterApp {
         if self.mode == AppMode::SmartTv {
             return;
         }
+        self.pending_pull_pos_sec = None;
         self.set_fullscreen(ctx, false);
         self.save_local_resume_position();
         if let Some(mpv) = &self.mpv {
@@ -436,6 +470,7 @@ impl TxCasterApp {
             .filter(|m| m.loaded_path.is_some())
             .map(|m| m.snapshot.time_pos)
             .unwrap_or(self.current_pos_sec);
+        self.pending_pull_pos_sec = None;
         self.set_fullscreen(ctx, false);
         self.save_local_resume_position();
         if let Some(mpv) = &self.mpv {
@@ -456,6 +491,8 @@ impl TxCasterApp {
     }
 
     pub(super) fn pull_to_pc(&mut self) {
+        self.pending_resume_after_extract = None;
+        self.autoplay_pending = false;
         let tv_pos = self.current_pos_sec.max(0.0);
         if self.is_playback_active() || self.playback_state == "CONNECTING" {
             self.push_log(format!("Handoff Smart TV -> PC at {}", format_hms(tv_pos)));
@@ -464,6 +501,7 @@ impl TxCasterApp {
         self.mode = AppMode::LocalPlayer;
         self.last_mouse_move = Instant::now();
         if self.current_media.is_some() {
+            self.pending_pull_pos_sec = Some(tv_pos);
             self.play_current_media_locally(Some(tv_pos));
         } else if self.mpv_lib_path.is_none() {
             self.open_mpv_confirm_modal();
@@ -700,84 +738,135 @@ impl TxCasterApp {
         let Some(out_path) = self.screenshot_out.clone() else {
             return;
         };
-        self.screenshot_frames += 1;
-        let ready = if self.mode == AppMode::LocalPlayer {
-            let played = self
-                .mpv
-                .as_ref()
-                .map(|m| m.snapshot.time_pos >= 0.8 && m.snapshot.fps > 1.0)
-                .unwrap_or(false);
-            (played && self.screenshot_frames >= 30) || self.screenshot_frames >= 180
-        } else {
-            self.screenshot_frames >= 16
-        };
-        if ready && self.screenshot_frames < 10_000 {
-            self.screenshot_frames = 10_000;
-            let rect = ctx.content_rect();
-            let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
-                use eframe::glow::{self, HasContext as _};
-                let [w_u32, h_u32] = info.screen_size_px;
-                if w_u32 == 0 || h_u32 == 0 {
-                    return;
-                }
-                let Ok(w) = i32::try_from(w_u32) else {
-                    return;
-                };
-                let Ok(h) = i32::try_from(h_u32) else {
-                    return;
-                };
-                let Some(row_bytes) = (w_u32 as usize).checked_mul(4) else {
-                    return;
-                };
-                let Some(total_bytes) = row_bytes.checked_mul(h_u32 as usize) else {
-                    return;
-                };
-                let gl = painter.gl();
-                let mut raw = vec![0u8; total_bytes];
-                unsafe {
-                    gl.finish();
-                    gl.read_pixels(
-                        0,
-                        0,
-                        w,
-                        h,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelPackData::Slice(Some(&mut raw)),
-                    );
-                }
-                let mut flipped = vec![0u8; raw.len()];
-                for y in 0..(h_u32 as usize) {
-                    let src = (h_u32 as usize - 1 - y) * row_bytes;
-                    let dst = y * row_bytes;
-                    flipped[dst..dst + row_bytes].copy_from_slice(&raw[src..src + row_bytes]);
-                }
-                if let Some(parent) = out_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if out_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
-                    .unwrap_or(false)
-                {
-                    let rgb: Vec<u8> = flipped.as_chunks::<4>().0.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
-                    let _ = image::save_buffer(&out_path, &rgb, w_u32, h_u32, image::ColorType::Rgb8);
+        match self.screenshot_state {
+            ScreenshotState::WaitingFrames(frames) => {
+                let next_frames = frames.saturating_add(1);
+                let ready = if self.mode == AppMode::LocalPlayer {
+                    let played = self
+                        .mpv
+                        .as_ref()
+                        .map(|m| m.snapshot.time_pos >= 0.8 && m.snapshot.fps > 1.0)
+                        .unwrap_or(false);
+                    (played && next_frames >= 30) || next_frames >= 180
                 } else {
-                    let _ = image::save_buffer(&out_path, &flipped, w_u32, h_u32, image::ColorType::Rgba8);
+                    next_frames >= 16
+                };
+                if ready {
+                    self.screenshot_state = ScreenshotState::CapturedFramesAfter(0);
+                    let rect = ctx.content_rect();
+                    let tx = self.tx.clone();
+                    let ctx_bg = self.ctx_ref.clone();
+                    let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                        use eframe::glow::{self, HasContext as _};
+                        let [w_u32, h_u32] = info.screen_size_px;
+                        if w_u32 == 0 || h_u32 == 0 {
+                            return;
+                        }
+                        let Ok(w) = i32::try_from(w_u32) else {
+                            return;
+                        };
+                        let Ok(h) = i32::try_from(h_u32) else {
+                            return;
+                        };
+                        let Some(row_bytes) = (w_u32 as usize).checked_mul(4) else {
+                            return;
+                        };
+                        let Some(total_bytes) = row_bytes.checked_mul(h_u32 as usize) else {
+                            return;
+                        };
+                        let gl = painter.gl();
+                        let mut raw = vec![0u8; total_bytes];
+                        unsafe {
+                            gl.finish();
+                            gl.read_pixels(
+                                0,
+                                0,
+                                w,
+                                h,
+                                glow::RGBA,
+                                glow::UNSIGNED_BYTE,
+                                glow::PixelPackData::Slice(Some(&mut raw)),
+                            );
+                        }
+                        let mut flipped = vec![0u8; raw.len()];
+                        for y in 0..(h_u32 as usize) {
+                            let src = (h_u32 as usize - 1 - y) * row_bytes;
+                            let dst = y * row_bytes;
+                            flipped[dst..dst + row_bytes]
+                                .copy_from_slice(&raw[src..src + row_bytes]);
+                        }
+                        if let Some(parent) = out_path.parent()
+                            && !parent.as_os_str().is_empty()
+                            && let Err(e) = fs::create_dir_all(parent)
+                        {
+                            eprintln!(
+                                "TxCaster screenshot dir creation failed ({}): {e}",
+                                parent.display()
+                            );
+                            TxCasterApp::send_event_bg(
+                                &tx,
+                                &ctx_bg,
+                                AppEvent::Log(format!("Screenshot error: {e}")),
+                            );
+                            return;
+                        }
+                        let save_res = if out_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+                            .unwrap_or(false)
+                        {
+                            let rgb: Vec<u8> = flipped
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .flat_map(|px| [px[0], px[1], px[2]])
+                                .collect();
+                            image::save_buffer(&out_path, &rgb, w_u32, h_u32, image::ColorType::Rgb8)
+                        } else {
+                            image::save_buffer(
+                                &out_path,
+                                &flipped,
+                                w_u32,
+                                h_u32,
+                                image::ColorType::Rgba8,
+                            )
+                        };
+                        if let Err(e) = save_res {
+                            eprintln!(
+                                "TxCaster screenshot save failed ({}): {e}",
+                                out_path.display()
+                            );
+                            TxCasterApp::send_event_bg(
+                                &tx,
+                                &ctx_bg,
+                                AppEvent::Log(format!("Screenshot save error: {e}")),
+                            );
+                        }
+                    });
+                    let top_painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Debug,
+                        egui::Id::unique("txcaster_screenshot_layer"),
+                    ));
+                    top_painter.add(egui::PaintCallback {
+                        rect,
+                        callback: Arc::new(cb),
+                    });
+                } else {
+                    self.screenshot_state = ScreenshotState::WaitingFrames(next_frames);
                 }
-            });
-            let top_painter = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Debug,
-                egui::Id::unique("txcaster_screenshot_layer"),
-            ));
-            top_painter.add(egui::PaintCallback {
-                rect,
-                callback: Arc::new(cb),
-            });
-        } else if self.screenshot_frames >= 10_003 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            }
+            ScreenshotState::CapturedFramesAfter(k) => {
+                if k >= 3 {
+                    self.screenshot_state = ScreenshotState::Done;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.screenshot_state = ScreenshotState::CapturedFramesAfter(k + 1);
+                    ctx.request_repaint();
+                }
+            }
+            ScreenshotState::Done => {}
         }
-        ctx.request_repaint();
     }
 }

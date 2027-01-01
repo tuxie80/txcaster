@@ -15,7 +15,12 @@ use crate::net_utils::format_hms;
 use crate::upscale::{LocalUpscaleSettings, UpscalePreset};
 
 use super::TxCasterApp;
-use super::types::{SubSelection, VIDEO_EXTS, format_ch_layout};
+use super::types::{FilePickPurpose, SubSelection, format_ch_layout};
+use super::widgets::{
+    LOW_RES_UPSCALE_MAX_H, LOW_RES_UPSCALE_MAX_W, LOW_RES_UPSCALE_MIN_H, LOW_RES_UPSCALE_MIN_W,
+    draw_hifi_fader, format_playback_speed, lcd_accent, lcd_well_bg, lerp_color, paint_lcd_well,
+    with_dark_hud_visuals,
+};
 
 impl TxCasterApp {
     pub(super) fn draw_local_theater_workspace(&mut self, root: &mut egui::Ui, ctx: &egui::Context) {
@@ -144,7 +149,7 @@ impl TxCasterApp {
                                 }
                                 self.prefs.local_volume = next;
                                 self.save_prefs();
-                                self.show_osd_toast(format!("Volume {:.0}%", next));
+                                self.show_osd_toast(format!("{} {:.0}%", s.osd_volume, next));
                             }
                         }
                     }
@@ -349,7 +354,7 @@ impl TxCasterApp {
                                     self.prefs.local_night_mode = next;
                                     cm_save_prefs = true;
                                     self.osd_toast = Some((
-                                        if next { "Night Mode ON".into() } else { "Night Mode OFF".into() },
+                                        if next { s.osd_night_on.into() } else { s.osd_night_off.into() },
                                         Instant::now(),
                                     ));
                                     ui.close();
@@ -359,7 +364,7 @@ impl TxCasterApp {
                                     let next = !mpv.muted;
                                     mpv.set_muted(next);
                                     self.osd_toast = Some((
-                                        if next { "Muted".into() } else { "Unmuted".into() },
+                                        if next { s.osd_muted.into() } else { s.osd_unmuted.into() },
                                         Instant::now(),
                                     ));
                                     ui.close();
@@ -530,7 +535,7 @@ impl TxCasterApp {
                                             .clicked()
                                         {
                                             mpv.set_aspect_override(val);
-                                            self.osd_toast = Some((format!("Aspect: {lbl}"), Instant::now()));
+                                            self.osd_toast = Some((format!("{}: {lbl}", s.osd_aspect), Instant::now()));
                                             ui.close();
                                         }
                                     }
@@ -541,7 +546,7 @@ impl TxCasterApp {
                                     let next = !mpv.hwdec_enabled;
                                     mpv.set_hwdec_enabled(next);
                                     self.osd_toast = Some((
-                                        if next { "GPU Decode ON".into() } else { "Software Decode".into() },
+                                        if next { s.osd_gpu_decode_on.into() } else { s.osd_sw_decode.into() },
                                         Instant::now(),
                                     ));
                                     ui.close();
@@ -551,7 +556,7 @@ impl TxCasterApp {
                                     let next = !mpv.deinterlace;
                                     mpv.set_deinterlace(next);
                                     self.osd_toast = Some((
-                                        if next { "Deinterlace ON".into() } else { "Deinterlace OFF".into() },
+                                        if next { s.osd_deint_on.into() } else { s.osd_deint_off.into() },
                                         Instant::now(),
                                     ));
                                     ui.close();
@@ -569,9 +574,7 @@ impl TxCasterApp {
                             if let Some(mpv) = &mut self.mpv {
                                 for spd in [0.5_f64, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5] {
                                     let active = (mpv.speed - spd).abs() < 0.02;
-                                    let lbl = format!("{spd:.2}×")
-                                        .replace(".00×", "×")
-                                        .replace("0×", "×");
+                                    let lbl = format_playback_speed(spd);
                                     if ui
                                         .button(
                                             RichText::new(format!("{}{lbl}", if active { "✓ " } else { "   " }))
@@ -580,7 +583,7 @@ impl TxCasterApp {
                                         .clicked()
                                     {
                                         mpv.set_speed(spd);
-                                        self.osd_toast = Some((format!("Speed {lbl}"), Instant::now()));
+                                        self.osd_toast = Some((format!("{} {lbl}", s.osd_speed), Instant::now()));
                                         ui.close();
                                     }
                                 }
@@ -665,13 +668,8 @@ impl TxCasterApp {
                         };
                         self.show_osd_toast(lbl);
                     }
-                    if cm_open_video
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title(s.pick_video_title)
-                            .add_filter("Video", VIDEO_EXTS)
-                            .pick_file()
-                    {
-                        self.load_video_file(path);
+                    if cm_open_video {
+                        self.pick_file_async(FilePickPurpose::Video);
                     }
                     if cm_prev_ep {
                         self.load_adjacent_video(-1);
@@ -693,15 +691,7 @@ impl TxCasterApp {
                         self.load_video_file(rec_path);
                     }
                     if cm_pick_srt {
-                        let mut dlg = rfd::FileDialog::new()
-                            .set_title(s.pick_srt_title)
-                            .add_filter("SubRip", &["srt"]);
-                        if let Some(dir) = self.current_media.as_ref().and_then(|m| m.path.parent()) {
-                            dlg = dlg.set_directory(dir);
-                        }
-                        if let Some(path) = dlg.pick_file() {
-                            self.load_subtitle_file(path);
-                        }
+                        self.pick_file_async(FilePickPurpose::Subtitle);
                     }
                     if cm_open_sub_style {
                         self.show_sub_style_modal = true;
@@ -753,13 +743,8 @@ impl TxCasterApp {
                             ui.close();
                         }
                     });
-                    if empty_open
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title(s.pick_video_title)
-                            .add_filter("Video", VIDEO_EXTS)
-                            .pick_file()
-                    {
-                        self.load_video_file(path);
+                    if empty_open {
+                        self.pick_file_async(FilePickPurpose::Video);
                     }
                     if empty_fs {
                         self.toggle_fullscreen(ctx);
@@ -771,103 +756,136 @@ impl TxCasterApp {
                         self.switch_to_smart_tv(ctx);
                     }
 
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(canvas_rect), |ui| {
-                        ui.centered_and_justified(|ui| {
-                            Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(p.panel.r(), p.panel.g(), p.panel.b(), 235))
-                                .stroke(Stroke::new(1.2, p.border_strong))
-                                .corner_radius(CornerRadius::same(14))
-                                .inner_margin(Margin::symmetric(34, 28))
-                                .show(ui, |ui| {
-                                    ui.set_max_width(520.0);
-                                    ui.vertical_centered(|ui| {
-                                        let (ic_r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-                                        icons::draw(ui.painter(), ic_r, Icon::Monitor, p.accent);
-                                        ui.add_space(10.0);
-                                        ui.label(RichText::new(s.local_drop_title).size(20.0).strong().color(p.text));
-                                        ui.add_space(6.0);
-                                        ui.label(RichText::new(s.local_drop_hint).size(12.5).color(p.text_secondary));
-                                        ui.add_space(16.0);
-
+                    let card_w = 540.0_f32.min((canvas_rect.width() - 32.0).max(320.0));
+                    let card_h_est = 276.0_f32;
+                    let card_rect = Rect::from_center_size(
+                        canvas_rect.center(),
+                        vec2(card_w, card_h_est),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(p.panel.r(), p.panel.g(), p.panel.b(), 242))
+                            .stroke(Stroke::new(1.2, p.border_strong))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::ZERO)
+                            .show(ui, |ui| {
+                                ui.set_width(card_w);
+                                // Anodized top rail header (TxPlayer Hi-Fi Theater Deck)
+                                let hdr_fill = if p.is_light {
+                                    p.surface
+                                } else {
+                                    lerp_color(p.panel, p.surface, 0.6)
+                                };
+                                Frame::new()
+                                    .fill(hdr_fill)
+                                    .corner_radius(CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 })
+                                    .inner_margin(Margin::symmetric(14, 7))
+                                    .show(ui, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.add_space(24.0);
-                                            if self.mpv_lib_path.is_none() {
-                                                let install_btn = egui::Button::new(
-                                                    RichText::new(s.mpv_missing_btn)
-                                                        .strong()
-                                                        .size(13.0)
-                                                        .color(p.on_accent()),
-                                                )
-                                                .fill(p.accent)
-                                                .stroke(Stroke::new(1.0, p.accent))
-                                                .corner_radius(CornerRadius::same(8))
-                                                .min_size(vec2(210.0, 36.0));
-                                                if ui.add(install_btn).clicked() {
-                                                    self.open_mpv_confirm_modal();
+                                            let (bar_r, _) = ui.allocate_exact_size(vec2(3.0, 14.0), Sense::hover());
+                                            ui.painter().rect_filled(bar_r, 1.5, p.accent);
+                                            ui.label(
+                                                RichText::new(s.local_deck_header)
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(p.text),
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if self.mpv_lib_path.is_some() {
+                                                    Self::pill(ui, s.mpv_ready, p.accent, p.accent_subtle, p.selected_border);
                                                 }
-                                            } else {
-                                                let open_btn = egui::Button::new(
-                                                    RichText::new(s.local_open_file)
-                                                        .strong()
-                                                        .size(13.0)
-                                                        .color(p.on_accent()),
-                                                )
-                                                .fill(p.accent)
-                                                .stroke(Stroke::new(1.0, p.accent))
-                                                .corner_radius(CornerRadius::same(8))
-                                                .min_size(vec2(160.0, 36.0));
-                                                if ui.add(open_btn).clicked()
-                                                    && let Some(path) = rfd::FileDialog::new()
-                                                        .set_title(s.pick_video_title)
-                                                        .add_filter("Video", VIDEO_EXTS)
-                                                        .pick_file()
-                                                {
-                                                    self.load_video_file(path);
-                                                }
+                                            });
+                                        });
+                                    });
 
-                                                if let Some(media) = &self.current_media {
-                                                    let fname = media
-                                                        .path
-                                                        .file_name()
-                                                        .unwrap_or_default()
-                                                        .to_string_lossy()
-                                                        .into_owned();
-                                                    let play_btn = egui::Button::new(
-                                                        RichText::new(format!("▶ {fname}"))
+                                Frame::new()
+                                    .inner_margin(Margin::symmetric(28, 22))
+                                    .show(ui, |ui| {
+                                        ui.vertical_centered(|ui| {
+                                            // Recessed OLED Monitor emblem well
+                                            let (well_r, _) = ui.allocate_exact_size(vec2(64.0, 50.0), Sense::hover());
+                                            paint_lcd_well(ui.painter(), well_r, &p, 6);
+                                            icons::draw(ui.painter(), well_r.shrink(11.0), Icon::Monitor, lcd_accent(&p));
+
+                                            ui.add_space(12.0);
+                                            ui.label(RichText::new(s.local_drop_title).size(18.5).strong().color(p.text));
+                                            ui.add_space(5.0);
+                                            ui.label(RichText::new(s.local_drop_hint).size(12.0).color(p.text_secondary));
+                                            ui.add_space(16.0);
+
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(20.0);
+                                                if self.mpv_lib_path.is_none() {
+                                                    let install_btn = egui::Button::new(
+                                                        RichText::new(s.mpv_missing_btn)
+                                                            .strong()
                                                             .size(12.5)
-                                                            .color(p.text),
+                                                            .color(p.on_accent()),
                                                     )
-                                                    .fill(p.surface)
-                                                    .stroke(Stroke::new(1.0, p.border_strong))
-                                                    .corner_radius(CornerRadius::same(8))
-                                                    .min_size(vec2(180.0, 36.0));
-                                                    if ui.add(play_btn).clicked() {
-                                                        self.play_current_media_locally(None);
+                                                    .fill(p.accent)
+                                                    .stroke(Stroke::new(1.0, p.accent))
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .min_size(vec2(210.0, 34.0));
+                                                    if ui.add(install_btn).clicked() {
+                                                        self.open_mpv_confirm_modal();
+                                                    }
+                                                } else {
+                                                    let open_btn = egui::Button::new(
+                                                        RichText::new(s.local_open_file)
+                                                            .strong()
+                                                            .size(12.5)
+                                                            .color(p.on_accent()),
+                                                    )
+                                                    .fill(p.accent)
+                                                    .stroke(Stroke::new(1.0, p.accent))
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .min_size(vec2(158.0, 34.0));
+                                                    if ui.add(open_btn).clicked() {
+                                                        self.pick_file_async(FilePickPurpose::Video);
+                                                    }
+
+                                                    if let Some(media) = &self.current_media {
+                                                        let fname = media
+                                                            .path
+                                                            .file_name()
+                                                            .unwrap_or_default()
+                                                            .to_string_lossy()
+                                                            .into_owned();
+                                                        let play_btn = egui::Button::new(
+                                                            RichText::new(format!("▶ {fname}"))
+                                                                .size(12.0)
+                                                                .color(p.text),
+                                                        )
+                                                        .fill(p.surface)
+                                                        .stroke(Stroke::new(1.0, p.border_strong))
+                                                        .corner_radius(CornerRadius::same(5))
+                                                        .min_size(vec2(180.0, 34.0));
+                                                        if ui.add(play_btn).clicked() {
+                                                            self.play_current_media_locally(None);
+                                                        }
                                                     }
                                                 }
-                                            }
-                                        });
+                                            });
 
-                                        ui.add_space(14.0);
-                                        if self.mpv_lib_path.is_some() {
-                                            Self::pill(ui, s.mpv_ready, p.accent, p.accent_subtle, p.selected_border);
-                                        }
-                                        ui.add_space(8.0);
-                                        ui.label(
-                                            RichText::new(s.local_shortcuts_hint)
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(p.muted),
-                                        );
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                RichText::new(s.local_shortcuts_hint)
+                                                    .monospace()
+                                                    .size(10.2)
+                                                    .color(p.muted),
+                                            );
+                                        });
                                     });
-                                });
-                        });
+                            });
                     });
                 }
 
                 // 3) Brief translucent OSD toast (top-center)
                 if let Some((msg, at)) = &self.osd_toast {
-                    if at.elapsed() < Duration::from_millis(1500) {
+                    let elapsed = at.elapsed();
+                    let ttl = Duration::from_millis(1500);
+                    if elapsed < ttl {
                         let toast_rect = Rect::from_center_size(
                             pos2(canvas_rect.center().x, canvas_rect.top() + if self.is_fullscreen { 66.0 } else { 32.0 }),
                             vec2(260.0, 30.0),
@@ -878,24 +896,24 @@ impl TxCasterApp {
                         ));
                         let galley = painter.layout_no_wrap(
                             msg.clone(),
-                            FontId::proportional(13.0),
-                            Color32::WHITE,
+                            FontId::monospace(12.5),
+                            lcd_accent(&p),
                         );
-                        let pill_w = (galley.size().x + 28.0).max(90.0);
-                        let bg_rect = Rect::from_center_size(toast_rect.center(), vec2(pill_w, 30.0));
+                        let pill_w = (galley.size().x + 28.0).max(96.0);
+                        let bg_rect = Rect::from_center_size(toast_rect.center(), vec2(pill_w, 28.0));
                         painter.rect(
                             bg_rect,
-                            CornerRadius::same(15),
-                            Color32::from_rgba_unmultiplied(16, 15, 14, 215),
+                            CornerRadius::same(5),
+                            Color32::from_rgba_unmultiplied(12, 13, 15, 232),
                             Stroke::new(1.0, p.accent),
                             StrokeKind::Inside,
                         );
                         painter.galley(
                             pos2(bg_rect.center().x - galley.size().x * 0.5, bg_rect.center().y - galley.size().y * 0.5),
                             galley,
-                            Color32::WHITE,
+                            lcd_accent(&p),
                         );
-                        ctx.request_repaint_after(Duration::from_millis(120));
+                        ctx.request_repaint_after(ttl.saturating_sub(elapsed));
                     } else {
                         self.osd_toast = None;
                     }
@@ -916,8 +934,9 @@ impl TxCasterApp {
                         .fixed_pos(top_rect.min)
                         .show(ctx, |ui| {
                             Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(14, 13, 12, 195))
-                                .inner_margin(Margin::symmetric(14, 6))
+                                .fill(Color32::from_rgba_unmultiplied(12, 13, 15, 218))
+                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(p.border_strong.r(), p.border_strong.g(), p.border_strong.b(), 150)))
+                                .inner_margin(Margin::symmetric(14, 5))
                                 .show(ui, |ui| {
                                     ui.set_min_width(canvas_rect.width() - 28.0);
                                     ui.set_max_width(canvas_rect.width() - 28.0);
@@ -1039,24 +1058,18 @@ impl TxCasterApp {
                     if top_exit_fs {
                         self.set_fullscreen(ctx, false);
                     }
-                    if top_open_file
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title(s.pick_video_title)
-                            .add_filter("Video", VIDEO_EXTS)
-                            .pick_file()
-                    {
-                        self.load_video_file(path);
+                    if top_open_file {
+                        self.pick_file_async(FilePickPurpose::Video);
                     }
 
-                    // Precompute bottom HUD dimensions so all floating popovers sit cleanly above it
-                    // (switching to a 2-row control layout when narrow/paused/multi-audio prevents overlap).
+                    // Precompute bottom HUD dimensions so all floating popovers sit cleanly above it.
+                    // Keep the single-row threshold independent of pause state so Space/Play/Pause
+                    // never causes a 32px vertical HUD jump.
                     let hud_margin_x = if self.is_fullscreen { 28.0 } else { 12.0 };
                     let hud_w = (canvas_rect.width() - hud_margin_x * 2.0).max(400.0);
                     let hud_inner_w = hud_w - 28.0;
                     let has_multi_audio = self.current_media.as_ref().is_some_and(|m| m.audio_tracks.len() > 1);
-                    let min_single_row_w = 920.0
-                        + if is_paused { 64.0 } else { 0.0 }
-                        + if has_multi_audio { 88.0 } else { 0.0 };
+                    let min_single_row_w = 984.0 + if has_multi_audio { 88.0 } else { 0.0 };
                     let hud_two_row = hud_inner_w < min_single_row_w;
                     let hud_h = if hud_two_row { 116.0 } else { 84.0 };
                     let hud_bottom_gap = if self.is_fullscreen { 18.0 } else { 10.0 };
@@ -1073,55 +1086,57 @@ impl TxCasterApp {
                             .fixed_pos(sync_pos)
                             .show(ctx, |ui| {
                                 Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(20, 18, 16, 240))
+                                    .fill(Color32::from_rgba_unmultiplied(16, 17, 19, 244))
                                     .stroke(Stroke::new(1.0, p.accent))
-                                    .corner_radius(CornerRadius::same(10))
+                                    .corner_radius(CornerRadius::same(7))
                                     .inner_margin(Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
-                                        ui.set_min_width(280.0);
-                                        if let Some(mpv) = &mut self.mpv {
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new(s.local_audio_delay).small().color(Color32::WHITE));
-                                                if ui.small_button("-50").clicked() {
-                                                    let v = mpv.audio_delay_ms - 50;
-                                                    mpv.set_audio_delay_ms(v);
-                                                }
-                                                ui.label(
-                                                    RichText::new(format!("{:+} ms", mpv.audio_delay_ms))
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(p.accent),
-                                                );
-                                                if ui.small_button("+50").clicked() {
-                                                    let v = mpv.audio_delay_ms + 50;
-                                                    mpv.set_audio_delay_ms(v);
-                                                }
-                                                if ui.small_button("0").clicked() {
-                                                    mpv.set_audio_delay_ms(0);
-                                                }
-                                            });
-                                            ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new(s.local_sub_delay).small().color(Color32::WHITE));
-                                                if ui.small_button("-100").clicked() {
-                                                    let v = mpv.sub_delay_ms - 100;
-                                                    mpv.set_sub_delay_ms(v);
-                                                }
-                                                ui.label(
-                                                    RichText::new(format!("{:+} ms", mpv.sub_delay_ms))
-                                                        .monospace()
-                                                        .strong()
-                                                        .color(p.accent),
-                                                );
-                                                if ui.small_button("+100").clicked() {
-                                                    let v = mpv.sub_delay_ms + 100;
-                                                    mpv.set_sub_delay_ms(v);
-                                                }
-                                                if ui.small_button("0").clicked() {
-                                                    mpv.set_sub_delay_ms(0);
-                                                }
-                                            });
-                                        }
+                                        with_dark_hud_visuals(ui, |ui| {
+                                            ui.set_min_width(280.0);
+                                            if let Some(mpv) = &mut self.mpv {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(s.local_audio_delay).small().color(Color32::WHITE));
+                                                    if ui.small_button("-50").clicked() {
+                                                        let v = mpv.audio_delay_ms - 50;
+                                                        mpv.set_audio_delay_ms(v);
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(format!("{:+} ms", mpv.audio_delay_ms))
+                                                            .monospace()
+                                                            .strong()
+                                                            .color(p.accent),
+                                                    );
+                                                    if ui.small_button("+50").clicked() {
+                                                        let v = mpv.audio_delay_ms + 50;
+                                                        mpv.set_audio_delay_ms(v);
+                                                    }
+                                                    if ui.small_button("0").clicked() {
+                                                        mpv.set_audio_delay_ms(0);
+                                                    }
+                                                });
+                                                ui.add_space(4.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(s.local_sub_delay).small().color(Color32::WHITE));
+                                                    if ui.small_button("-100").clicked() {
+                                                        let v = mpv.sub_delay_ms - 100;
+                                                        mpv.set_sub_delay_ms(v);
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(format!("{:+} ms", mpv.sub_delay_ms))
+                                                            .monospace()
+                                                            .strong()
+                                                            .color(p.accent),
+                                                    );
+                                                    if ui.small_button("+100").clicked() {
+                                                        let v = mpv.sub_delay_ms + 100;
+                                                        mpv.set_sub_delay_ms(v);
+                                                    }
+                                                    if ui.small_button("0").clicked() {
+                                                        mpv.set_sub_delay_ms(0);
+                                                    }
+                                                });
+                                            }
+                                        });
                                     });
                             });
                         if sync_area.response.hovered() {
@@ -1151,14 +1166,15 @@ impl TxCasterApp {
                             .fixed_pos(color_pos)
                             .show(ctx, |ui| {
                                 Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(18, 16, 15, 238))
+                                    .fill(Color32::from_rgba_unmultiplied(15, 16, 18, 242))
                                     .stroke(Stroke::new(1.0, p.accent))
-                                    .corner_radius(CornerRadius::same(10))
+                                    .corner_radius(CornerRadius::same(7))
                                     .inner_margin(Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
-                                        ui.set_min_width(panel_w - 24.0);
-                                        ui.set_max_width(panel_w - 24.0);
-                                        ui.spacing_mut().slider_width = 165.0;
+                                        with_dark_hud_visuals(ui, |ui| {
+                                            ui.set_min_width(panel_w - 24.0);
+                                            ui.set_max_width(panel_w - 24.0);
+                                            ui.spacing_mut().slider_width = 165.0;
 
                                         // Title bar + source badge + close button
                                         ui.horizontal(|ui| {
@@ -1308,7 +1324,7 @@ impl TxCasterApp {
                                                     .step_by(10.0)
                                                     .custom_formatter(|v, _| {
                                                         if v < 95.0 {
-                                                            "Auto".to_string()
+                                                            s.color_auto.to_string()
                                                         } else {
                                                             format!("{} nits", v.round() as u16)
                                                         }
@@ -1392,9 +1408,10 @@ impl TxCasterApp {
                                                 if ui.small_button(s.color_reset_all).clicked() {
                                                     self.prefs.local_color = VideoColorSettings::default();
                                                     color_changed = true;
-                                                    toast_msg = Some("Color & HDR Reset".to_string());
+                                                    toast_msg = Some(s.osd_color_reset.to_string());
                                                 }
                                             });
+                                        });
                                         });
                                     });
                             });
@@ -1460,11 +1477,12 @@ impl TxCasterApp {
                             .fixed_pos(up_pos)
                             .show(ctx, |ui| {
                                 Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(18, 16, 15, 240))
+                                    .fill(Color32::from_rgba_unmultiplied(15, 16, 18, 244))
                                     .stroke(Stroke::new(1.0, p.accent))
-                                    .corner_radius(CornerRadius::same(10))
+                                    .corner_radius(CornerRadius::same(7))
                                     .inner_margin(Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
+                                        with_dark_hud_visuals(ui, |ui| {
                                         ui.set_min_width(panel_w - 24.0);
                                         ui.set_max_width(panel_w - 24.0);
                                         ui.spacing_mut().slider_width = 165.0;
@@ -1488,14 +1506,24 @@ impl TxCasterApp {
                                             } else if skipped_4k {
                                                 Self::pill(
                                                     ui,
-                                                    "4K · Auto-Skip",
-                                                    p.text_secondary,
+                                                    s.upscale_4k_auto_skip,
+                                                    Color32::from_rgb(205, 210, 216),
                                                     Color32::from_rgba_unmultiplied(45, 42, 38, 200),
                                                     p.border,
                                                 );
                                             } else if self.prefs.local_upscale.is_active() {
                                                 let badge = if active_shaders > 0 {
-                                                    format!("{} · {} shader", self.prefs.local_upscale.preset.short_badge(), active_shaders)
+                                                    let shader_word = if active_shaders == 1 {
+                                                        s.upscale_shader_singular
+                                                    } else {
+                                                        s.upscale_shader_plural
+                                                    };
+                                                    format!(
+                                                        "{} · {} {}",
+                                                        self.prefs.local_upscale.preset.short_badge(),
+                                                        active_shaders,
+                                                        shader_word
+                                                    )
                                                 } else {
                                                     self.prefs.local_upscale.preset.short_badge().to_string()
                                                 };
@@ -1522,12 +1550,12 @@ impl TxCasterApp {
                                                 self.gpu_caps.short_gpu_name(),
                                                 self.gpu_caps.tier.label()
                                             );
-                                            ui.label(RichText::new(gpu_txt).size(10.5).color(p.text_secondary));
+                                            ui.label(RichText::new(gpu_txt).size(10.5).color(Color32::from_rgb(205, 212, 220)));
                                             if let Some((sw, sh)) = src_dims {
                                                 ui.label(
-                                                    RichText::new(format!("· Source {sw}×{sh}"))
+                                                    RichText::new(format!("· {} {sw}×{sh}", s.upscale_source_label))
                                                         .size(10.5)
-                                                        .color(p.muted),
+                                                        .color(Color32::from_rgb(162, 170, 180)),
                                                 );
                                             }
                                         });
@@ -1549,7 +1577,7 @@ impl TxCasterApp {
                                             .corner_radius(CornerRadius::same(5));
                                             if ui
                                                 .add(auto_btn)
-                                                .on_hover_text(format!("Recommended for your GPU: {}", rec_preset.label()))
+                                                .on_hover_text(format!("{}: {}", s.upscale_recommended_tip, rec_preset.label()))
                                                 .clicked()
                                             {
                                                 self.prefs.local_upscale = LocalUpscaleSettings::for_preset(rec_preset);
@@ -1596,7 +1624,7 @@ impl TxCasterApp {
                                                         let warn_tier = self.gpu_caps.tier != crate::upscale::GpuTier::Unknown
                                                             && self.gpu_caps.tier < preset.min_recommended_tier();
                                                         let lbl = if warn_tier {
-                                                            format!("{} (Heavy)", preset.label())
+                                                            format!("{} ({})", preset.label(), s.upscale_heavy_tag)
                                                         } else {
                                                             preset.label().to_string()
                                                         };
@@ -1619,7 +1647,7 @@ impl TxCasterApp {
                                         ui.label(
                                             RichText::new(self.prefs.local_upscale.preset.description())
                                                 .size(10.5)
-                                                .color(p.muted),
+                                                .color(Color32::from_rgb(168, 176, 186)),
                                         );
 
                                         ui.add_space(4.0);
@@ -1666,9 +1694,7 @@ impl TxCasterApp {
                                                     .step_by(0.05)
                                                     .fixed_decimals(2),
                                                 )
-                                                .on_hover_text(
-                                                    "Halo-free Adaptive Sharpen shader (0.65 = Cinema, 0.90–1.20 = Extra Crisp for soft 90s TV / DVDs). Double-click to reset.",
-                                                );
+                                                .on_hover_text(s.upscale_crispness_tip);
                                             if r.changed() {
                                                 up_changed = true;
                                             }
@@ -1699,7 +1725,7 @@ impl TxCasterApp {
                                             let ab_active = self.upscale_ab_bypass;
                                             let ab_btn = egui::Button::new(
                                                 RichText::new(if ab_active {
-                                                    "● Showing Original (U)"
+                                                    s.upscale_ab_showing_orig
                                                 } else {
                                                     s.upscale_ab_btn
                                                 })
@@ -1718,9 +1744,9 @@ impl TxCasterApp {
                                                 self.upscale_ab_bypass = !self.upscale_ab_bypass;
                                                 up_changed = true;
                                                 up_toast = Some(if self.upscale_ab_bypass {
-                                                    "A/B Compare: ORIGINAL".to_string()
+                                                    s.osd_ab_original.to_string()
                                                 } else {
-                                                    format!("A/B Compare: {}", self.prefs.local_upscale.preset.label())
+                                                    format!("A/B: {}", self.prefs.local_upscale.preset.label())
                                                 });
                                             }
 
@@ -1729,9 +1755,10 @@ impl TxCasterApp {
                                                     self.prefs.local_upscale = LocalUpscaleSettings::default();
                                                     self.upscale_ab_bypass = false;
                                                     up_changed = true;
-                                                    up_toast = Some("Upscale: Off".to_string());
+                                                    up_toast = Some(s.osd_upscale_off.to_string());
                                                 }
                                             });
+                                        });
                                         });
                                     });
                             });
@@ -1759,10 +1786,10 @@ impl TxCasterApp {
                     // 5d) Contextual 1-Click Low-Res Upscale Decision Banner (Local Player)
                     let lowres_dims = if !self.prefs.local_upscale.is_active() && !self.show_upscale_popover {
                         self.current_media.as_ref().and_then(|m| {
-                            if m.width >= 160
-                                && m.height >= 120
-                                && m.width <= 1360
-                                && m.height <= 768
+                            if m.width >= LOW_RES_UPSCALE_MIN_W
+                                && m.height >= LOW_RES_UPSCALE_MIN_H
+                                && m.width <= LOW_RES_UPSCALE_MAX_W
+                                && m.height <= LOW_RES_UPSCALE_MAX_H
                                 && self.dismissed_upscale_prompt_path.as_ref() != Some(&m.path)
                             {
                                 Some((m.width, m.height))
@@ -1779,7 +1806,7 @@ impl TxCasterApp {
                         let bar_w = 510.0f32.min((canvas_rect.width() - 28.0).max(300.0));
                         let bar_pos = pos2(
                             canvas_rect.center().x - bar_w * 0.5,
-                            canvas_rect.top() + if self.is_fullscreen { 54.0 } else { 14.0 },
+                            canvas_rect.top() + if hud_visible { top_h + 10.0 } else { 14.0 },
                         );
                         let banner_area = egui::Area::new(egui::Id::unique("local_lowres_upscale_prompt"))
                             .order(egui::Order::Foreground)
@@ -1791,6 +1818,7 @@ impl TxCasterApp {
                                     .corner_radius(CornerRadius::same(8))
                                     .inner_margin(Margin::symmetric(12, 7))
                                     .show(ui, |ui| {
+                                        with_dark_hud_visuals(ui, |ui| {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.label(
                                                 RichText::new(format!(
@@ -1829,6 +1857,7 @@ impl TxCasterApp {
                                                 dismiss_prompt = true;
                                             }
                                         });
+                                        });
                                     });
                             });
                         if banner_area.response.hovered() {
@@ -1865,50 +1894,82 @@ impl TxCasterApp {
                         .order(egui::Order::Foreground)
                         .fixed_pos(hud_pos)
                         .show(ctx, |ui| {
-                            Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(16, 15, 14, 224))
-                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(p.border_strong.r(), p.border_strong.g(), p.border_strong.b(), 200)))
-                                .corner_radius(CornerRadius::same(12))
+                            let hud_resp = Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(14, 15, 17, 234))
+                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(p.border_strong.r(), p.border_strong.g(), p.border_strong.b(), 220)))
+                                .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(14, 9))
                                 .show(ui, |ui| {
+                                    with_dark_hud_visuals(ui, |ui| {
                                     ui.set_min_width(hud_w - 28.0);
                                     ui.set_max_width(hud_w - 28.0);
 
-                                    // Row 1: Scrubber
-                                    let max_val = self.total_dur_sec.max(1.0);
-                                    let frac = (self.current_pos_sec / max_val).clamp(0.0, 1.0) as f32;
+                                    // Row 1: Machined Hi-Fi Scrubber + Recessed OLED Timecode
+                                    if self.local_slider_dragging && !ctx.input(|i| i.pointer.any_down()) {
+                                        self.local_slider_dragging = false;
+                                    }
+                                    let max_val = if self.total_dur_sec.is_finite() && self.total_dur_sec > 0.0 {
+                                        self.total_dur_sec
+                                    } else {
+                                        1.0
+                                    };
+                                    let cur_pos = if self.current_pos_sec.is_finite() {
+                                        self.current_pos_sec.max(0.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let frac = (cur_pos / max_val).clamp(0.0, 1.0) as f32;
                                     ui.horizontal(|ui| {
-                                        let left_time_str = if self.prefs.show_remaining_time && self.total_dur_sec > 0.0 {
-                                            let rem = (self.total_dur_sec - self.current_pos_sec).max(0.0);
+                                        let left_time_str = if self.prefs.show_remaining_time
+                                            && self.total_dur_sec.is_finite()
+                                            && self.total_dur_sec > 0.0
+                                        {
+                                            let rem = (self.total_dur_sec - cur_pos).max(0.0);
                                             format!("-{}", format_hms(rem))
                                         } else {
-                                            format_hms(self.current_pos_sec)
+                                            format_hms(cur_pos)
                                         };
-                                        let (time_rect, time_resp) = ui.allocate_exact_size(vec2(64.0, 18.0), Sense::click());
+                                        let (time_rect, time_resp) = ui.allocate_exact_size(vec2(68.0, 19.0), Sense::click());
+                                        ui.painter().rect(
+                                            time_rect,
+                                            CornerRadius::same(4),
+                                            lcd_well_bg(&p),
+                                            Stroke::new(1.0, p.border_strong),
+                                            StrokeKind::Inside,
+                                        );
                                         ui.painter().text(
-                                            pos2(time_rect.right(), time_rect.center().y),
+                                            pos2(time_rect.right() - 5.0, time_rect.center().y),
                                             Align2::RIGHT_CENTER,
                                             left_time_str,
-                                            FontId::monospace(11.5),
-                                            if time_resp.hovered() { p.accent } else { Color32::from_rgb(230, 224, 214) },
+                                            FontId::monospace(11.0),
+                                            if time_resp.hovered() { Color32::WHITE } else { lcd_accent(&p) },
                                         );
+                                        if time_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        }
                                         if time_resp.on_hover_text(s.tip_time_toggle).clicked() {
                                             self.prefs.show_remaining_time = !self.prefs.show_remaining_time;
                                             self.save_prefs();
                                         }
 
-                                        let bar_w = (ui.available_width() - 72.0).max(120.0);
-                                        let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 18.0), Sense::click_and_drag());
-                                        let track_h = 5.0;
+                                        let bar_w = (ui.available_width() - 74.0).max(120.0);
+                                        let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 19.0), Sense::click_and_drag());
+                                        let track_h = 7.0;
                                         let track = Rect::from_center_size(rect.center(), vec2(rect.width(), track_h));
+                                        let track_w = track.width().max(1.0);
                                         let painter = ui.painter();
-                                        painter.rect_filled(track, 3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42));
-                                        let fill_w = track.width() * frac;
-                                        if fill_w > 0.5 {
-                                            painter.rect_filled(
-                                                Rect::from_min_size(track.min, vec2(fill_w, track_h)),
-                                                3.0,
-                                                p.accent,
+                                        painter.rect_filled(track, 3.5, lcd_well_bg(&p));
+                                        painter.rect_stroke(track, 3.5, Stroke::new(1.0, p.border_strong), StrokeKind::Inside);
+                                        let fill_w = track_w * frac;
+                                        if fill_w > 1.0 {
+                                            let filled = Rect::from_min_size(track.min, vec2(fill_w, track_h));
+                                            painter.rect_filled(filled, 3.5, p.accent);
+                                            painter.line_segment(
+                                                [
+                                                    pos2(filled.left() + 2.0, filled.top() + 1.5),
+                                                    pos2((filled.right() - 2.0).max(filled.left() + 2.0), filled.top() + 1.5),
+                                                ],
+                                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
                                             );
                                         }
                                         if let Some(m) = &self.current_media
@@ -1916,21 +1977,37 @@ impl TxCasterApp {
                                             && max_val > 1.0
                                         {
                                             for ch in &m.chapters {
-                                                if ch.start_sec <= 1.0 || ch.start_sec >= max_val - 1.0 {
+                                                if !ch.start_sec.is_finite() || ch.start_sec <= 1.0 || ch.start_sec >= max_val - 1.0 {
                                                     continue;
                                                 }
                                                 let cf = (ch.start_sec / max_val).clamp(0.0, 1.0) as f32;
-                                                let tx = track.left() + track.width() * cf;
+                                                let tx = track.left() + track_w * cf;
                                                 painter.line_segment(
-                                                    [pos2(tx, track.top() - 2.0), pos2(tx, track.bottom() + 2.0)],
-                                                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 165)),
+                                                    [pos2(tx, track.top() - 2.5), pos2(tx, track.bottom() + 2.5)],
+                                                    Stroke::new(1.3, Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
                                                 );
                                             }
                                         }
-                                        let knob_x = track.left() + fill_w;
-                                        let knob_r = if resp.hovered() || resp.dragged() { 6.5 } else { 5.0 };
-                                        painter.circle_filled(pos2(knob_x, track.center().y), knob_r, p.accent);
-                                        painter.circle_stroke(pos2(knob_x, track.center().y), knob_r, Stroke::new(1.2, Color32::BLACK));
+                                        let knob_x = (track.left() + fill_w).clamp(track.left() + 5.0, track.right() - 5.0);
+                                        let hot = resp.hovered() || resp.dragged();
+                                        let knob = Rect::from_center_size(
+                                            pos2(knob_x, track.center().y),
+                                            vec2(if hot { 13.0 } else { 11.0 }, if hot { 14.0 } else { 12.0 }),
+                                        );
+                                        painter.rect(
+                                            knob,
+                                            CornerRadius::same(3),
+                                            Color32::from_rgb(44, 47, 52),
+                                            Stroke::new(1.2, if hot { p.accent } else { p.selected_border }),
+                                            StrokeKind::Inside,
+                                        );
+                                        painter.line_segment(
+                                            [pos2(knob.center().x, knob.top() + 2.5), pos2(knob.center().x, knob.bottom() - 2.5)],
+                                            Stroke::new(1.4, p.accent),
+                                        );
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        }
 
                                         if resp.drag_started() {
                                             self.local_slider_dragging = true;
@@ -1938,36 +2015,46 @@ impl TxCasterApp {
                                         if (resp.dragged() || resp.drag_stopped() || resp.clicked())
                                             && let Some(pos) = resp.interact_pointer_pos()
                                         {
-                                            let f = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
-                                            self.current_pos_sec = f * max_val;
+                                            let f = ((pos.x - track.left()) / track_w).clamp(0.0, 1.0) as f64;
+                                            if f.is_finite() {
+                                                self.current_pos_sec = f * max_val;
+                                            }
                                         }
                                         if resp.drag_stopped() || resp.clicked() {
                                             self.local_slider_dragging = false;
-                                            if let Some(mpv) = &self.mpv {
+                                            if let Some(mpv) = &self.mpv
+                                                && self.current_pos_sec.is_finite()
+                                            {
                                                 mpv.seek_absolute(self.current_pos_sec);
                                             }
                                         }
                                         if let Some(hover_pos) = resp.hover_pos() {
-                                            let hf = ((hover_pos.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
-                                            let hsec = hf * max_val;
-                                            let tip = if let Some(ch) = self
-                                                .current_media
-                                                .as_ref()
-                                                .filter(|m| m.chapters.len() > 1)
-                                                .and_then(|m| m.chapter_at(hsec))
-                                            {
-                                                format!("{} · {}", format_hms(hsec), ch.title)
-                                            } else {
-                                                format_hms(hsec)
-                                            };
-                                            resp.on_hover_text(tip);
+                                            let hf = ((hover_pos.x - track.left()) / track_w).clamp(0.0, 1.0) as f64;
+                                            if hf.is_finite() {
+                                                let hsec = hf * max_val;
+                                                let tip = if let Some(ch) = self
+                                                    .current_media
+                                                    .as_ref()
+                                                    .filter(|m| m.chapters.len() > 1)
+                                                    .and_then(|m| m.chapter_at(hsec))
+                                                {
+                                                    format!("{} · {}", format_hms(hsec), ch.title)
+                                                } else {
+                                                    format_hms(hsec)
+                                                };
+                                                resp.on_hover_text(tip);
+                                            }
                                         }
 
                                         ui.label(
-                                            RichText::new(format_hms(self.total_dur_sec))
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(Color32::from_rgb(175, 168, 158)),
+                                            RichText::new(format_hms(if self.total_dur_sec.is_finite() {
+                                                self.total_dur_sec.max(0.0)
+                                            } else {
+                                                0.0
+                                            }))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(175, 168, 158)),
                                         );
                                     });
 
@@ -2023,7 +2110,7 @@ impl TxCasterApp {
                                             mpv.set_night_mode(next);
                                             app.prefs.local_night_mode = next;
                                             app.save_prefs();
-                                            app.show_osd_toast(if next { "Night Mode ON" } else { "Night Mode OFF" });
+                                            app.show_osd_toast(if next { s.osd_night_on } else { s.osd_night_off });
                                         }
 
                                         // GPU Upscale Studio popover toggle (live neural GLSL shaders)
@@ -2044,7 +2131,7 @@ impl TxCasterApp {
                                             Color32::WHITE
                                         };
                                         let up_tip = if up_skipped_4k {
-                                            "GPU Upscale Studio — Auto-skipped on native 4K video"
+                                            s.upscale_4k_skip_tip
                                         } else {
                                             s.tip_upscale_btn
                                         };
@@ -2150,7 +2237,7 @@ impl TxCasterApp {
                                             format!("[SRT] {fname}")
                                         });
                                         let sub_short = match app.sub_selection {
-                                            SubSelection::None => "SUB: Off".to_string(),
+                                            SubSelection::None => s.hud_sub_off.to_string(),
                                             SubSelection::External => "SUB: SRT".to_string(),
                                             SubSelection::Embedded(idx) => embedded_list
                                                 .get(idx)
@@ -2233,12 +2320,12 @@ impl TxCasterApp {
                                         }
 
                                         // -10s / +10s
-                                        if icons::icon_button(ui, Icon::Rewind, "-10s (←)", 28.0, Color32::WHITE, btn_bg, btn_hover, btn_border).clicked()
+                                        if icons::icon_button(ui, Icon::Rewind, s.tip_local_rew_10s, 28.0, Color32::WHITE, btn_bg, btn_hover, btn_border).clicked()
                                             && let Some(mpv) = &self.mpv
                                         {
                                             mpv.seek_relative(-10.0);
                                         }
-                                        if icons::icon_button(ui, Icon::Forward, "+10s (→)", 28.0, Color32::WHITE, btn_bg, btn_hover, btn_border).clicked()
+                                        if icons::icon_button(ui, Icon::Forward, s.tip_local_fwd_10s, 28.0, Color32::WHITE, btn_bg, btn_hover, btn_border).clicked()
                                             && let Some(mpv) = &self.mpv
                                         {
                                             mpv.seek_relative(10.0);
@@ -2315,21 +2402,15 @@ impl TxCasterApp {
                                                     .corner_radius(CornerRadius::same(5))
                                                     .min_size(vec2(22.0, 24.0)),
                                             )
-                                            .on_hover_text("Volume −5% (Shift: −1%)")
+                                            .on_hover_text(s.tip_local_vol_minus)
                                             .clicked()
                                         {
                                             new_local_vol = Some((cur_vol - step_btn).clamp(0.0, 150.0));
                                         }
 
                                         let mut vol_f32 = cur_vol as f32;
-                                        ui.spacing_mut().slider_width = 115.0;
-                                        let vol_resp = ui
-                                            .add(
-                                                egui::Slider::new(&mut vol_f32, 0.0..=150.0)
-                                                    .step_by(1.0)
-                                                    .show_value(false),
-                                            )
-                                            .on_hover_text(format!("Volume: {:.0}% (scroll for ±2%, double-click for 100%)", vol_f32));
+                                        let vol_resp = draw_hifi_fader(ui, &mut vol_f32, 0.0, 150.0, 115.0, p.accent, &p)
+                                            .on_hover_text(format!("{}: {:.0}% ({})", s.osd_volume, vol_f32, s.tip_local_vol_wheel));
                                         if vol_resp.changed() {
                                             new_local_vol = Some(vol_f32.round() as f64);
                                         }
@@ -2361,14 +2442,14 @@ impl TxCasterApp {
                                                     .corner_radius(CornerRadius::same(5))
                                                     .min_size(vec2(22.0, 24.0)),
                                             )
-                                            .on_hover_text("Volume +5% (Shift: +1%)")
+                                            .on_hover_text(s.tip_local_vol_plus)
                                             .clicked()
                                         {
                                             new_local_vol = Some((cur_vol + step_btn).clamp(0.0, 150.0));
                                         }
 
                                         let vol_lbl = if cur_muted {
-                                            "MUTE".to_string()
+                                            s.badge_mute.to_string()
                                         } else {
                                             format!("{:.0}%", cur_vol)
                                         };
@@ -2382,7 +2463,7 @@ impl TxCasterApp {
                                                 )
                                                 .sense(Sense::click()),
                                             )
-                                            .on_hover_text("Click to reset to 100%")
+                                            .on_hover_text(s.tip_local_vol_reset)
                                             .clicked()
                                         {
                                             new_local_vol = Some(100.0);
@@ -2400,9 +2481,7 @@ impl TxCasterApp {
                                         }
 
                                         // Speed cycler button
-                                        let spd_lbl = format!("{cur_speed:.2}×")
-                                            .replace(".00×", "×")
-                                            .replace("0×", "×");
+                                        let spd_lbl = format_playback_speed(cur_speed);
                                         let spd_resp = ui
                                             .add(
                                                 egui::Button::new(
@@ -2416,7 +2495,7 @@ impl TxCasterApp {
                                                 .corner_radius(CornerRadius::same(6))
                                                 .min_size(vec2(38.0, 26.0)),
                                             )
-                                            .on_hover_text(format!("{} [ / ] (Right-click: 1×)", s.local_speed_label));
+                                            .on_hover_text(format!("{} [ / ] ({})", s.local_speed_label, s.tip_speed_right_click));
                                         if spd_resp.clicked()
                                             && let Some(mpv) = &mut self.mpv
                                         {
@@ -2427,12 +2506,12 @@ impl TxCasterApp {
                                                 .find(|&v| v > cur_speed + 0.05)
                                                 .unwrap_or(0.5);
                                             mpv.set_speed(next);
-                                            self.show_osd_toast(format!("Speed {next:.2}×"));
+                                            self.show_osd_toast(format!("{} {}", s.osd_speed, format_playback_speed(next)));
                                         } else if spd_resp.secondary_clicked()
                                             && let Some(mpv) = &mut self.mpv
                                         {
                                             mpv.set_speed(1.0);
-                                            self.show_osd_toast("Speed 1.0×");
+                                            self.show_osd_toast(format!("{} {}", s.osd_speed, format_playback_speed(1.0)));
                                         }
 
                                         // Right-aligned controls
@@ -2476,7 +2555,15 @@ impl TxCasterApp {
                                             });
                                         });
                                     }
-                                });
+                                    });
+                                })
+                                .response;
+                            // Subtle top anodized catchlight along bottom HUD chassis
+                            let hr = hud_resp.rect;
+                            ui.painter().line_segment(
+                                [pos2(hr.left() + 8.0, hr.top() + 1.5), pos2(hr.right() - 8.0, hr.top() + 1.5)],
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+                            );
                         });
 
                     if hud_area.response.hovered() {
@@ -2500,15 +2587,7 @@ impl TxCasterApp {
                         }
                     }
                     if act_pick_srt {
-                        let mut dlg = rfd::FileDialog::new()
-                            .set_title(s.pick_srt_title)
-                            .add_filter("SubRip", &["srt"]);
-                        if let Some(dir) = self.current_media.as_ref().and_then(|m| m.path.parent()) {
-                            dlg = dlg.set_directory(dir);
-                        }
-                        if let Some(path) = dlg.pick_file() {
-                            self.load_subtitle_file(path);
-                        }
+                        self.pick_file_async(FilePickPurpose::Subtitle);
                     }
                     if act_open_sub_style {
                         self.show_sub_style_modal = true;

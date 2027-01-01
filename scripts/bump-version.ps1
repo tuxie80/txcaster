@@ -1,16 +1,18 @@
 <#
 .SYNOPSIS
-    Bumps TxCaster semantic version across Cargo.toml, README.md, and web/index.html,
-    and optionally creates & force-pushes a release tag to trigger GitHub Actions.
+    Bumps TxCaster semantic version across Cargo.toml, README.md, web/index.html, and web/docs/index.html,
+    and optionally creates & pushes a release tag to trigger GitHub Actions.
 .EXAMPLE
     .\scripts\bump-version.ps1 -Version 1.0.1
     .\scripts\bump-version.ps1 -Version 1.0.1 -Release
+    .\scripts\bump-version.ps1 -Version 1.0.1 -Release -Force
 #>
 param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^\d+\.\d+\.\d+$')]
     [string]$Version,
-    [switch]$Release
+    [switch]$Release,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,8 +35,26 @@ function Invoke-Git {
     }
 }
 
+# Read previous version from [package] in Cargo.toml first so we can guard before touching anything
+$cargoPath = Join-Path $root 'Cargo.toml'
+$cargo = Get-Content $cargoPath -Raw -Encoding UTF8
+$pkgMatch = [regex]::Match($cargo, '(?ms)(^\[package\].*?^version\s*=\s*")(\d+\.\d+\.\d+)(")')
+if (-not $pkgMatch.Success) {
+    throw "Could not parse [package] version from Cargo.toml"
+}
+$oldVersion = $pkgMatch.Groups[2].Value
+if ($Version -eq $oldVersion) {
+    throw "Cargo.toml is already at version $Version. Specify a different version."
+}
+$oldEsc = [regex]::Escape($oldVersion)
+$newEsc = [regex]::Escape($Version)
+$tagName = "v$Version"
+
 # Pre-flight safety checks when -Release is requested
 if ($Release) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw "cargo was not found in PATH. Install Rust/Cargo before running -Release so Cargo.lock cannot be committed stale."
+    }
     Push-Location $root
     try {
         $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
@@ -51,28 +71,48 @@ if ($Release) {
         if ($dirty) {
             throw "Working tree is not clean. Commit or stash changes before running -Release."
         }
+
+        Invoke-Git @('fetch', 'origin', 'main', '--tags')
+        $behindRaw = (& git rev-list --count 'HEAD..origin/main').Trim()
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to compare HEAD against origin/main."
+        }
+        if ([int]$behindRaw -gt 0) {
+            throw "Local 'main' is behind 'origin/main' by $behindRaw commit(s). Pull or rebase before running -Release."
+        }
+
+        if (-not $Force) {
+            $localTag = (& git tag --list $tagName).Trim()
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to inspect local git tags."
+            }
+            if ($localTag) {
+                throw "Local tag '$tagName' already exists. Re-run with -Force to overwrite it."
+            }
+            $remoteTag = (& git ls-remote --tags origin "refs/tags/$tagName").Trim()
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to query remote git tags on origin."
+            }
+            if ($remoteTag) {
+                throw "Remote tag '$tagName' already exists on origin. Re-run with -Force to overwrite it."
+            }
+        }
     } finally {
         Pop-Location
     }
 }
 
-# 1. Read previous version from [package] in Cargo.toml so replacements are exact
-$cargoPath = Join-Path $root 'Cargo.toml'
-$cargo = Get-Content $cargoPath -Raw -Encoding UTF8
-$pkgMatch = [regex]::Match($cargo, '(?ms)(^\[package\].*?^version\s*=\s*")(\d+\.\d+\.\d+)(")')
-if (-not $pkgMatch.Success) {
-    throw "Could not parse [package] version from Cargo.toml"
-}
-$oldVersion = $pkgMatch.Groups[2].Value
-$oldEsc = [regex]::Escape($oldVersion)
-
-$cargo = [regex]::Replace(
+# 1. Update [package] version in Cargo.toml and verify replacement succeeded
+$cargoUpdated = [regex]::Replace(
     $cargo,
     '(?ms)(^\[package\].*?^version\s*=\s*")' + $oldEsc + '(")',
     ('${1}' + $Version + '${2}'),
     1
 )
-Write-Utf8NoBom -Path $cargoPath -Content $cargo
+if ($cargoUpdated -eq $cargo) {
+    throw "Failed to replace version $oldVersion with $Version in Cargo.toml."
+}
+Write-Utf8NoBom -Path $cargoPath -Content $cargoUpdated
 
 # 2. Refresh Cargo.lock to match the updated workspace package version
 Push-Location $root
@@ -85,6 +125,8 @@ try {
                 throw "Failed to update Cargo.lock for version $Version"
             }
         }
+    } elseif ($Release) {
+        throw "cargo is required to refresh Cargo.lock during -Release."
     }
 } finally {
     Pop-Location
@@ -93,9 +135,12 @@ try {
 # 3. README.md (exact previous version only, anchored so v1.4.1 never matches v1.4.10)
 $readmePath = Join-Path $root 'README.md'
 if (Test-Path $readmePath) {
-    $readme = Get-Content $readmePath -Raw -Encoding UTF8
-    $readme = $readme -replace "version-$oldEsc-", "version-$Version-"
+    $readmeOrig = Get-Content $readmePath -Raw -Encoding UTF8
+    $readme = $readmeOrig -replace "version-$oldEsc-", "version-$Version-"
     $readme = $readme -replace "v$oldEsc(?![0-9])", "v$Version"
+    if (($readme -eq $readmeOrig) -and -not ($readmeOrig -match ("(version-$newEsc-|v$newEsc(?![0-9]))"))) {
+        throw "Version drift detected in README.md: neither v$oldVersion nor v$Version was found."
+    }
     Write-Utf8NoBom -Path $readmePath -Content $readme
 }
 
@@ -103,8 +148,11 @@ if (Test-Path $readmePath) {
 foreach ($relWeb in @('web\index.html', 'web\docs\index.html')) {
     $webPath = Join-Path $root $relWeb
     if (Test-Path $webPath) {
-        $web = Get-Content $webPath -Raw -Encoding UTF8
-        $web = $web -replace "v$oldEsc(?![0-9])", "v$Version"
+        $webOrig = Get-Content $webPath -Raw -Encoding UTF8
+        $web = $webOrig -replace "v$oldEsc(?![0-9])", "v$Version"
+        if (($web -eq $webOrig) -and -not ($webOrig -match ("v$newEsc(?![0-9])"))) {
+            throw "Version drift detected in ${relWeb}: neither v$oldVersion nor v$Version was found."
+        }
         Write-Utf8NoBom -Path $webPath -Content $web
     }
 }
@@ -114,16 +162,22 @@ Write-Host "Updated TxCaster version: v$oldVersion -> v$Version." -ForegroundCol
 if ($Release) {
     Push-Location $root
     try {
-        $filesToStage = @('Cargo.toml', 'README.md', 'web/index.html', 'web/docs/index.html')
-        if (Test-Path (Join-Path $root 'Cargo.lock')) {
-            $filesToStage += 'Cargo.lock'
+        $candidateFiles = @('Cargo.toml', 'Cargo.lock', 'README.md', 'web/index.html', 'web/docs/index.html')
+        $filesToStage = @($candidateFiles | Where-Object { Test-Path (Join-Path $root $_) })
+        Invoke-Git (@('add', '--') + $filesToStage)
+        Invoke-Git @('commit', '-m', "Release $tagName")
+        if ($Force) {
+            Invoke-Git @('tag', '-f', $tagName)
+        } else {
+            Invoke-Git @('tag', $tagName)
         }
-        Invoke-Git (@('add') + $filesToStage)
-        Invoke-Git @('commit', '-m', "Release v$Version")
-        Invoke-Git @('tag', '-f', "v$Version")
         Invoke-Git @('push', 'origin', 'main')
-        Invoke-Git @('push', '-f', 'origin', "v$Version")
-        Write-Host "Tagged and pushed v$Version -> GitHub Release workflow triggered." -ForegroundColor Green
+        if ($Force) {
+            Invoke-Git @('push', '-f', 'origin', $tagName)
+        } else {
+            Invoke-Git @('push', 'origin', $tagName)
+        }
+        Write-Host "Tagged and pushed $tagName -> GitHub Release workflow triggered." -ForegroundColor Green
     } finally {
         Pop-Location
     }

@@ -5,13 +5,13 @@ use eframe::egui::{
     Stroke, StrokeKind, pos2, vec2,
 };
 
-use crate::ffmpeg::{SubtitleBgStyle, SubtitleStyle, read_ttf_family_name};
-use crate::i18n;
+use crate::ffmpeg::{SubtitleBgStyle, SubtitleStyle};
+use crate::i18n::{self, Lang};
 use crate::mpv_player::{find_mpv_library, mpv_install_hint_for_os};
 use crate::net_utils::format_hms;
 
 use super::TxCasterApp;
-use super::types::{FfmpegModal, ModalAction, MpvModal, MpvModalAction};
+use super::types::{AppMode, FfmpegModal, FilePickPurpose, ModalAction, MpvModal, MpvModalAction};
 
 impl TxCasterApp {
     pub(super) fn draw_ffmpeg_modal(&mut self, ctx: &egui::Context) {
@@ -88,7 +88,12 @@ impl TxCasterApp {
                             }
                         }
                         ui.add_space(8.0);
-                        if ui.button(s.ff_modal_cancel).clicked() {
+                        let cancelling = cancel.load(Ordering::Relaxed);
+                        let cancel_lbl = if cancelling { "Cancelling..." } else { s.ff_modal_cancel };
+                        if ui
+                            .add_enabled(!cancelling, egui::Button::new(cancel_lbl))
+                            .clicked()
+                        {
                             cancel.store(true, Ordering::Relaxed);
                         }
                     });
@@ -113,8 +118,11 @@ impl TxCasterApp {
             match act {
                 ModalAction::StartDownload(dir) => self.start_ffmpeg_download(dir),
                 ModalAction::Dismiss => {
+                    let was_confirm = matches!(self.ffmpeg_modal, FfmpegModal::Confirm { .. });
                     self.ffmpeg_modal = FfmpegModal::None;
-                    self.push_log(s.log_ffmpeg_postponed.to_string());
+                    if was_confirm {
+                        self.push_log(s.log_ffmpeg_postponed.to_string());
+                    }
                 }
             }
         }
@@ -223,7 +231,12 @@ impl TxCasterApp {
                             }
                         }
                         ui.add_space(8.0);
-                        if ui.button(s.ff_modal_cancel).clicked() {
+                        let cancelling = cancel.load(Ordering::Relaxed);
+                        let cancel_lbl = if cancelling { "Cancelling..." } else { s.ff_modal_cancel };
+                        if ui
+                            .add_enabled(!cancelling, egui::Button::new(cancel_lbl))
+                            .clicked()
+                        {
                             cancel.store(true, Ordering::Relaxed);
                         }
                     });
@@ -249,14 +262,22 @@ impl TxCasterApp {
                 MpvModalAction::StartDownload(dir) => self.start_mpv_download(dir),
                 MpvModalAction::Recheck => {
                     self.mpv_lib_path = find_mpv_library();
-                    if self.mpv_lib_path.is_some() {
+                    if let Some(lib) = &self.mpv_lib_path {
+                        self.push_log(format!("Local Player engine found: {}", lib.display()));
                         self.mpv_modal = MpvModal::None;
+                        let start_pos = self.pending_pull_pos_sec.take();
                         if self.current_media.is_some() {
-                            self.play_current_media_locally(None);
+                            self.play_current_media_locally(start_pos);
                         }
+                    } else {
+                        self.push_log(
+                            "libmpv still not found — please install libmpv and click Recheck again."
+                                .to_string(),
+                        );
                     }
                 }
                 MpvModalAction::Dismiss => {
+                    self.pending_pull_pos_sec = None;
                     self.mpv_modal = MpvModal::None;
                 }
             }
@@ -274,9 +295,16 @@ impl TxCasterApp {
         let mut close_clicked = false;
         let mut apply_resume_clicked = false;
         let mut enable_burn_in_clicked = false;
+        let mut pick_font_clicked = false;
         let mut changed = false;
-        let active_playback = self.is_playback_active();
+        let is_local_mode = self.mode == AppMode::LocalPlayer;
+        let active_playback = !is_local_mode && self.is_playback_active();
         let pos_label = format_hms(self.current_pos_sec.max(0.0));
+        let local_live_note = match self.prefs.lang {
+            Lang::Cs => "Styly se v Lokálním kině aplikují okamžitě bez překódování.",
+            Lang::De => "Stile werden im Lokalen Kino sofort live ohne Transkodierung angewendet.",
+            Lang::En => "Styles apply live in Local Theater immediately without transcoding.",
+        };
 
         egui::Window::new(s.sub_style_title)
             .open(&mut open)
@@ -423,22 +451,8 @@ impl TxCasterApp {
                         changed = true;
                     }
 
-                    if ui.button(s.sub_style_load_font).clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title(s.pick_font_title)
-                            .add_filter("Font", &["ttf", "otf", "ttc"])
-                            .pick_file()
-                    {
-                        let detected = read_ttf_family_name(&path).unwrap_or_else(|| {
-                            path.file_stem()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned()
-                        });
-                        self.prefs.subtitle_style.font_name = detected.clone();
-                        self.prefs.subtitle_style.custom_font_path = Some(path.clone());
-                        self.push_log(format!("Custom subtitle font loaded: {detected} ({})", path.display()));
-                        changed = true;
+                    if ui.button(s.sub_style_load_font).clicked() {
+                        pick_font_clicked = true;
                     }
                 });
 
@@ -551,16 +565,19 @@ impl TxCasterApp {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(if is_bitmap_active {
+                        let note_txt = if is_local_mode {
+                            if is_bitmap_active {
                                 s.sub_style_tip_bitmap
                             } else {
-                                s.sub_style_note
-                            })
-                            .small()
-                            .color(p.muted),
-                        );
-                        if !self.prefs.burn_in && !is_bitmap_active {
+                                local_live_note
+                            }
+                        } else if is_bitmap_active {
+                            s.sub_style_tip_bitmap
+                        } else {
+                            s.sub_style_note
+                        };
+                        ui.label(RichText::new(note_txt).small().color(p.muted));
+                        if !is_local_mode && !self.prefs.burn_in && !is_bitmap_active {
                             ui.add_space(2.0);
                             if ui.checkbox(&mut self.prefs.burn_in, s.burn_in_label).changed() {
                                 changed = true;
@@ -575,7 +592,17 @@ impl TxCasterApp {
                         changed = true;
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if active_playback {
+                        if is_local_mode {
+                            let done_btn = egui::Button::new(
+                                RichText::new(s.sub_style_done).strong().color(p.on_accent()),
+                            )
+                            .fill(p.accent)
+                            .stroke(Stroke::new(1.0, p.accent))
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add(done_btn).clicked() {
+                                close_clicked = true;
+                            }
+                        } else if active_playback {
                             let primary_lbl = if self.prefs.burn_in || is_bitmap_active {
                                 format!("{} ({pos_label})", s.sub_style_apply_resume)
                             } else {
@@ -621,7 +648,10 @@ impl TxCasterApp {
             });
 
         self.show_sub_style_modal = open && !close_clicked;
-        if enable_burn_in_clicked {
+        if pick_font_clicked {
+            self.pick_file_async(FilePickPurpose::Font);
+        }
+        if !is_local_mode && enable_burn_in_clicked {
             self.prefs.burn_in = true;
             changed = true;
         }
@@ -630,11 +660,11 @@ impl TxCasterApp {
             if let Some(mpv) = &self.mpv {
                 mpv.apply_subtitle_style(&self.prefs.subtitle_style);
             }
-            if active_playback && !apply_resume_clicked {
+            if !is_local_mode && active_playback && !apply_resume_clicked {
                 self.pending_stream_apply = true;
             }
         }
-        if apply_resume_clicked {
+        if !is_local_mode && apply_resume_clicked {
             self.apply_and_resume();
         }
     }

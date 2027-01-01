@@ -7,9 +7,10 @@ mod tv_ui;
 mod types;
 mod widgets;
 
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -24,7 +25,7 @@ use crate::APP_VERSION;
 use crate::dlna::{DLNAController, TVDevice};
 use crate::ffmpeg::{AudioTrack, HwAccel, MediaInfo, detect_os_and_arch, find_ffmpeg_binaries};
 use crate::http_server::{DEFAULT_HTTP_PORT, DLNAHTTPServer};
-use crate::mpv_player::{LocalMpvPlayer, find_mpv_library, set_prevent_display_sleep};
+use crate::mpv_player::{LocalMpvPlayer, find_mpv_library};
 use crate::net_utils::get_local_lan_ip;
 use crate::prefs::Preferences;
 use crate::subtitles::PreparedSubtitle;
@@ -32,8 +33,39 @@ use crate::theme::{self, Palette};
 use crate::upscale::{GpuCapabilities, probe_gpu_capabilities};
 
 pub use types::LaunchConfig;
-use types::{AppEvent, AppMode, FfmpegModal, MpvModal, StreamTelemetry, SubSelection, SubTelemetryMode};
+use types::{
+    AppEvent, AppMode, FfmpegModal, MpvModal, ScreenshotState, StreamTelemetry, SubSelection,
+    SubTelemetryMode, TvWorkerJob,
+};
 use widgets::draw_borderless_chrome;
+
+const MAX_LOG_LINES: usize = 300;
+
+fn push_log_entry(logs: &mut VecDeque<String>, dirty: &mut bool, line: String) {
+    if logs.len() >= MAX_LOG_LINES {
+        logs.pop_front();
+    }
+    logs.push_back(line);
+    *dirty = true;
+}
+
+fn rebuild_log_text_cache(logs: &VecDeque<String>, cache: &mut String, dirty: &mut bool) {
+    if !*dirty {
+        return;
+    }
+    cache.clear();
+    let total_len: usize = logs.iter().map(|l| l.len() + 1).sum();
+    if cache.capacity() < total_len {
+        cache.reserve(total_len - cache.capacity());
+    }
+    for (i, line) in logs.iter().enumerate() {
+        if i > 0 {
+            cache.push('\n');
+        }
+        cache.push_str(line);
+    }
+    *dirty = false;
+}
 
 pub struct TxCasterApp {
     tx: Sender<AppEvent>,
@@ -44,6 +76,8 @@ pub struct TxCasterApp {
     palette: Palette,
     ephemeral: bool,
     mode: AppMode,
+    shade_mode: bool,
+    saved_expanded_height: f32,
 
     server: Option<Arc<DLNAHTTPServer>>,
     temp_dir: PathBuf,
@@ -78,11 +112,17 @@ pub struct TxCasterApp {
 
     devices: Vec<TVDevice>,
     selected_tv: Option<usize>,
+    manual_tv_urls: HashSet<String>,
     tv_online_state: Option<bool>,
     tv_offline_banner: Option<String>,
+    last_tv_health_probe: Instant,
+    tv_health_probe_in_flight: bool,
+    tv_probe_gen: u64,
+    tv_poll_failures: u8,
     tv_volume: Option<u8>,
     tv_muted: bool,
     pending_tv_vol: Option<(u8, Instant)>,
+    tv_vol_seq: Arc<AtomicU64>,
     discovering: bool,
     manual_ip: String,
     probing_ip: bool,
@@ -91,6 +131,9 @@ pub struct TxCasterApp {
     cached_adjacent_eps: (Option<PathBuf>, Option<PathBuf>),
     media_load_gen: u64,
     sub_extract_gen: u64,
+    sub_extract_cancel: Option<Arc<AtomicBool>>,
+    pending_dropped_sub: Option<PathBuf>,
+    pending_pull_pos_sec: Option<f64>,
     analyzing_media: bool,
     selected_audio: usize,
     tv_audio_delay_ms: i32,
@@ -104,6 +147,7 @@ pub struct TxCasterApp {
     controller: Option<DLNAController>,
     cast_gen: Arc<AtomicU64>,
     tv_cmd_lock: Arc<Mutex<()>>,
+    tv_cmd_tx: Sender<TvWorkerJob>,
     pending_seek: Option<(f64, Instant)>,
     active_cast_path: Option<PathBuf>,
     active_cast_uses_ffmpeg: bool,
@@ -120,16 +164,22 @@ pub struct TxCasterApp {
     pending_stream_apply: bool,
     pending_resume_after_extract: Option<f64>,
     stop_sent_on_exit: bool,
+    exit_prepared: bool,
+    exit_finished: bool,
+    exit_stop_rx: Option<Receiver<()>>,
     telemetry: StreamTelemetry,
 
     autoplay_pending: bool,
     prefs_dirty_at: Option<Instant>,
-    logs: Vec<String>,
+    prefs_tx: Option<Sender<Preferences>>,
+    prefs_thread: Option<thread::JoinHandle<()>>,
+    logs: VecDeque<String>,
     log_text_cache: String,
+    log_text_dirty: bool,
     log_copied_at: Option<Instant>,
 
     screenshot_out: Option<PathBuf>,
-    screenshot_frames: u32,
+    screenshot_state: ScreenshotState,
 }
 
 
@@ -210,6 +260,45 @@ impl TxCasterApp {
             gl_has_compute_ext,
         );
 
+        let cast_gen = Arc::new(AtomicU64::new(0));
+        let tv_cmd_lock = Arc::new(Mutex::new(()));
+        let tv_vol_seq = Arc::new(AtomicU64::new(0));
+        let tv_cmd_tx = tv_ctrl::spawn_tv_command_worker(
+            Arc::clone(&cast_gen),
+            Arc::clone(&tv_cmd_lock),
+            Arc::clone(&tv_vol_seq),
+            tx.clone(),
+            ctx_ref.clone(),
+        );
+
+        let (prefs_tx, prefs_thread) = if ephemeral {
+            (None, None)
+        } else {
+            let (ptx, prx) = mpsc::channel::<Preferences>();
+            let handle = thread::Builder::new()
+                .name("prefs-saver".to_string())
+                .spawn(move || {
+                    while let Ok(mut latest) = prx.recv() {
+                        while let Ok(newer) = prx.try_recv() {
+                            latest = newer;
+                        }
+                        latest.save();
+                    }
+                })
+                .ok();
+            (Some(ptx), handle)
+        };
+
+        let mut manual_tv_urls = HashSet::new();
+        let trimmed_manual_ip = manual_ip.trim();
+        if !trimmed_manual_ip.is_empty() {
+            for d in &saved_devices {
+                if d.host == trimmed_manual_ip {
+                    manual_tv_urls.insert(d.av_transport_url.clone());
+                }
+            }
+        }
+
         let mut app = Self {
             tx,
             rx,
@@ -218,6 +307,8 @@ impl TxCasterApp {
             palette,
             ephemeral,
             mode: initial_mode,
+            shade_mode: cfg.start_shaded && initial_mode == AppMode::SmartTv,
+            saved_expanded_height: 860.0,
             server,
             temp_dir,
             ffmpeg_bin,
@@ -247,11 +338,17 @@ impl TxCasterApp {
             last_mpv_poll: Instant::now(),
             devices: saved_devices,
             selected_tv: initial_selected_tv,
+            manual_tv_urls,
             tv_online_state: None,
             tv_offline_banner: None,
+            last_tv_health_probe: Instant::now(),
+            tv_health_probe_in_flight: false,
+            tv_probe_gen: 0,
+            tv_poll_failures: 0,
             tv_volume: None,
             tv_muted: false,
             pending_tv_vol: None,
+            tv_vol_seq,
             discovering: false,
             manual_ip,
             probing_ip: false,
@@ -259,6 +356,9 @@ impl TxCasterApp {
             cached_adjacent_eps: (None, None),
             media_load_gen: 0,
             sub_extract_gen: 0,
+            sub_extract_cancel: None,
+            pending_dropped_sub: None,
+            pending_pull_pos_sec: None,
             analyzing_media: false,
             selected_audio: 0,
             tv_audio_delay_ms: 0,
@@ -269,8 +369,9 @@ impl TxCasterApp {
             extracting_mkv_sub: false,
             sub_error_note: None,
             controller: None,
-            cast_gen: Arc::new(AtomicU64::new(0)),
-            tv_cmd_lock: Arc::new(Mutex::new(())),
+            cast_gen,
+            tv_cmd_lock,
+            tv_cmd_tx,
             pending_seek: None,
             active_cast_path: None,
             active_cast_uses_ffmpeg: false,
@@ -287,20 +388,28 @@ impl TxCasterApp {
             pending_stream_apply: false,
             pending_resume_after_extract: None,
             stop_sent_on_exit: false,
+            exit_prepared: false,
+            exit_finished: false,
+            exit_stop_rx: None,
             telemetry: StreamTelemetry::new(),
             autoplay_pending: cfg.autoplay && cfg.initial_file.is_some(),
             prefs_dirty_at: None,
-            logs: Vec::new(),
+            prefs_tx,
+            prefs_thread,
+            logs: VecDeque::with_capacity(MAX_LOG_LINES),
             log_text_cache: String::new(),
+            log_text_dirty: false,
             log_copied_at: None,
             screenshot_out: cfg.screenshot_out,
-            screenshot_frames: 0,
+            screenshot_state: ScreenshotState::WaitingFrames(0),
         };
 
         if app.ephemeral && !(cfg.start_local && cfg.initial_file.is_some()) {
             app.populate_demo_state();
             return app;
         }
+
+        app.sync_http_allowed_peer_ip();
 
         if let Some(err) = server_err {
             app.push_log(format!("HTTP server error: {err}"));
@@ -309,9 +418,14 @@ impl TxCasterApp {
                 body: format!("{err}\n\nPlease check your firewall or port permissions."),
             };
         } else if let Some(srv) = &app.server {
+            let probe_target = app
+                .selected_tv
+                .and_then(|i| app.devices.get(i))
+                .map(|d| d.host.as_str())
+                .unwrap_or("8.8.8.8");
             app.push_log(format!(
                 "TxCaster v{APP_VERSION} · {os_human} · HTTP {}:{}",
-                get_local_lan_ip("8.8.8.8"),
+                get_local_lan_ip(probe_target),
                 srv.port()
             ));
         }
@@ -437,13 +551,14 @@ impl TxCasterApp {
         self.telemetry.buf_bytes = 62 * 1024 * 1024;
         self.telemetry.buf_cap_bytes = 64 * 1024 * 1024;
         self.prefs.show_log = true;
-        self.logs = vec![
+        self.logs = VecDeque::from([
             format!("[20:14:02] TxCaster v{APP_VERSION} · Windows (64-bit x86_64) · HTTP 192.168.0.231:8200"),
             "[20:14:03] SSDP discovered 2 DLNA renderers: Living Room Q80T 65\", OLED55C3".into(),
             "[20:14:08] Subtitles detected: 19150364-uhd_3840_2160_60fps.cs.srt (windows-1250 -> UTF-8)".into(),
             "[20:14:09] Casting -> Living Room Q80T 65\" | 4K H264 (3840x2160) + AAC 2ch (189k) + CaptionInfoEx".into(),
-        ];
-        self.log_text_cache = self.logs.join("\n");
+        ]);
+        self.log_text_dirty = true;
+        self.refresh_log_text_cache();
     }
 
     pub(super) fn save_prefs(&mut self) {
@@ -459,10 +574,16 @@ impl TxCasterApp {
     }
 
     pub(super) fn maybe_flush_prefs(&mut self) {
-        if let Some(dirty_at) = self.prefs_dirty_at
+        if !self.ephemeral
+            && let Some(dirty_at) = self.prefs_dirty_at
             && dirty_at.elapsed() >= Duration::from_millis(400)
         {
-            self.flush_prefs_now();
+            self.prefs_dirty_at = None;
+            if let Some(tx) = &self.prefs_tx {
+                let _ = tx.send(self.prefs.clone());
+            } else {
+                self.prefs.save();
+            }
         }
     }
 
@@ -488,27 +609,20 @@ impl TxCasterApp {
 
     pub(super) fn push_log(&mut self, msg: String) {
         let ts = Local::now().format("%H:%M:%S");
-        let line = format!("[{ts}] {msg}");
-        if self.logs.len() >= 300 {
-            self.logs.push(line);
-            let drain = self.logs.len() - 300;
-            self.logs.drain(0..drain);
-            self.log_text_cache = self.logs.join("\n");
-        } else {
-            if !self.log_text_cache.is_empty() {
-                self.log_text_cache.push('\n');
-            }
-            self.log_text_cache.push_str(&line);
-            self.logs.push(line);
-        }
+        push_log_entry(&mut self.logs, &mut self.log_text_dirty, format!("[{ts}] {msg}"));
     }
 
     pub(super) fn clear_logs(&mut self) {
         self.logs.clear();
         self.log_text_cache.clear();
+        self.log_text_dirty = false;
     }
 
-    fn send_event_bg(tx: &Sender<AppEvent>, ctx: &egui::Context, ev: AppEvent) {
+    pub(super) fn refresh_log_text_cache(&mut self) {
+        rebuild_log_text_cache(&self.logs, &mut self.log_text_cache, &mut self.log_text_dirty);
+    }
+
+    pub(in crate::gui) fn send_event_bg(tx: &Sender<AppEvent>, ctx: &egui::Context, ev: AppEvent) {
         let _ = tx.send(ev);
         ctx.request_repaint();
     }
@@ -517,31 +631,27 @@ impl TxCasterApp {
 
 impl Drop for TxCasterApp {
     fn drop(&mut self) {
-        self.stop_tv_immediately_for_exit();
-        self.flush_prefs_now();
-        if self.sleep_inhibited {
-            self.sleep_inhibited = false;
-            set_prevent_display_sleep(false);
+        self.prepare_exit_before_gl_teardown();
+        if let Some(mpv) = self.mpv.take() {
+            mpv.shutdown();
         }
-        if let Some(srv) = &self.server {
-            srv.shutdown();
-        }
-        let _ = fs::remove_dir_all(&self.temp_dir);
+        self.finish_exit_shutdown();
     }
 }
 
 impl eframe::App for TxCasterApp {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.prepare_exit_before_gl_teardown();
         if let Some(mpv) = self.mpv.take() {
             mpv.shutdown_gl(gl);
         }
-        self.stop_tv_immediately_for_exit();
+        self.finish_exit_shutdown();
     }
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.stop_tv_immediately_for_exit();
+            self.prepare_exit_before_gl_teardown();
         }
         self.process_events();
         self.maybe_flush_prefs();
@@ -549,39 +659,60 @@ impl eframe::App for TxCasterApp {
         self.maybe_flush_pending_tv_vol();
         self.maybe_flush_pending_tv_audio_sync();
         self.maybe_poll_tv();
+        self.maybe_probe_tv_online();
         self.maybe_poll_mpv();
         self.update_sleep_inhibit();
         self.maybe_sample_telemetry();
         self.handle_local_shortcuts(&ctx);
 
+        let mut next_repaint: Option<Duration> = None;
+        let mut schedule_repaint = |d: Duration| {
+            next_repaint = Some(match next_repaint {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        };
+
         if self.pending_seek.is_some()
             || self.pending_tv_vol.is_some()
             || self.pending_tv_audio_sync.is_some()
         {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        } else if matches!(self.ffmpeg_modal, FfmpegModal::Downloading { .. })
+            schedule_repaint(Duration::from_millis(50));
+        }
+        if self.prefs_dirty_at.is_some() {
+            schedule_repaint(Duration::from_millis(200));
+        }
+        if matches!(self.ffmpeg_modal, FfmpegModal::Downloading { .. })
             || matches!(self.mpv_modal, MpvModal::Downloading { .. })
             || self.discovering
         {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        } else if self.prefs_dirty_at.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        } else if matches!(
+            schedule_repaint(Duration::from_millis(250));
+        }
+        if matches!(
             self.playback_state.as_str(),
             "PLAYING" | "PAUSED_PLAYBACK" | "TRANSITIONING"
         ) {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        } else if self.mode == AppMode::LocalPlayer
+            schedule_repaint(Duration::from_millis(500));
+        }
+        if self.mode == AppMode::SmartTv && self.selected_tv.is_some() && !self.ephemeral {
+            // Wake every 5s in Smart TV mode so automatic TV online/offline detection updates promptly
+            schedule_repaint(Duration::from_secs(5));
+        }
+        if self.mode == AppMode::LocalPlayer
             && let Some(mpv) = &self.mpv
             && mpv.loaded_path.is_some()
         {
-            let hud_hide_pending = self.last_mouse_move.elapsed() < Duration::from_millis(2800);
             let toast_active = self.osd_toast.is_some();
-            if !mpv.snapshot.paused || hud_hide_pending || toast_active {
-                // Keep HUD time scrubber, OSD toast & auto-hide timer responsive without waking
-                // continuously while paused and idle.
-                ctx.request_repaint_after(Duration::from_millis(200));
+            if !mpv.snapshot.paused {
+                // Keep HUD time scrubber, OSD toast & auto-hide timer responsive while playing.
+                schedule_repaint(Duration::from_millis(200));
+            } else if toast_active {
+                // While paused, HUD stays visible so only wake for an active OSD toast.
+                schedule_repaint(Duration::from_millis(200));
             }
+        }
+        if let Some(d) = next_repaint {
+            ctx.request_repaint_after(d);
         }
 
         // Native cross-platform Drag & Drop
@@ -596,6 +727,9 @@ impl eframe::App for TxCasterApp {
             self.handle_dropped_paths(dropped);
         }
 
+        // Rebuild the event log text cache lazily at most once per frame before drawing UI.
+        self.refresh_log_text_cache();
+
 
         let hide_chrome_for_fs = self.mode == AppMode::LocalPlayer && self.is_fullscreen;
         if !hide_chrome_for_fs {
@@ -603,7 +737,12 @@ impl eframe::App for TxCasterApp {
         }
 
         if self.mode == AppMode::LocalPlayer {
+            if self.shade_mode {
+                self.set_shade_mode(&ctx, false);
+            }
             self.draw_local_theater_workspace(root, &ctx);
+        } else if self.shade_mode {
+            self.draw_windowshade_bar(root, &ctx);
         } else {
             self.draw_smart_tv_dashboard(root, &ctx);
         }
@@ -674,5 +813,63 @@ mod tests {
             })
             .collect();
         assert_eq!(copied, vec![sample_log.to_string()]);
+    }
+
+    #[test]
+    fn test_log_ring_buffer_caps_at_300_and_lazy_rebuilds() {
+        let mut logs = VecDeque::new();
+        let mut cache = String::new();
+        let mut dirty = false;
+
+        for i in 0..350 {
+            push_log_entry(&mut logs, &mut dirty, format!("line-{i}"));
+        }
+        assert_eq!(logs.len(), MAX_LOG_LINES);
+        assert!(dirty);
+        assert!(cache.is_empty(), "cache must not rebuild eagerly during bursts");
+        assert_eq!(logs.front().map(String::as_str), Some("line-50"));
+        assert_eq!(logs.back().map(String::as_str), Some("line-349"));
+
+        rebuild_log_text_cache(&logs, &mut cache, &mut dirty);
+        assert!(!dirty);
+        let lines: Vec<&str> = cache.lines().collect();
+        assert_eq!(lines.len(), MAX_LOG_LINES);
+        assert_eq!(lines[0], "line-50");
+        assert_eq!(lines[MAX_LOG_LINES - 1], "line-349");
+
+        // Second call while clean is a no-op
+        let snapshot = cache.clone();
+        rebuild_log_text_cache(&logs, &mut cache, &mut dirty);
+        assert_eq!(cache, snapshot);
+    }
+
+    #[test]
+    fn test_dropped_paths_classification() {
+        let paths = vec![
+            PathBuf::from("poster.jpg"),
+            PathBuf::from("release.nfo"),
+            PathBuf::from("notes.txt"),
+            PathBuf::from("Movie.2025.mkv"),
+            PathBuf::from("Movie.2025.cs.SRT"),
+        ];
+        let plan = tv_ctrl::plan_dropped_paths(&paths);
+        assert_eq!(plan.video, Some(PathBuf::from("Movie.2025.mkv")));
+        assert_eq!(plan.subtitle, Some(PathBuf::from("Movie.2025.cs.SRT")));
+        assert_eq!(
+            plan.ignored,
+            vec![
+                PathBuf::from("poster.jpg"),
+                PathBuf::from("release.nfo"),
+                PathBuf::from("notes.txt"),
+            ]
+        );
+
+        let srt_only = tv_ctrl::plan_dropped_paths(&[
+            PathBuf::from("readme.txt"),
+            PathBuf::from("episode.srt"),
+        ]);
+        assert_eq!(srt_only.video, None);
+        assert_eq!(srt_only.subtitle, Some(PathBuf::from("episode.srt")));
+        assert_eq!(srt_only.ignored, vec![PathBuf::from("readme.txt")]);
     }
 }

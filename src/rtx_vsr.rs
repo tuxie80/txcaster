@@ -274,17 +274,37 @@ mod win_impl {
             let adapters = find_vsr_adapters()?;
             let mut last_err = String::from("No compatible VSR adapter initialized.");
             for (adapter, vendor_id, adapter_name) in adapters {
-                match Self::new_on_adapter(adapter, vendor_id, adapter_name, src_w, src_h, dst_w, dst_h, fps) {
-                    Ok(proc) => return Ok(proc),
-                    Err(e) => last_err = e,
+                for out_fmt in [VsrOutputFormat::Nv12, VsrOutputFormat::Bgra] {
+                    match Self::new_on_adapter_with_fmt(
+                        &adapter,
+                        vendor_id,
+                        adapter_name.clone(),
+                        src_w,
+                        src_h,
+                        dst_w,
+                        dst_h,
+                        fps,
+                        out_fmt,
+                    ) {
+                        Ok(proc) => match proc.test_blt() {
+                            Ok(()) => return Ok(proc),
+                            Err(e) => {
+                                last_err = format!(
+                                    "{} ({out_fmt:?}) VideoProcessorBlt failed: {e}",
+                                    proc.adapter_name
+                                );
+                            }
+                        },
+                        Err(e) => last_err = e,
+                    }
                 }
             }
             Err(last_err)
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn new_on_adapter(
-            adapter: IDXGIAdapter1,
+        fn new_on_adapter_with_fmt(
+            adapter: &IDXGIAdapter1,
             vendor_id: u32,
             adapter_name: String,
             src_w: u32,
@@ -292,6 +312,7 @@ mod win_impl {
             dst_w: u32,
             dst_h: u32,
             fps: f64,
+            out_fmt: VsrOutputFormat,
         ) -> Result<Self, String> {
             let dxgi_adapter: IDXGIAdapter = adapter
                 .cast()
@@ -404,9 +425,9 @@ mod win_impl {
                     .map_err(|e| format!("CreateVideoProcessorInputView failed: {e}"))?;
                 let input_view = input_view_opt.ok_or("input_view null")?;
 
-                // Prefer NV12 output (half PCIe bandwidth & native NVENC format), fallback to BGRA
-                let (out_fmt, output_tex, output_view, readback_tex) =
-                    create_output_surfaces(&device, &video_dev, &vp_enum, dst_w, dst_h)?;
+                // Allocate output surface + readback staging texture for the requested format
+                let (output_tex, output_view, readback_tex) =
+                    create_output_surfaces_for_format(&device, &video_dev, &vp_enum, dst_w, dst_h, out_fmt)?;
                 let out_res: ID3D11Resource = output_tex
                     .cast()
                     .map_err(|e| format!("output_tex cast failed: {e}"))?;
@@ -541,6 +562,34 @@ mod win_impl {
                     _device: device,
                     _not_sync: PhantomData,
                 })
+            }
+        }
+
+        /// Runs a single GPU-side `VideoProcessorBlt` smoke test during initialization so
+        /// adapters whose driver rejects NV12 VSR Blt cleanly fall back to BGRA or the next adapter.
+        fn test_blt(&self) -> Result<(), String> {
+            unsafe {
+                let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: TRUE,
+                    OutputIndex: 0,
+                    InputFrameOrField: 0,
+                    PastFrames: 0,
+                    FutureFrames: 0,
+                    ppPastSurfaces: ptr::null_mut(),
+                    pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
+                    ppFutureSurfaces: ptr::null_mut(),
+                    ppPastSurfacesRight: ptr::null_mut(),
+                    pInputSurfaceRight: ManuallyDrop::new(None),
+                    ppFutureSurfacesRight: ptr::null_mut(),
+                }];
+                let blt_res = self.video_ctx.VideoProcessorBlt(
+                    &self.video_proc,
+                    &self.output_view,
+                    0,
+                    &streams,
+                );
+                ManuallyDrop::drop(&mut streams[0].pInputSurface);
+                blt_res.map_err(|e| format!("{e}"))
             }
         }
 
@@ -688,91 +737,77 @@ mod win_impl {
         }
     }
 
-    unsafe fn create_output_surfaces(
+    unsafe fn create_output_surfaces_for_format(
         device: &ID3D11Device,
         video_dev: &ID3D11VideoDevice,
         vp_enum: &ID3D11VideoProcessorEnumerator,
         dst_w: u32,
         dst_h: u32,
+        fmt_tag: VsrOutputFormat,
     ) -> Result<
         (
-            VsrOutputFormat,
             ID3D11Texture2D,
             ID3D11VideoProcessorOutputView,
             ID3D11Texture2D,
         ),
         String,
     > {
-        let candidates: [(VsrOutputFormat, DXGI_FORMAT); 2] = [
-            (VsrOutputFormat::Nv12, DXGI_FORMAT_NV12),
-            (VsrOutputFormat::Bgra, DXGI_FORMAT_B8G8R8A8_UNORM),
-        ];
+        let dxgi_fmt: DXGI_FORMAT = match fmt_tag {
+            VsrOutputFormat::Nv12 => DXGI_FORMAT_NV12,
+            VsrOutputFormat::Bgra => DXGI_FORMAT_B8G8R8A8_UNORM,
+        };
 
-        let mut last_err = String::from("No supported D3D11 VSR output format");
-        for (fmt_tag, dxgi_fmt) in candidates {
-            let mut out_desc = D3D11_TEXTURE2D_DESC {
-                Width: dst_w,
-                Height: dst_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: dxgi_fmt,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut out_tex_opt: Option<ID3D11Texture2D> = None;
-            if let Err(e) = unsafe { device.CreateTexture2D(&out_desc, None, Some(&mut out_tex_opt)) } {
-                last_err = format!("CreateTexture2D({fmt_tag:?}) failed: {e}");
-                continue;
-            }
-            let Some(out_tex) = out_tex_opt else {
-                continue;
-            };
-            let Ok(out_res) = out_tex.cast::<ID3D11Resource>() else {
-                continue;
-            };
-            let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                },
-            };
-            let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
-            if let Err(e) = unsafe {
-                video_dev.CreateVideoProcessorOutputView(
-                    &out_res,
-                    vp_enum,
-                    &out_view_desc,
-                    Some(&mut out_view_opt),
-                )
-            } {
-                last_err = format!("CreateVideoProcessorOutputView({fmt_tag:?}) failed: {e}");
-                continue;
-            }
-            let Some(out_view) = out_view_opt else {
-                continue;
-            };
-
-            out_desc.Usage = D3D11_USAGE_STAGING;
-            out_desc.BindFlags = 0;
-            out_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            let mut rb_tex_opt: Option<ID3D11Texture2D> = None;
-            if let Err(e) = unsafe { device.CreateTexture2D(&out_desc, None, Some(&mut rb_tex_opt)) } {
-                last_err = format!("Create readback texture({fmt_tag:?}) failed: {e}");
-                continue;
-            }
-            let Some(rb_tex) = rb_tex_opt else {
-                continue;
-            };
-            return Ok((fmt_tag, out_tex, out_view, rb_tex));
+        let mut out_desc = D3D11_TEXTURE2D_DESC {
+            Width: dst_w,
+            Height: dst_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: dxgi_fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut out_tex_opt: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&out_desc, None, Some(&mut out_tex_opt)) }
+            .map_err(|e| format!("CreateTexture2D({fmt_tag:?}) failed: {e}"))?;
+        let out_tex = out_tex_opt.ok_or_else(|| format!("CreateTexture2D({fmt_tag:?}) returned null"))?;
+        let out_res = out_tex
+            .cast::<ID3D11Resource>()
+            .map_err(|e| format!("output_tex cast({fmt_tag:?}) failed: {e}"))?;
+        let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+        unsafe {
+            video_dev.CreateVideoProcessorOutputView(
+                &out_res,
+                vp_enum,
+                &out_view_desc,
+                Some(&mut out_view_opt),
+            )
         }
-        Err(last_err)
+        .map_err(|e| format!("CreateVideoProcessorOutputView({fmt_tag:?}) failed: {e}"))?;
+        let out_view = out_view_opt
+            .ok_or_else(|| format!("CreateVideoProcessorOutputView({fmt_tag:?}) returned null"))?;
+
+        out_desc.Usage = D3D11_USAGE_STAGING;
+        out_desc.BindFlags = 0;
+        out_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut rb_tex_opt: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&out_desc, None, Some(&mut rb_tex_opt)) }
+            .map_err(|e| format!("Create readback texture({fmt_tag:?}) failed: {e}"))?;
+        let rb_tex =
+            rb_tex_opt.ok_or_else(|| format!("Create readback texture({fmt_tag:?}) returned null"))?;
+        Ok((out_tex, out_view, rb_tex))
     }
 
     pub fn probe_hardware_vsr() -> HardwareVsrProbe {
-        let Ok(mut proc) = D3D11VsrProcessor::new(640, 360, 1280, 720, 24.0) else {
+        let Ok(adapters) = find_vsr_adapters() else {
             return HardwareVsrProbe {
                 mode: HardwareVsrMode::None,
                 adapter_name: String::new(),
@@ -780,18 +815,35 @@ mod win_impl {
             };
         };
         let src = vec![128u8; 640 * 360 * 3 / 2];
-        let mut dst = vec![0u8; proc.out_fmt.frame_bytes(1280, 720)];
-        if proc.process_frame(&src, &mut dst).is_err() {
-            return HardwareVsrProbe {
-                mode: HardwareVsrMode::None,
-                adapter_name: proc.adapter_name,
-                output_pix_fmt: "nv12",
-            };
+        for (adapter, vendor_id, adapter_name) in adapters {
+            for out_fmt in [VsrOutputFormat::Nv12, VsrOutputFormat::Bgra] {
+                let Ok(mut proc) = D3D11VsrProcessor::new_on_adapter_with_fmt(
+                    &adapter,
+                    vendor_id,
+                    adapter_name.clone(),
+                    640,
+                    360,
+                    1280,
+                    720,
+                    24.0,
+                    out_fmt,
+                ) else {
+                    continue;
+                };
+                let mut dst = vec![0u8; proc.out_fmt.frame_bytes(1280, 720)];
+                if proc.process_frame(&src, &mut dst).is_ok() {
+                    return HardwareVsrProbe {
+                        mode: proc.mode,
+                        adapter_name: proc.adapter_name,
+                        output_pix_fmt: proc.out_fmt.ffmpeg_pix_fmt(),
+                    };
+                }
+            }
         }
         HardwareVsrProbe {
-            mode: proc.mode,
-            adapter_name: proc.adapter_name,
-            output_pix_fmt: proc.out_fmt.ffmpeg_pix_fmt(),
+            mode: HardwareVsrMode::None,
+            adapter_name: String::new(),
+            output_pix_fmt: "nv12",
         }
     }
 }

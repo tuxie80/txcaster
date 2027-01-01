@@ -11,11 +11,12 @@ use socket2::{Domain, Protocol, Socket, Type};
 use url::{Host, Url};
 
 use crate::APP_VERSION;
-use crate::net_utils::{format_hms, get_all_local_ipv4s, parse_hms, xml_escape};
+use crate::net_utils::{format_hms, get_all_local_ipv4s, get_lan_scan_ipv4s, parse_hms, xml_escape};
 
 const DEFAULT_AV_TRANSPORT_SERVICE: &str = "urn:schemas-upnp-org:service:AVTransport:1";
 const DEFAULT_RENDERING_CONTROL_SERVICE: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
 const MAX_SSDP_LOCATIONS: usize = 64;
+const MAX_LOCATIONS_PER_IP: usize = 8;
 const MAX_SSDP_HOSTS: usize = 64;
 const MAX_DEVICE_XML_BYTES: u64 = 512 * 1024;
 const MAX_SOAP_BODY_BYTES: u64 = 256 * 1024;
@@ -101,6 +102,11 @@ impl TVDevice {
 /// Shared HTTP/1.1 client with redirects disabled so SSDP / UPnP requests cannot be redirected
 /// to loopback (`127.0.0.1`), cloud metadata (`169.254.169.254`), or external hosts, and we avoid
 /// spawning throwaway Tokio runtimes on every probe or `stop_fast` call.
+/// Stable version-independent DLNA controller identity so Samsung Tizen Device Connection Manager
+/// recognizes TxCaster consistently across restarts and updates instead of treating each build as a new device.
+const DLNA_USER_AGENT: &str = "TxCaster UPnP/1.1 DLNADOC/1.50";
+const DLNA_FRIENDLY_NAME: &str = "TxCaster";
+
 fn shared_http_client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -110,18 +116,31 @@ fn shared_http_client() -> &'static Client {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(4))
-            .user_agent(format!("TxCaster/{APP_VERSION}"))
+            .user_agent(DLNA_USER_AGENT)
             .build()
-            .unwrap_or_else(|_| Client::new())
+            .expect("valid static reqwest client config")
     })
 }
 
+/// Validates UPnP service type URN syntax: non-empty, <= 256 bytes, starts with `"urn:"`,
+/// and contains only ASCII `[A-Za-z0-9._:-]+` (prevents HTTP header / XML injection).
+pub fn is_valid_upnp_service_type(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.starts_with("urn:")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
 /// Validates that a UPnP/DLNA URL uses plain `http://` targeting a private RFC1918 LAN IPv4 address
-/// (blocking loopback, link-local metadata, unspecified, multicast, and public Internet targets).
+/// (blocking userinfo, loopback, link-local metadata, unspecified, multicast, and public Internet targets).
 /// When `expected_ip` is provided (from an SSDP UDP responder), the URL host must match it.
-fn validate_lan_http_url(url_str: &str, expected_ip: Option<Ipv4Addr>) -> Option<(Url, Ipv4Addr)> {
+pub(crate) fn validate_lan_http_url(url_str: &str, expected_ip: Option<Ipv4Addr>) -> Option<(Url, Ipv4Addr)> {
     let parsed = Url::parse(url_str.trim()).ok()?;
     if parsed.scheme() != "http" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
     let Host::Ipv4(ip) = parsed.host()? else {
@@ -260,9 +279,11 @@ pub fn parse_device_description_xml(xml: &str, location: &str, server_hint: &str
 
     let mut av_transport_url: Option<String> = None;
     let mut av_transport_service_type: Option<String> = None;
+    let mut av_is_standard = false;
     let mut av_device_node: Option<roxmltree::Node<'_, '_>> = None;
     let mut rendering_control_url: Option<String> = None;
     let mut rendering_control_service_type: Option<String> = None;
+    let mut rc_is_standard = false;
 
     for node in doc.descendants() {
         if !node.is_element() || node.tag_name().name() != "service" {
@@ -270,7 +291,7 @@ pub fn parse_device_description_xml(xml: &str, location: &str, server_hint: &str
         }
         let stype = direct_child_text(node, "serviceType");
         let ctrl = direct_child_text(node, "controlURL");
-        if ctrl.is_empty() {
+        if ctrl.is_empty() || !is_valid_upnp_service_type(&stype) {
             continue;
         }
         let Ok(joined) = base_url.join(&ctrl) else {
@@ -281,18 +302,22 @@ pub fn parse_device_description_xml(xml: &str, location: &str, server_hint: &str
             continue;
         }
         let full_ctrl = joined.to_string();
-        if stype.contains("AVTransport") && av_transport_url.is_none() {
-            av_transport_url = Some(full_ctrl);
-            if !stype.is_empty() {
+        if stype.contains("AVTransport") {
+            let is_std = stype.starts_with("urn:schemas-upnp-org:service:AVTransport:");
+            if av_transport_url.is_none() || (is_std && !av_is_standard) {
+                av_transport_url = Some(full_ctrl);
                 av_transport_service_type = Some(stype);
+                av_is_standard = is_std;
+                av_device_node = node
+                    .ancestors()
+                    .find(|a| a.is_element() && a.tag_name().name() == "device");
             }
-            av_device_node = node
-                .ancestors()
-                .find(|a| a.is_element() && a.tag_name().name() == "device");
-        } else if stype.contains("RenderingControl") && rendering_control_url.is_none() {
-            rendering_control_url = Some(full_ctrl);
-            if !stype.is_empty() {
+        } else if stype.contains("RenderingControl") {
+            let is_std = stype.starts_with("urn:schemas-upnp-org:service:RenderingControl:");
+            if rendering_control_url.is_none() || (is_std && !rc_is_standard) {
+                rendering_control_url = Some(full_ctrl);
                 rendering_control_service_type = Some(stype);
+                rc_is_standard = is_std;
             }
         }
     }
@@ -344,43 +369,15 @@ fn is_tcp_port_open(ip: Ipv4Addr, port: u16, timeout_ms: u64) -> bool {
 
 /// Fast TCP reachability probe against the TV's UPnP `AVTransport` endpoint so TxCaster detects
 /// a powered-off or unreachable TV in <= `timeout_ms` (instead of waiting 15+ seconds for SOAP retries).
+/// Strictly enforces private RFC1918 LAN HTTP URL validation and never performs blocking DNS lookups.
 pub fn check_tv_reachable(device: &TVDevice, timeout_ms: u64) -> bool {
-    use std::net::ToSocketAddrs as _;
-    let timeout = Duration::from_millis(timeout_ms.max(50));
-    if let Ok(u) = Url::parse(&device.av_transport_url)
-        && let Some(port) = u.port_or_known_default()
-    {
-        match u.host() {
-            Some(Host::Ipv4(ip)) => return is_tcp_port_open(ip, port, timeout_ms),
-            Some(Host::Ipv6(ip)) => {
-                return TcpStream::connect_timeout(&SocketAddr::new(IpAddr::V6(ip), port), timeout).is_ok();
-            }
-            Some(Host::Domain(domain)) if !domain.is_empty() => {
-                let deadline = Instant::now() + timeout;
-                if let Ok(addrs) = (domain, port).to_socket_addrs() {
-                    for addr in addrs.take(4) {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        if TcpStream::connect_timeout(&addr, rem).is_ok() {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }
-            _ => {}
-        }
-    }
-    let host = device.host.trim().trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        return is_tcp_port_open(ip, 80, timeout_ms);
-    }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return TcpStream::connect_timeout(&SocketAddr::new(ip, 80), timeout).is_ok();
-    }
-    false
+    let Some((u, ip)) = validate_lan_http_url(&device.av_transport_url, None) else {
+        return false;
+    };
+    let Some(port) = u.port_or_known_default() else {
+        return false;
+    };
+    is_tcp_port_open(ip, port, timeout_ms.max(50))
 }
 
 fn check_samsung_rest_api(ip: Ipv4Addr) -> Option<String> {
@@ -499,6 +496,7 @@ fn ssdp_search_on_interface(
     timeout_secs: f32,
 ) -> (HashMap<String, (String, Ipv4Addr)>, HashSet<Ipv4Addr>) {
     let mut locations: HashMap<String, (String, Ipv4Addr)> = HashMap::new();
+    let mut per_ip_counts: HashMap<Ipv4Addr, usize> = HashMap::new();
     let mut hosts: HashSet<Ipv4Addr> = HashSet::new();
 
     let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
@@ -579,8 +577,12 @@ fn ssdp_search_on_interface(
                         if existing_srv.is_empty() && !srv.is_empty() {
                             *existing_srv = srv;
                         }
-                    } else if locations.len() < MAX_SSDP_LOCATIONS {
+                    } else if locations.len() < MAX_SSDP_LOCATIONS
+                        && per_ip_counts.get(&responder_ip).copied().unwrap_or(0)
+                            < MAX_LOCATIONS_PER_IP
+                    {
                         locations.insert(loc.clone(), (srv, responder_ip));
+                        *per_ip_counts.entry(responder_ip).or_insert(0) += 1;
                     }
                 }
             }
@@ -625,19 +627,38 @@ where
         let q = Arc::clone(&queue);
         let out = Arc::clone(&results);
         let f = Arc::clone(&f);
-        handles.push(thread::spawn(move || {
-            loop {
-                let next = {
-                    let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.pop_front()
-                };
-                let Some(item) = next else { break };
-                if let Some(res) = f(item) {
-                    let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.push(res);
+        if let Ok(h) = thread::Builder::new()
+            .name("dlna-discovery-worker".to_string())
+            .spawn(move || {
+                loop {
+                    let next = {
+                        let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.pop_front()
+                    };
+                    let Some(item) = next else { break };
+                    if let Some(res) = f(item) {
+                        let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.push(res);
+                    }
                 }
+            })
+        {
+            handles.push(h);
+        }
+    }
+    if handles.is_empty() {
+        // Fallback inline execution if the OS refused every thread spawn
+        loop {
+            let next = {
+                let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pop_front()
+            };
+            let Some(item) = next else { break };
+            if let Some(res) = f(item) {
+                let mut guard = results.lock().unwrap_or_else(|e| e.into_inner());
+                guard.push(res);
             }
-        }));
+        }
     }
     for h in handles {
         let _ = h.join();
@@ -647,9 +668,10 @@ where
 }
 
 fn scan_lan_for_tvs(log_cb: Arc<dyn Fn(String) + Send + Sync>) -> Vec<TVDevice> {
-    // Prefer an actual private RFC1918 LAN interface so an active VPN tunnel does not hijack the scan.
-    let local_ip = match get_all_local_ipv4s().into_iter().find(|ip| ip.is_private()) {
-        Some(ip) => ip,
+    // Use `get_lan_scan_ipv4s()` which skips `/32` point-to-point VPN interfaces and prioritizes
+    // standard physical LAN subnets (`192.168.x.x`) over VPN/tunnel adapters.
+    let local_ip = match get_lan_scan_ipv4s().into_iter().next() {
+        Some((ip, _mask)) => ip,
         None => return Vec::new(),
     };
     let octets = local_ip.octets();
@@ -674,30 +696,15 @@ fn scan_lan_for_tvs(log_cb: Arc<dyn Fn(String) + Send + Sync>) -> Vec<TVDevice> 
     }
     let scan_ports = Arc::new(scan_ports);
 
-    let mut handles = Vec::new();
-    for chunk in all_ips.chunks(16) {
-        let ips = chunk.to_vec();
-        let ports = Arc::clone(&scan_ports);
-        handles.push(thread::spawn(move || {
-            let mut found = Vec::new();
-            for ip in ips {
-                for &port in ports.iter() {
-                    if is_tcp_port_open(ip, port, 180) {
-                        found.push(ip);
-                        break;
-                    }
-                }
+    let ports_for_scan = Arc::clone(&scan_ports);
+    let candidates = run_bounded_pool(all_ips, move |ip| {
+        for &port in ports_for_scan.iter() {
+            if is_tcp_port_open(ip, port, 180) {
+                return Some(ip);
             }
-            found
-        }));
-    }
-
-    let mut candidates = Vec::new();
-    for h in handles {
-        if let Ok(mut v) = h.join() {
-            candidates.append(&mut v);
         }
-    }
+        None
+    });
 
     if !candidates.is_empty() {
         let list: Vec<String> = candidates.iter().map(|ip| ip.to_string()).collect();
@@ -720,28 +727,43 @@ pub fn discover_dlna_tvs(
     log_cb(format!("SSDP scan on interface(s): {}", iface_strs.join(", ")));
 
     let mut handles = Vec::new();
+    let mut inline_results = Vec::new();
     for ip in &ifaces {
         let ip = *ip;
-        handles.push(thread::spawn(move || ssdp_search_on_interface(ip, timeout_secs)));
+        match thread::Builder::new()
+            .name("dlna-ssdp".to_string())
+            .spawn(move || ssdp_search_on_interface(ip, timeout_secs))
+        {
+            Ok(h) => handles.push(h),
+            Err(_) => inline_results.push(ssdp_search_on_interface(ip, timeout_secs)),
+        }
     }
 
     let mut locations: HashMap<String, (String, Ipv4Addr)> = HashMap::new();
+    let mut per_ip_counts: HashMap<Ipv4Addr, usize> = HashMap::new();
     let mut ssdp_hosts: HashSet<Ipv4Addr> = HashSet::new();
+    let mut all_batches = inline_results;
     for h in handles {
-        if let Ok((locs, hosts)) = h.join() {
-            for (k, (srv, ip)) in locs {
-                if let Some((existing_srv, _)) = locations.get_mut(&k) {
-                    if existing_srv.is_empty() && !srv.is_empty() {
-                        *existing_srv = srv;
-                    }
-                } else if locations.len() < MAX_SSDP_LOCATIONS {
-                    locations.insert(k, (srv, ip));
+        if let Ok(batch) = h.join() {
+            all_batches.push(batch);
+        }
+    }
+    for (locs, hosts) in all_batches {
+        for (k, (srv, ip)) in locs {
+            if let Some((existing_srv, _)) = locations.get_mut(&k) {
+                if existing_srv.is_empty() && !srv.is_empty() {
+                    *existing_srv = srv;
                 }
+            } else if locations.len() < MAX_SSDP_LOCATIONS
+                && per_ip_counts.get(&ip).copied().unwrap_or(0) < MAX_LOCATIONS_PER_IP
+            {
+                locations.insert(k, (srv, ip));
+                *per_ip_counts.entry(ip).or_insert(0) += 1;
             }
-            for ip in hosts {
-                if ssdp_hosts.len() < MAX_SSDP_HOSTS {
-                    ssdp_hosts.insert(ip);
-                }
+        }
+        for ip in hosts {
+            if ssdp_hosts.len() < MAX_SSDP_HOSTS {
+                ssdp_hosts.insert(ip);
             }
         }
     }
@@ -877,7 +899,7 @@ pub fn build_didl_lite(
 /// Builds a DLNA `object.item.imageItem.photo` DIDL-Lite payload for displaying the TxCaster
 /// Cinema Amber "Thank you for watching" card on the TV when a cast finishes naturally.
 pub fn build_image_didl_lite(title: &str, image_url: &str, file_size: usize) -> String {
-    let protocol_info = "http-get:*:image/jpeg:DLNA.ORG_PN=JPEG_LRG;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00D00000000000000000000000000000";
+    let protocol_info = "http-get:*:image/jpeg:DLNA.ORG_PN=JPEG_LRG;DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00D00000000000000000000000000000";
     format!(
         "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
          xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
@@ -923,13 +945,15 @@ impl DLNAController {
     fn soap_call(&self, action: &str, body_inner: &str) -> Result<String, String> {
         // SetAVTransportURI on Samsung Tizen / LG webOS can take 5-12s while tearing down a
         // previous paused decoder and probing non-faststart MP4 moov atoms over LAN.
+        // Allow up to 3 retries for transient 701/705 state-transition faults (450/750/1100 ms)
+        // while keeping connection errors capped at a single retry.
         self.soap_call_service(
             Duration::from_secs(15),
             &self.device.av_transport_url,
             self.av_service_type(),
             action,
             body_inner,
-            1,
+            3,
         )
     }
 
@@ -970,6 +994,9 @@ impl DLNAController {
         if validate_lan_http_url(endpoint_url, None).is_none() {
             return Err(format!("Blocked non-LAN UPnP endpoint URL: {endpoint_url}"));
         }
+        if !is_valid_upnp_service_type(service_type) {
+            return Err(format!("Blocked invalid UPnP service type: {service_type}"));
+        }
         let escaped_svc = xml_escape(service_type);
         let envelope = format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
@@ -993,6 +1020,7 @@ impl DLNAController {
                 .timeout(timeout)
                 .header("Content-Type", "text/xml; charset=\"utf-8\"")
                 .header("SOAPACTION", format!("\"{service_type}#{action}\""))
+                .header("FRIENDLYNAME.DLNA.ORG", DLNA_FRIENDLY_NAME)
                 .header("Connection", "close")
                 .body(envelope.clone())
                 .send()
@@ -1001,10 +1029,13 @@ impl DLNAController {
                     let status = resp.status();
                     let text = read_bounded_body(resp, MAX_SOAP_BODY_BYTES)?;
                     if !status.is_success() {
-                        let preview: String = text.chars().take(250).collect();
-                        last_err = format!("UPnP SOAP {action} HTTP {status}: {preview}");
+                        last_err = format_soap_http_error(action, status, &text);
                         if attempt < retries && is_transient_transition_fault(action, &text) {
-                            retry_delay_ms = 450;
+                            retry_delay_ms = match attempt {
+                                0 => 450,
+                                1 => 750,
+                                _ => 1100,
+                            };
                             continue;
                         }
                         return Err(last_err);
@@ -1017,9 +1048,9 @@ impl DLNAController {
                         "UPnP SOAP {action} connection error ({endpoint_url}): {}",
                         format_reqwest_error(&e)
                     );
-                    // Only retry when the connection never established; do not replay mutating
+                    // Only retry once when the connection never established; do not replay mutating
                     // SOAP commands after a 15s post-connect read timeout.
-                    if !e.is_connect() {
+                    if !e.is_connect() || attempt >= 1 {
                         return Err(last_err);
                     }
                 }
@@ -1154,15 +1185,93 @@ impl DLNAController {
     }
 }
 
+/// Extracts UPnP `<errorCode>` and `<errorDescription>` from a SOAP Fault XML body so error
+/// logs always show the real UPnP fault code instead of truncating inside `<s:Envelope>`.
+fn format_soap_http_error(action: &str, status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(doc) = roxmltree::Document::parse(body) {
+        let mut code = None;
+        let mut desc = None;
+        let mut fault = None;
+        for node in doc.descendants() {
+            if !node.is_element() {
+                continue;
+            }
+            match node.tag_name().name() {
+                "errorCode" => {
+                    if let Some(t) = node.text().map(str::trim).filter(|s| !s.is_empty()) {
+                        code = Some(t.to_string());
+                    }
+                }
+                "errorDescription" => {
+                    if let Some(t) = node.text().map(str::trim).filter(|s| !s.is_empty()) {
+                        desc = Some(t.to_string());
+                    }
+                }
+                "faultstring" => {
+                    if let Some(t) = node.text().map(str::trim).filter(|s| !s.is_empty()) {
+                        fault = Some(t.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(c) = code {
+            return match desc {
+                Some(d) => format!("UPnP SOAP {action} HTTP {status} — UPnP {c}: {d}"),
+                None => format!("UPnP SOAP {action} HTTP {status} — UPnP {c}"),
+            };
+        }
+        if let Some(f) = fault {
+            return format!("UPnP SOAP {action} HTTP {status} — {f}");
+        }
+    }
+    let preview: String = body.chars().take(600).collect();
+    format!("UPnP SOAP {action} HTTP {status}: {preview}")
+}
+
 /// Detects transient UPnP AVTransport state-transition faults (701 Transition not available,
 /// 705 Transport is locked) that Smart TVs occasionally emit right after `Stop` during rapid seeks.
 fn is_transient_transition_fault(action: &str, body: &str) -> bool {
     if !matches!(action, "SetAVTransportURI" | "Play") {
         return false;
     }
+    if let Ok(doc) = roxmltree::Document::parse(body) {
+        let mut saw_error_code = false;
+        let mut transient_desc = false;
+        for node in doc.descendants() {
+            if !node.is_element() {
+                continue;
+            }
+            match node.tag_name().name() {
+                "errorCode" => {
+                    if let Some(code) = node.text().map(str::trim).filter(|s| !s.is_empty()) {
+                        saw_error_code = true;
+                        if matches!(code, "701" | "705") {
+                            return true;
+                        }
+                    }
+                }
+                "errorDescription" => {
+                    if let Some(desc) = node.text() {
+                        let low = desc.to_ascii_lowercase();
+                        if low.contains("transition not available")
+                            || low.contains("transport is locked")
+                        {
+                            transient_desc = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if saw_error_code {
+            return false;
+        }
+        return transient_desc;
+    }
     let lower = body.to_ascii_lowercase();
-    lower.contains(">701<")
-        || lower.contains(">705<")
+    lower.contains("<errorcode>701</errorcode>")
+        || lower.contains("<errorcode>705</errorcode>")
         || lower.contains("transition not available")
         || lower.contains("transport is locked")
 }
@@ -1208,6 +1317,10 @@ mod tests {
         assert!(is_transient_transition_fault("Play", fault_705));
         assert!(!is_transient_transition_fault("Stop", fault_701));
         assert!(!is_transient_transition_fault("SetAVTransportURI", fault_714));
+
+        let samsung_fault = r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>701</errorCode><errorDescription>Transition not available</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#;
+        let msg = format_soap_http_error("Play", reqwest::StatusCode::INTERNAL_SERVER_ERROR, samsung_fault);
+        assert_eq!(msg, "UPnP SOAP Play HTTP 500 Internal Server Error — UPnP 701: Transition not available");
     }
 
     #[test]
@@ -1287,6 +1400,7 @@ mod tests {
         assert!(xml.contains("object.item.imageItem.photo"));
         assert!(xml.contains("image/jpeg"));
         assert!(xml.contains("1920x1080"));
+        assert!(xml.contains("DLNA.ORG_OP=00"));
 
         let closed_dev = TVDevice {
             friendly_name: "Offline TV".to_string(),
@@ -1305,12 +1419,79 @@ mod tests {
     }
 
     #[test]
+    fn test_check_tv_reachable_rejects_ssrf_and_dns() {
+        let make_dev = |url: &str, host: &str| TVDevice {
+            friendly_name: "Test".to_string(),
+            manufacturer: String::new(),
+            model_name: String::new(),
+            host: host.to_string(),
+            location: url.to_string(),
+            av_transport_url: url.to_string(),
+            rendering_control_url: None,
+            av_transport_service_type: default_av_transport_service(),
+            rendering_control_service_type: default_rendering_control_service(),
+            udn: String::new(),
+            is_samsung: false,
+        };
+        // Even if a local listener is bound on 127.0.0.1, check_tv_reachable must reject loopback!
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let loopback_dev = make_dev(&format!("http://127.0.0.1:{port}/upnp"), "127.0.0.1");
+        assert!(!check_tv_reachable(&loopback_dev, 300));
+
+        // Link-local metadata, public IPs, DNS hostnames, and userinfo URLs must all be rejected
+        assert!(!check_tv_reachable(&make_dev("http://169.254.169.254/latest", "169.254.169.254"), 300));
+        assert!(!check_tv_reachable(&make_dev("http://8.8.8.8:80/upnp", "8.8.8.8"), 300));
+        assert!(!check_tv_reachable(&make_dev("http://localhost:80/upnp", "localhost"), 300));
+        assert!(!check_tv_reachable(&make_dev("http://evil.invalid:80/upnp", "evil.invalid"), 300));
+        assert!(!check_tv_reachable(&make_dev("http://user:pass@192.168.1.10:9197/upnp", "192.168.1.10"), 300));
+    }
+
+    #[test]
+    fn test_is_valid_upnp_service_type_and_standard_service_preference() {
+        assert!(is_valid_upnp_service_type("urn:schemas-upnp-org:service:AVTransport:1"));
+        assert!(is_valid_upnp_service_type("urn:schemas-upnp-org:service:RenderingControl:2"));
+        assert!(!is_valid_upnp_service_type(""));
+        assert!(!is_valid_upnp_service_type("http://example.com/service"));
+        assert!(!is_valid_upnp_service_type("urn:foo\r\nX-Injected: 1"));
+        assert!(!is_valid_upnp_service_type("urn:foo\"bar"));
+        assert!(!is_valid_upnp_service_type("urn:foo bar"));
+        assert!(!is_valid_upnp_service_type(&format!("urn:{}", "a".repeat(260))));
+
+        // Standard UPnP AVTransport URN must be preferred over an earlier vendor-prefixed service
+        let multi_svc_xml = r#"<?xml version="1.0"?>
+        <root xmlns="urn:schemas-upnp-org:device-1-0">
+          <device>
+            <friendlyName>Multi Service TV</friendlyName>
+            <serviceList>
+              <service>
+                <serviceType>urn:vendor-com:service:CustomAVTransport:1</serviceType>
+                <controlURL>/vendor/avt</controlURL>
+              </service>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                <controlURL>/upnp/control/AVTransport1</controlURL>
+              </service>
+            </serviceList>
+          </device>
+        </root>"#;
+        let dev = parse_device_description_xml(multi_svc_xml, "http://192.168.0.50:9197/dmr", "").unwrap();
+        assert_eq!(dev.av_transport_service_type, "urn:schemas-upnp-org:service:AVTransport:1");
+        assert_eq!(dev.av_transport_url, "http://192.168.0.50:9197/upnp/control/AVTransport1");
+
+        // False positive non-errorCode tag containing 701 must not trigger transient retry
+        assert!(!is_transient_transition_fault("Play", "<root><other>701</other></root>"));
+    }
+
+    #[test]
     fn test_ssrf_and_ssdp_validation() {
-        // Loopback, link-local metadata, public IPs, and https must be rejected
+        // Loopback, link-local metadata, public IPs, userinfo, and https must be rejected
         assert!(validate_lan_http_url("http://127.0.0.1:8080/dmr", None).is_none());
         assert!(validate_lan_http_url("http://169.254.169.254/latest/meta-data", None).is_none());
         assert!(validate_lan_http_url("http://8.8.8.8/dmr", None).is_none());
         assert!(validate_lan_http_url("https://192.168.1.50/dmr", None).is_none());
+        assert!(validate_lan_http_url("http://user:pass@192.168.1.50:9197/dmr", None).is_none());
+        assert!(validate_lan_http_url("http://user@192.168.1.50:9197/dmr", None).is_none());
         assert!(validate_lan_http_url("http://192.168.1.50:9197/dmr", Some(Ipv4Addr::new(192, 168, 1, 51))).is_none());
         assert!(validate_lan_http_url("http://192.168.1.50:9197/dmr", Some(Ipv4Addr::new(192, 168, 1, 50))).is_some());
 

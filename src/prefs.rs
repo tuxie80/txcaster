@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -18,6 +18,8 @@ pub const PORTABLE_PREFS_FILE: &str = "txcaster-preferences.json";
 const MAX_RECENT_FILES: usize = 12;
 const MAX_RESUME_POSITIONS: usize = 50;
 const MAX_SAVED_TVS: usize = 64;
+const MAX_PREFS_BYTES: u64 = 2 * 1024 * 1024;
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +34,9 @@ pub struct Preferences {
     #[allow(dead_code)]
     pub auto_next_episode: bool,
     pub show_log: bool,
+    pub drawer_tv: bool,
+    pub drawer_media: bool,
+    pub drawer_engine: bool,
     pub last_manual_ip: String,
     pub stream_cache_mb: u32,
     pub show_remaining_time: bool,
@@ -61,6 +66,9 @@ impl Default for Preferences {
             force_ffmpeg: false,
             auto_next_episode: false,
             show_log: true,
+            drawer_tv: true,
+            drawer_media: true,
+            drawer_engine: true,
             last_manual_ip: String::new(),
             stream_cache_mb: 64,
             show_remaining_time: true,
@@ -120,7 +128,22 @@ impl Preferences {
         } else {
             0.0
         };
+        self.saved_tvs.retain(|tv| {
+            let av_ok = crate::dlna::validate_lan_http_url(&tv.av_transport_url, None).is_some()
+                && crate::dlna::is_valid_upnp_service_type(&tv.av_transport_service_type);
+            let rc_url_ok = match tv.rendering_control_url.as_deref() {
+                None | Some("") => true,
+                Some(url) => crate::dlna::validate_lan_http_url(url, None).is_some(),
+            };
+            let rc_svc_ok = crate::dlna::is_valid_upnp_service_type(&tv.rendering_control_service_type);
+            av_ok && rc_url_ok && rc_svc_ok
+        });
         self.saved_tvs.truncate(MAX_SAVED_TVS);
+        if let Some(ref url) = self.last_selected_tv_url
+            && crate::dlna::validate_lan_http_url(url, None).is_none()
+        {
+            self.last_selected_tv_url = None;
+        }
         self.recent_files.retain(|s| !s.is_empty());
         self.recent_files.truncate(MAX_RECENT_FILES);
         self.resume_positions
@@ -234,7 +257,9 @@ fn is_dir_writable(dir: &Path) -> bool {
         std::process::id(),
         &Uuid::new_v4().simple().to_string()[..8]
     ));
-    if fs::write(&probe, b"").is_ok() {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    if opts.open(&probe).is_ok() {
         let _ = fs::remove_file(&probe);
         true
     } else {
@@ -276,13 +301,22 @@ fn portable_prefs_candidate() -> Option<PathBuf> {
 }
 
 fn parse_prefs_or_backup(path: &Path) -> Option<Preferences> {
-    let raw = fs::read_to_string(path).ok()?;
-    match serde_json::from_str::<Preferences>(&raw) {
-        Ok(mut prefs) => {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_PREFS_BYTES + 1).read_to_end(&mut buf).ok()?;
+    let parsed = if (buf.len() as u64) <= MAX_PREFS_BYTES {
+        std::str::from_utf8(&buf)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Preferences>(raw).ok())
+    } else {
+        None
+    };
+    match parsed {
+        Some(mut prefs) => {
             prefs.sanitize();
             Some(prefs)
         }
-        Err(_) => {
+        None => {
             // Preserve unreadable/corrupt preferences file before defaults overwrite it
             let bak = path.with_extension("json.bak");
             if !bak.exists() {
@@ -316,44 +350,77 @@ impl Preferences {
         Self::default()
     }
 
-    /// Atomically persists preferences (`write temp` -> `sync_all` -> `rename`) so crashes or
-    /// power loss can never truncate/wipe `preferences.json`.
-    pub fn save(&self) {
-        let path = cached_prefs_path();
+    fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        let _lock = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(parent) = path.parent() else {
-            return;
+            return Err("Preferences path has no parent directory".to_string());
         };
-        if fs::create_dir_all(parent).is_err() {
-            return;
-        }
-        let Ok(json) = serde_json::to_string_pretty(self) else {
-            return;
-        };
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create preferences directory: {e}"))?;
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize preferences: {e}"))?;
         let tmp = parent.join(format!(
             ".prefs_{}_{}.tmp",
             std::process::id(),
             &Uuid::new_v4().simple().to_string()[..8]
         ));
-        let write_ok = (|| -> std::io::Result<()> {
-            let mut f = File::create(&tmp)?;
+        let write_res = (|| -> std::io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
             }
+            let mut f = opts.open(&tmp)?;
             f.write_all(json.as_bytes())?;
             f.sync_all()?;
             Ok(())
         })();
-        if write_ok.is_err() {
+        if let Err(e) = write_res {
             let _ = fs::remove_file(&tmp);
-            return;
+            return Err(format!("Failed to write temporary preferences file: {e}"));
         }
-        if fs::rename(&tmp, path).is_err() {
-            // Fallback for Windows targets where rename over an existing file can occasionally fail
-            let _ = fs::write(path, json.as_bytes());
+
+        const RENAME_ATTEMPTS: usize = if cfg!(windows) { 3 } else { 1 };
+        let mut renamed = false;
+        let mut last_rename_err = None;
+        for attempt in 0..RENAME_ATTEMPTS {
+            match fs::rename(&tmp, path) {
+                Ok(()) => {
+                    renamed = true;
+                    break;
+                }
+                Err(e) => {
+                    last_rename_err = Some(e);
+                    if attempt + 1 < RENAME_ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+        if !renamed {
+            // Fallback for Windows targets where rename over an existing file can still fail under AV locks
+            let fallback_res = fs::write(path, json.as_bytes());
             let _ = fs::remove_file(&tmp);
+            if let Err(e) = fallback_res {
+                return Err(format!(
+                    "Failed to persist preferences (rename: {last_rename_err:?}, fallback write: {e})"
+                ));
+            }
         }
+        Ok(())
+    }
+
+    /// Atomically persists preferences (`write temp` -> `sync_all` -> `rename`), returning any I/O error.
+    pub fn save_checked(&self) -> Result<(), String> {
+        self.save_to_path(cached_prefs_path())
+    }
+
+    /// Atomically persists preferences (`write temp` -> `sync_all` -> `rename`) so crashes or
+    /// power loss can never truncate/wipe `preferences.json`.
+    pub fn save(&self) {
+        let _ = self.save_checked();
     }
 }
 
@@ -395,5 +462,88 @@ mod tests {
         prefs.record_recent_file(&p);
         assert_eq!(prefs.recent_files.len(), 2);
         assert_eq!(prefs.recent_files[0], r"D:\Videos\sample.mkv");
+    }
+
+    #[test]
+    fn test_sanitize_filters_malicious_saved_tvs_and_bad_floats() {
+        let mut prefs = Preferences {
+            local_volume: f64::NAN,
+            stream_cache_mb: 9999,
+            last_selected_tv_url: Some("http://127.0.0.1:9197/upnp/control/AVTransport1".to_string()),
+            ..Default::default()
+        };
+        prefs.local_color.sharpen = f32::INFINITY;
+        prefs.local_color.desaturate = f32::NEG_INFINITY;
+        prefs.local_upscale.adaptive_sharpen = f32::NAN;
+        prefs.local_upscale.sharpen = f32::INFINITY;
+
+        let valid_tv = TVDevice {
+            friendly_name: "Living Room TV".to_string(),
+            manufacturer: "Samsung".to_string(),
+            model_name: "Q80T".to_string(),
+            host: "192.168.1.50".to_string(),
+            location: "http://192.168.1.50:9197/dmr".to_string(),
+            av_transport_url: "http://192.168.1.50:9197/upnp/control/AVTransport1".to_string(),
+            rendering_control_url: Some("http://192.168.1.50:9197/upnp/control/RenderingControl1".to_string()),
+            av_transport_service_type: "urn:schemas-upnp-org:service:AVTransport:1".to_string(),
+            rendering_control_service_type: "urn:schemas-upnp-org:service:RenderingControl:1".to_string(),
+            udn: "uuid:valid".to_string(),
+            is_samsung: true,
+        };
+        let mut ssrf_tv = valid_tv.clone();
+        ssrf_tv.av_transport_url = "http://169.254.169.254/latest/meta-data".to_string();
+
+        let mut bad_service_tv = valid_tv.clone();
+        bad_service_tv.av_transport_service_type = "urn:bad\"\r\nInjected: 1".to_string();
+
+        let mut bad_rc_url_tv = valid_tv.clone();
+        bad_rc_url_tv.rendering_control_url = Some("http://127.0.0.1:8080/admin".to_string());
+
+        let mut userinfo_tv = valid_tv.clone();
+        userinfo_tv.av_transport_url = "http://admin:secret@192.168.1.50:9197/upnp".to_string();
+
+        prefs.saved_tvs = vec![valid_tv.clone(), ssrf_tv, bad_service_tv, bad_rc_url_tv, userinfo_tv];
+        prefs.sanitize();
+
+        assert_eq!(prefs.saved_tvs.len(), 1);
+        assert_eq!(prefs.saved_tvs[0].av_transport_url, valid_tv.av_transport_url);
+        assert_eq!(prefs.last_selected_tv_url, None);
+        assert_eq!(prefs.local_volume, 100.0);
+        assert_eq!(prefs.local_color.sharpen, 0.0);
+        assert_eq!(prefs.local_color.desaturate, 0.75);
+        assert_eq!(prefs.local_upscale.adaptive_sharpen, 0.65);
+        assert_eq!(prefs.local_upscale.sharpen, 0.0);
+        assert_eq!(prefs.stream_cache_mb, 256);
+    }
+
+    #[test]
+    fn test_save_checked_and_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "txcaster_prefs_rt_{}_{}",
+            std::process::id(),
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let prefs_path = dir.join("preferences.json");
+
+        let prefs = Preferences {
+            stream_cache_mb: 128,
+            local_volume: 85.0,
+            last_manual_ip: "192.168.0.50".to_string(),
+            ..Default::default()
+        };
+        prefs.save_to_path(&prefs_path).expect("save_to_path should succeed");
+
+        let loaded = parse_prefs_or_backup(&prefs_path).expect("saved prefs should parse");
+        assert_eq!(loaded.stream_cache_mb, 128);
+        assert_eq!(loaded.local_volume, 85.0);
+        assert_eq!(loaded.last_manual_ip, "192.168.0.50");
+
+        // Oversized (>2 MiB) preferences file must be rejected safely without OOM
+        let huge_path = dir.join("huge.json");
+        fs::write(&huge_path, vec![b' '; (MAX_PREFS_BYTES as usize) + 64]).unwrap();
+        assert!(parse_prefs_or_backup(&huge_path).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

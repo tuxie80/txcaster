@@ -11,11 +11,14 @@ use eframe::egui;
 use eframe::glow::{self, HasContext as _};
 use libloading::Library;
 use reqwest::blocking::Client;
+use url::Url;
+use uuid::Uuid;
 
 use crate::APP_VERSION;
 use crate::ffmpeg::{
-    DIALOGUE_DOWNMIX_AF, SubtitleBgStyle, SubtitleStyle, clean_abs_path, detect_os_and_arch,
-    get_ffmpeg_install_dir, get_ffmpeg_user_fallback_dir,
+    DIALOGUE_DOWNMIX_AF, Sha256, SubtitleBgStyle, SubtitleStyle, clean_abs_path,
+    create_private_temp_dir, detect_os_and_arch, get_ffmpeg_install_dir,
+    get_ffmpeg_user_fallback_dir, parse_sha256_hex,
 };
 use crate::upscale::{GpuCapabilities, GpuTier, LocalUpscaleSettings, UpscalePreset, stage_mpv_shaders};
 use serde::{Deserialize, Serialize};
@@ -197,40 +200,36 @@ impl MpvApi {
 // Cross-platform OpenGL GetProcAddress bridge for libmpv
 // =============================================================================
 
+/// Loads a Windows system DLL strictly from `%SystemRoot%\System32` (`LOAD_LIBRARY_SEARCH_SYSTEM32`),
+/// preventing portable-directory or CWD DLL search-order hijacking (e.g. spoofed `opengl32.dll`).
+#[cfg(windows)]
+fn load_system32_dll(name: &str) -> Result<Library, libloading::Error> {
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    unsafe {
+        libloading::os::windows::Library::load_with_flags(name, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            .map(Library::from)
+    }
+}
+
 #[cfg(windows)]
 struct GlProcLoader {
-    _opengl32: Library,
-    _kernel32: Library,
+    opengl32: Library,
     wgl_get_proc: unsafe extern "system" fn(*const c_char) -> *mut c_void,
-    get_proc_addr: unsafe extern "system" fn(*mut c_void, *const c_char) -> *mut c_void,
-    opengl32_handle: *mut c_void,
 }
 
 #[cfg(windows)]
 impl GlProcLoader {
     fn new() -> Option<Self> {
         unsafe {
-            let opengl32 = Library::new("opengl32.dll").ok()?;
-            let kernel32 = Library::new("kernel32.dll").ok()?;
+            let opengl32 = load_system32_dll("opengl32.dll").ok()?;
             let wgl_get_proc = *opengl32
-                .get::<unsafe extern "system" fn(*const c_char) -> *mut c_void>(b"wglGetProcAddress\0")
+                .get::<unsafe extern "system" fn(*const c_char) -> *mut c_void>(
+                    b"wglGetProcAddress\0",
+                )
                 .ok()?;
-            let get_proc_addr = *kernel32
-                .get::<unsafe extern "system" fn(*mut c_void, *const c_char) -> *mut c_void>(b"GetProcAddress\0")
-                .ok()?;
-            let get_mod = *kernel32
-                .get::<unsafe extern "system" fn(*const c_char) -> *mut c_void>(b"GetModuleHandleA\0")
-                .ok()?;
-            let opengl32_handle = get_mod(c"opengl32.dll".as_ptr());
-            if opengl32_handle.is_null() {
-                return None;
-            }
             Some(Self {
-                _opengl32: opengl32,
-                _kernel32: kernel32,
+                opengl32,
                 wgl_get_proc,
-                get_proc_addr,
-                opengl32_handle,
             })
         }
     }
@@ -242,7 +241,11 @@ impl GlProcLoader {
             if addr != 0 && addr != 1 && addr != 2 && addr != 3 && addr != usize::MAX {
                 return p;
             }
-            (self.get_proc_addr)(self.opengl32_handle, name)
+            let bytes = CStr::from_ptr(name).to_bytes_with_nul();
+            self.opengl32
+                .get::<unsafe extern "system" fn()>(bytes)
+                .map(|sym| (*sym) as *mut c_void)
+                .unwrap_or(std::ptr::null_mut())
         }
     }
 }
@@ -635,6 +638,9 @@ pub struct LocalPlaybackSnapshot {
 
 struct GlRenderState {
     render_ctx: *mut c_void,
+    // Keep OpenGL/EGL/GLX `Library` handles alive until AFTER `mpv_render_context_free()`
+    // completes so Linux never `dlclose`s libraries whose GL function pointers libmpv cached.
+    _gl_loader: Option<GlProcLoader>,
     fbo: Option<glow::NativeFramebuffer>,
     tex: Option<glow::NativeTexture>,
     fbo_w: i32,
@@ -654,8 +660,8 @@ fn load_os_display_icc_profile() -> Option<Vec<u8>> {
     type FnGetIcmProfileW = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u16) -> c_int;
 
     unsafe {
-        let user32 = Library::new("user32.dll").ok()?;
-        let gdi32 = Library::new("gdi32.dll").ok()?;
+        let user32 = load_system32_dll("user32.dll").ok()?;
+        let gdi32 = load_system32_dll("gdi32.dll").ok()?;
         let get_dc = *user32.get::<FnGetDc>(b"GetDC\0").ok()?;
         let release_dc = *user32.get::<FnReleaseDc>(b"ReleaseDC\0").ok()?;
         let get_icm = *gdi32.get::<FnGetIcmProfileW>(b"GetICMProfileW\0").ok()?;
@@ -690,7 +696,12 @@ pub struct MpvShared {
     // FFI calls hold a read lock while `shutdown_gl()` acquires a write lock before calling
     // `mpv_terminate_destroy`, eliminating concurrent use-after-free races.
     handle: RwLock<Option<usize>>,
-    wake: Box<WakeCtx>,
+    // Serializes `mpv_wait_event` calls because libmpv returns a pointer to a static per-handle
+    // event buffer that is overwritten on the next `mpv_wait_event` call.
+    event_lock: Mutex<()>,
+    // Shared ownership via `Arc` (not `Box`) avoids Stacked Borrows uniqueness UB with the raw
+    // pointer registered on libmpv's update callback thread.
+    wake: Arc<WakeCtx>,
     gl_state: Mutex<GlRenderState>,
     last_error: Mutex<Option<String>>,
     render_ready: AtomicBool,
@@ -884,6 +895,7 @@ impl MpvShared {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
+        let _ev_guard = self.event_lock.lock().unwrap_or_else(|e| e.into_inner());
         let guard = self.handle.read().unwrap_or_else(|e| e.into_inner());
         let Some(h) = *guard else { return };
         for _ in 0..512 {
@@ -945,13 +957,13 @@ impl MpvShared {
                 st.init_failed = true;
                 return;
             };
-            let Some(mut loader) = GlProcLoader::new() else {
+            let Some(loader) = GlProcLoader::new() else {
                 st.init_failed = true;
                 return;
             };
             let mut init_params = MpvOpenglInitParams {
                 get_proc_address: gl_get_proc_address_trampoline,
-                get_proc_address_ctx: (&mut loader as *mut GlProcLoader).cast(),
+                get_proc_address_ctx: (&loader as *const GlProcLoader) as *mut c_void,
             };
             let api_type = c"opengl";
             let params = [
@@ -970,8 +982,9 @@ impl MpvShared {
             ];
             let mut rctx: *mut c_void = std::ptr::null_mut();
             let rc = unsafe {
-                // libmpv guarantees `get_proc_address` is only called synchronously inside
-                // `mpv_render_context_create`, so borrowing `loader` on the stack is sound.
+                // libmpv calls `get_proc_address` synchronously inside `mpv_render_context_create`,
+                // and we store `loader` in `st._gl_loader` so the loaded GL/EGL/GLX libraries stay
+                // mapped in memory until after `mpv_render_context_free()` completes.
                 (self.api.render_context_create)(&mut rctx, h as *mut c_void, params.as_ptr())
             };
             drop(handle_guard);
@@ -982,7 +995,7 @@ impl MpvShared {
                 return;
             }
             unsafe {
-                let wake_ptr = (&*self.wake as *const WakeCtx) as *mut c_void;
+                let wake_ptr = Arc::as_ptr(&self.wake) as *mut c_void;
                 (self.api.render_context_set_update_callback)(
                     rctx,
                     Some(mpv_update_trampoline),
@@ -990,6 +1003,7 @@ impl MpvShared {
                 );
             }
             st.render_ctx = rctx;
+            st._gl_loader = Some(loader);
             self.render_ready.store(true, Ordering::Release);
             self.wake.needs_frame.store(true, Ordering::Release);
             self.wake.egui_ctx.request_repaint();
@@ -1022,15 +1036,19 @@ impl MpvShared {
 
         unsafe {
             // Save GL state that libmpv or our FBO setup modifies
-            let prev_fbo = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+            let prev_draw_fbo_id = gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+            let prev_read_fbo_id = gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING);
             let mut prev_vp = [0i32; 4];
             gl.get_parameter_i32_slice(glow::VIEWPORT, &mut prev_vp);
             let mut prev_scissor = [0i32; 4];
             gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut prev_scissor);
             let prev_scissor_enabled = gl.is_enabled(glow::SCISSOR_TEST);
             let prev_srgb_enabled = gl.is_enabled(glow::FRAMEBUFFER_SRGB);
+            let prev_active_tex = gl.get_parameter_i32(glow::ACTIVE_TEXTURE);
             let prev_tex_2d = gl.get_parameter_i32(glow::TEXTURE_BINDING_2D);
             let prev_unpack_align = gl.get_parameter_i32(glow::UNPACK_ALIGNMENT);
+            let prev_unpack_row_len = gl.get_parameter_i32(glow::UNPACK_ROW_LENGTH);
+            let prev_pixel_unpack_buf = gl.get_parameter_i32(glow::PIXEL_UNPACK_BUFFER_BINDING);
 
             // Resize offscreen FBO texture if viewport changed
             let size_changed = st.fbo.is_none() || st.fbo_w != vp.width_px || st.fbo_h != vp.height_px;
@@ -1133,7 +1151,7 @@ impl MpvShared {
                 // Blit our FBO onto the active egui framebuffer with exact scissor clip
                 gl.color_mask(true, true, true, true);
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
-                let draw_fbo = u32::try_from(prev_fbo)
+                let draw_fbo = u32::try_from(prev_draw_fbo_id)
                     .ok()
                     .and_then(std::num::NonZeroU32::new)
                     .map(glow::NativeFramebuffer);
@@ -1157,17 +1175,38 @@ impl MpvShared {
                     glow::COLOR_BUFFER_BIT,
                     glow::LINEAR,
                 );
-                gl.bind_framebuffer(glow::FRAMEBUFFER, draw_fbo);
             }
 
             // Restore exact GL state for subsequent egui HUD layers
+            let prev_draw_fbo = u32::try_from(prev_draw_fbo_id)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .map(glow::NativeFramebuffer);
+            let prev_read_fbo = u32::try_from(prev_read_fbo_id)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .map(glow::NativeFramebuffer);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, prev_draw_fbo);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, prev_read_fbo);
+
+            if let Ok(unit) = u32::try_from(prev_active_tex) {
+                gl.active_texture(unit);
+            }
             let prev_tex = u32::try_from(prev_tex_2d)
                 .ok()
                 .and_then(std::num::NonZeroU32::new)
                 .map(glow::NativeTexture);
             gl.bind_texture(glow::TEXTURE_2D, prev_tex);
+            let prev_pbo = u32::try_from(prev_pixel_unpack_buf)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .map(glow::NativeBuffer);
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, prev_pbo);
             if prev_unpack_align > 0 {
                 gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, prev_unpack_align);
+            }
+            if prev_unpack_row_len >= 0 {
+                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, prev_unpack_row_len);
             }
             if prev_srgb_enabled {
                 gl.enable(glow::FRAMEBUFFER_SRGB);
@@ -1219,6 +1258,8 @@ impl MpvShared {
                 }
                 st.render_ctx = std::ptr::null_mut();
             }
+            // Drop GL/EGL/GLX library handles ONLY AFTER `mpv_render_context_free()` finishes!
+            st._gl_loader = None;
         }
         let handle_opt = self
             .handle
@@ -1246,6 +1287,32 @@ struct PendingLoad {
     style: SubtitleStyle,
 }
 
+/// Computes the effective `(deband, sharpen)` post-processing parameters from Color settings,
+/// Upscale Studio settings, and A/B bypass state so both panels compose deterministically.
+pub fn compute_effective_post_process(
+    color: &VideoColorSettings,
+    upscale: &LocalUpscaleSettings,
+    ab_bypass: bool,
+) -> (bool, f32) {
+    if ab_bypass {
+        return (false, 0.0);
+    }
+    let upscale_active = upscale.is_active();
+    let want_deband = color.deband || (upscale_active && upscale.deband);
+    let color_sharpen = if color.sharpen.is_finite() {
+        color.sharpen.clamp(0.0, 1.5)
+    } else {
+        0.0
+    };
+    let upscale_sharpen = if upscale_active && upscale.sharpen.is_finite() {
+        upscale.sharpen.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let total_sharpen = (color_sharpen + upscale_sharpen).clamp(0.0, 1.5);
+    (want_deband, total_sharpen)
+}
+
 pub struct LocalMpvPlayer {
     shared: Arc<MpvShared>,
     pub loaded_path: Option<PathBuf>,
@@ -1263,16 +1330,14 @@ pub struct LocalMpvPlayer {
     pub active_upscale_shaders: usize,
     pub upscale_auto_skipped_4k: bool,
     pub snapshot: LocalPlaybackSnapshot,
-    // Track last applied color/upscale/bypass state so `apply_color_settings` never clobbers
-    // Upscale Studio's `deband`/`sharpen` or re-enables them during A/B bypass.
-    last_color_deband: bool,
-    last_color_sharpen: f32,
-    last_upscale_deband: bool,
-    last_upscale_sharpen: f32,
-    last_upscale_active: bool,
+    // Unified post-processing state so `apply_color_settings` and `apply_upscale_settings`
+    // compose `deband`/`sharpen` deterministically via `compute_effective_post_process`.
+    last_color: VideoColorSettings,
+    last_upscale_effective: LocalUpscaleSettings,
     last_ab_bypass: bool,
-    // Track last external subtitle path to avoid stacking duplicate tracks via `sub-add`.
-    last_external_sub_added: Option<PathBuf>,
+    // Track last external subtitle path and its mpv track `sid` so switching away/back
+    // selects or removes ONLY our external track (never calling bare `sub-remove` on embedded subs).
+    last_external_sub_added: Option<(PathBuf, Option<i64>)>,
 }
 
 /// Sets `LC_NUMERIC` to `"C"` ONCE during single-threaded startup in `main()` before spawning
@@ -1303,12 +1368,14 @@ impl LocalMpvPlayer {
 
         let shared = Arc::new(MpvShared {
             handle: RwLock::new(Some(handle as usize)),
-            wake: Box::new(WakeCtx {
+            event_lock: Mutex::new(()),
+            wake: Arc::new(WakeCtx {
                 needs_frame: AtomicBool::new(false),
                 egui_ctx,
             }),
             gl_state: Mutex::new(GlRenderState {
                 render_ctx: std::ptr::null_mut(),
+                _gl_loader: None,
                 fbo: None,
                 tex: None,
                 fbo_w: 0,
@@ -1369,11 +1436,8 @@ impl LocalMpvPlayer {
                 volume: 100.0,
                 ..Default::default()
             },
-            last_color_deband: false,
-            last_color_sharpen: 0.0,
-            last_upscale_deband: false,
-            last_upscale_sharpen: 0.0,
-            last_upscale_active: false,
+            last_color: VideoColorSettings::default(),
+            last_upscale_effective: LocalUpscaleSettings::default(),
             last_ab_bypass: false,
             last_external_sub_added: None,
         })
@@ -1453,7 +1517,7 @@ impl LocalMpvPlayer {
             let ext_str = ext.to_string_lossy().into_owned();
             self.shared.command(&["change-list", "sub-files", "append", &ext_str]);
             self.shared.set_prop_str("sid", "auto");
-            self.last_external_sub_added = Some(ext.clone());
+            self.last_external_sub_added = Some((ext.clone(), None));
         } else if let Some(sub_idx) = req.embedded_sub_0based {
             self.shared.set_prop_str("sid", &(sub_idx + 1).to_string());
             self.last_external_sub_added = None;
@@ -1548,29 +1612,94 @@ impl LocalMpvPlayer {
         self.shared.set_prop_str("sid", &(sub_index_0based + 1).to_string());
     }
 
+    /// Looks up an already-loaded external subtitle track in mpv's `track-list` by path,
+    /// returning its exact numeric `sid` so we never confuse external tracks with embedded tracks.
+    fn find_external_sub_sid(&self, target_path: &Path) -> Option<i64> {
+        let count = self.shared.get_prop_i64_cstr(c"track-list/count")?;
+        let target_norm = clean_abs_path(target_path.to_path_buf());
+        for i in 0..count.clamp(0, 128) {
+            let Ok(ty_key) = CString::new(format!("track-list/{i}/type")) else {
+                continue;
+            };
+            if self.shared.get_prop_string_cstr(&ty_key).as_deref() != Some("sub") {
+                continue;
+            }
+            let Ok(ext_key) = CString::new(format!("track-list/{i}/external")) else {
+                continue;
+            };
+            if !self.shared.get_prop_bool_cstr(&ext_key).unwrap_or(false) {
+                continue;
+            }
+            let Ok(fn_key) = CString::new(format!("track-list/{i}/external-filename")) else {
+                continue;
+            };
+            let Some(ext_fn) = self.shared.get_prop_string_cstr(&fn_key) else {
+                continue;
+            };
+            let ext_norm = clean_abs_path(PathBuf::from(&ext_fn));
+            let matches = ext_norm == target_norm
+                || Path::new(&ext_fn) == target_path
+                || (cfg!(windows)
+                    && ext_norm
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&target_norm.to_string_lossy()));
+            if matches
+                && let Ok(id_key) = CString::new(format!("track-list/{i}/id"))
+                && let Some(id) = self.shared.get_prop_i64_cstr(&id_key)
+                && id > 0
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     pub fn set_subtitle_external(&mut self, utf8_srt_path: &Path) {
-        // Remove previous dynamically added external track so toggling doesn't stack duplicates.
-        if self.last_external_sub_added.as_deref() == Some(utf8_srt_path) {
-            self.shared.set_prop_str("sid", "auto");
-            return;
+        // 1. If this exact external subtitle is already loaded in mpv, explicitly select its
+        //    exact external `sid` (never `sid=auto`, which could pick an embedded track!).
+        if let Some((ref prev_path, prev_sid)) = self.last_external_sub_added
+            && prev_path == utf8_srt_path
+            && let Some(sid) = prev_sid.or_else(|| self.find_external_sub_sid(utf8_srt_path))
+        {
+            self.shared.set_prop_str("sid", &sid.to_string());
+            if self.shared.get_prop_i64_cstr(c"sid") == Some(sid) {
+                self.last_external_sub_added = Some((utf8_srt_path.to_path_buf(), Some(sid)));
+                return;
+            }
+        } else if let Some(existing_sid) = self.find_external_sub_sid(utf8_srt_path) {
+            self.shared.set_prop_str("sid", &existing_sid.to_string());
+            if self.shared.get_prop_i64_cstr(c"sid") == Some(existing_sid) {
+                self.last_external_sub_added =
+                    Some((utf8_srt_path.to_path_buf(), Some(existing_sid)));
+                return;
+            }
         }
-        if self.last_external_sub_added.is_some() {
-            self.shared.command(&["sub-remove"]);
+
+        // 2. Remove ONLY the previously added external subtitle track by its explicit numeric ID
+        //    (never bare `sub-remove`, which would delete a currently selected embedded track!).
+        if let Some((ref prev_path, prev_sid)) = self.last_external_sub_added
+            && let Some(old_sid) = prev_sid.or_else(|| self.find_external_sub_sid(prev_path))
+        {
+            self.shared
+                .command(&["sub-remove", &old_sid.to_string()]);
         }
+
+        // 3. Load and immediately select the new UTF-8 `.srt` track, recording its exact `sid`.
         let p_str = utf8_srt_path.to_string_lossy().into_owned();
-        // `sub-add <path> select` loads our UTF-8 converted .srt and selects it immediately
         if self.shared.command(&["sub-add", &p_str, "select"]) {
-            self.last_external_sub_added = Some(utf8_srt_path.to_path_buf());
+            let new_sid = self
+                .find_external_sub_sid(utf8_srt_path)
+                .or_else(|| self.shared.get_prop_i64_cstr(c"sid").filter(|&id| id > 0));
+            self.last_external_sub_added = Some((utf8_srt_path.to_path_buf(), new_sid));
         }
     }
 
     fn sync_deband_and_sharpen(&self) {
-        if self.last_ab_bypass {
-            self.shared.set_prop_bool("deband", false);
-            self.shared.set_prop_f64("sharpen", 0.0);
-            return;
-        }
-        let want_deband = self.last_color_deband || (self.last_upscale_active && self.last_upscale_deband);
+        let (want_deband, total_sharpen) = compute_effective_post_process(
+            &self.last_color,
+            &self.last_upscale_effective,
+            self.last_ab_bypass,
+        );
         self.shared.set_prop_bool("deband", want_deband);
         if want_deband {
             self.shared.set_prop_str("deband-iterations", "2");
@@ -1578,13 +1707,7 @@ impl LocalMpvPlayer {
             self.shared.set_prop_str("deband-range", "20");
             self.shared.set_prop_str("deband-grain", "6");
         }
-        let extra_sharpen = if self.last_upscale_active {
-            self.last_upscale_sharpen
-        } else {
-            0.0
-        };
-        let total_sharpen = (self.last_color_sharpen + extra_sharpen).clamp(0.0, 1.5) as f64;
-        self.shared.set_prop_f64("sharpen", total_sharpen);
+        self.shared.set_prop_f64("sharpen", total_sharpen as f64);
     }
 
     pub fn set_audio_delay_ms(&mut self, ms: i32) {
@@ -1701,8 +1824,7 @@ impl LocalMpvPlayer {
             .set_prop_f64("gamma", cfg.gamma.clamp(-100, 100) as f64);
         self.shared
             .set_prop_f64("hue", cfg.hue.clamp(-100, 100) as f64);
-        self.last_color_sharpen = cfg.sharpen.clamp(0.0, 1.5);
-        self.last_color_deband = cfg.deband;
+        self.last_color = cfg.clone();
         self.sync_deband_and_sharpen();
     }
 
@@ -1722,10 +1844,7 @@ impl LocalMpvPlayer {
         src_w: u32,
         src_h: u32,
     ) {
-        self.last_color_deband = color.deband;
-        self.last_color_sharpen = color.sharpen.clamp(0.0, 1.5);
-        self.last_upscale_deband = cfg.deband;
-        self.last_upscale_sharpen = cfg.sharpen.clamp(0.0, 1.0);
+        self.last_color = color.clone();
         self.last_ab_bypass = ab_bypass;
 
         let effective_w = if src_w > 0 {
@@ -1747,7 +1866,7 @@ impl LocalMpvPlayer {
         self.active_upscale_shaders = 0;
 
         if ab_bypass {
-            self.last_upscale_active = false;
+            self.last_upscale_effective = LocalUpscaleSettings::for_preset(UpscalePreset::Off);
             self.shared.set_prop_str("scale", "bilinear");
             self.shared.set_prop_str("cscale", "bilinear");
             self.shared.set_prop_str("dscale", "bilinear");
@@ -1759,7 +1878,7 @@ impl LocalMpvPlayer {
         }
 
         if cfg.preset == UpscalePreset::Off || auto_skip {
-            self.last_upscale_active = false;
+            self.last_upscale_effective = LocalUpscaleSettings::for_preset(UpscalePreset::Off);
             self.shared.set_prop_str("scale", "spline36");
             self.shared.set_prop_str("cscale", "spline36");
             self.shared.set_prop_str("dscale", "mitchell");
@@ -1773,7 +1892,7 @@ impl LocalMpvPlayer {
             return;
         }
 
-        self.last_upscale_active = true;
+        self.last_upscale_effective = cfg.clone();
         // High-precision analytical base (also serves as post-scaler after 2x neural shaders)
         self.shared.set_prop_str("scale", "ewa_lanczossharp");
         self.shared.set_prop_str(
@@ -1931,6 +2050,26 @@ impl Drop for LocalMpvPlayer {
 // Portable libmpv discovery & 1-click Windows downloader
 // =============================================================================
 
+fn is_same_dir_as_cwd(dir: &Path, cwd_canon: Option<&Path>) -> bool {
+    let Some(cwd) = cwd_canon else {
+        return false;
+    };
+    let dir_canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    #[cfg(windows)]
+    {
+        dir_canon
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&cwd.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        dir_canon == cwd
+    }
+}
+
+/// Discovers an installed `libmpv` v2 shared library using ONLY explicit trusted directories and
+/// filesystem `is_file()` checks — NEVER invoking `LoadLibrary`/`dlopen` on bare names or
+/// searching `current_dir()`, eliminating Windows DLL search-order hijacking.
 pub fn find_mpv_library() -> Option<PathBuf> {
     // Only load libmpv v2 libraries (libmpv v1 has a different `mpv_opengl_init_params` ABI!)
     #[cfg(windows)]
@@ -1940,7 +2079,11 @@ pub fn find_mpv_library() -> Option<PathBuf> {
     #[cfg(all(not(windows), not(target_os = "macos")))]
     let names: &[&str] = &["libmpv.so.2", "libmpv.so"];
 
-    // Do NOT search `current_dir()` (prevents DLL hijacking when launched from Downloads/file assoc).
+    let cwd_canon = std::env::current_dir()
+        .ok()
+        .map(|d| fs::canonicalize(&d).unwrap_or(d));
+
+    // Trusted application directories (exe dir + user fallback dir)
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(p) = exe.parent()
@@ -1963,6 +2106,8 @@ pub fn find_mpv_library() -> Option<PathBuf> {
         search_dirs.push(PathBuf::from("/usr/lib/aarch64-linux-gnu"));
         search_dirs.push(PathBuf::from("/usr/lib64"));
         search_dirs.push(PathBuf::from("/usr/lib"));
+        search_dirs.push(PathBuf::from("/lib/x86_64-linux-gnu"));
+        search_dirs.push(PathBuf::from("/lib/aarch64-linux-gnu"));
     }
 
     for dir in &search_dirs {
@@ -1974,13 +2119,63 @@ pub fn find_mpv_library() -> Option<PathBuf> {
         }
     }
 
-    // Also try dynamic linker default search (e.g. Linux ldconfig / Windows PATH)
-    for &name in names {
-        let p = PathBuf::from(name);
-        if unsafe { Library::new(&p) }.is_ok() {
-            return Some(p);
+    // Search explicit absolute directories from PATH (Windows) or {DY,}LD_LIBRARY_PATH (Unix),
+    // strictly skipping relative entries and `current_dir()` to prevent DLL/SO hijacking.
+    #[cfg(windows)]
+    let env_key = "PATH";
+    #[cfg(target_os = "macos")]
+    let env_key = "DYLD_LIBRARY_PATH";
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let env_key = "LD_LIBRARY_PATH";
+
+    if let Some(var_val) = std::env::var_os(env_key) {
+        for dir in std::env::split_paths(&var_val) {
+            if !dir.is_absolute() || is_same_dir_as_cwd(&dir, cwd_canon.as_deref()) {
+                continue;
+            }
+            for &name in names {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(clean_abs_path(cand));
+                }
+            }
         }
     }
+
+    // On Linux, parse `ldconfig -p` to locate distro-specific multiarch library paths without
+    // needlessly `dlopen`+`dlclose`ing libmpv during mere existence checks.
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new("ldconfig");
+        cmd.arg("-p").stdout(Stdio::piped()).stderr(Stdio::null());
+        if let Ok(out) =
+            crate::ffmpeg::run_cmd_output_with_timeout(&mut cmd, Duration::from_secs(2), None)
+            && out.status.success()
+        {
+            let listing = String::from_utf8_lossy(&out.stdout);
+            for &name in names {
+                for line in listing.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.starts_with(name) {
+                        continue;
+                    }
+                    if let Some((_, rhs)) = trimmed.split_once("=>") {
+                        let cand = PathBuf::from(rhs.trim());
+                        if cand.is_absolute()
+                            && cand.is_file()
+                            && cand
+                                .parent()
+                                .is_none_or(|p| !is_same_dir_as_cwd(p, cwd_canon.as_deref()))
+                        {
+                            return Some(clean_abs_path(cand));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     None
 }
 
@@ -2003,6 +2198,21 @@ pub fn can_auto_download_mpv() -> bool {
     cfg!(windows)
 }
 
+const MAX_MPV_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_EXTRACTED_MPV_DLL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Strict redirect & download host allowlist for Windows libmpv GitHub release assets.
+pub(crate) fn is_allowed_mpv_download_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "codeload.github.com"
+    )
+}
+
 #[derive(serde::Deserialize)]
 struct GhRelease {
     assets: Vec<GhAsset>,
@@ -2012,9 +2222,28 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
-fn resolve_windows_mpv_download_urls(client: &Client, arch_key: &str) -> Vec<String> {
+struct MpvDownloadCandidate {
+    url: String,
+    expected_sha256: Option<String>,
+}
+
+fn parse_github_asset_sha256(digest: Option<&str>) -> Option<String> {
+    let raw = digest?.trim();
+    let hex = raw.strip_prefix("sha256:")?;
+    parse_sha256_hex(hex)
+}
+
+fn is_allowed_mpv_download_url(raw_url: &str) -> bool {
+    Url::parse(raw_url)
+        .ok()
+        .is_some_and(|u| u.scheme() == "https" && u.host_str().is_some_and(is_allowed_mpv_download_host))
+}
+
+fn resolve_windows_mpv_download_urls(client: &Client, arch_key: &str) -> Vec<MpvDownloadCandidate> {
     let want_prefix = if arch_key == "arm64" {
         "mpv-dev-aarch64-"
     } else {
@@ -2026,7 +2255,7 @@ fn resolve_windows_mpv_download_urls(client: &Client, arch_key: &str) -> Vec<Str
         "mpv-dev-lgpl-x86_64-"
     };
 
-    let mut urls = Vec::new();
+    let mut out = Vec::new();
     for api_url in [
         "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest",
         "https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest",
@@ -2041,20 +2270,30 @@ fn resolve_windows_mpv_download_urls(client: &Client, arch_key: &str) -> Vec<Str
             continue;
         };
         // Prefer standard baseline build (avoid -v3 AVX2-only unless nothing else matches)
-        if let Some(a) = rel.assets.iter().find(|a| {
-            (a.name.starts_with(want_prefix) || a.name.starts_with(lgpl_prefix))
-                && !a.name.contains("-v3-")
-                && a.name.ends_with(".7z")
-        }) {
-            urls.push(a.browser_download_url.clone());
-        } else if let Some(a) = rel.assets.iter().find(|a| {
-            (a.name.starts_with(want_prefix) || a.name.starts_with(lgpl_prefix))
-                && a.name.ends_with(".7z")
-        }) {
-            urls.push(a.browser_download_url.clone());
+        let chosen = rel
+            .assets
+            .iter()
+            .find(|a| {
+                (a.name.starts_with(want_prefix) || a.name.starts_with(lgpl_prefix))
+                    && !a.name.contains("-v3-")
+                    && a.name.ends_with(".7z")
+            })
+            .or_else(|| {
+                rel.assets.iter().find(|a| {
+                    (a.name.starts_with(want_prefix) || a.name.starts_with(lgpl_prefix))
+                        && a.name.ends_with(".7z")
+                })
+            });
+        if let Some(a) = chosen
+            && is_allowed_mpv_download_url(&a.browser_download_url)
+        {
+            out.push(MpvDownloadCandidate {
+                url: a.browser_download_url.clone(),
+                expected_sha256: parse_github_asset_sha256(a.digest.as_deref()),
+            });
         }
     }
-    urls
+    out
 }
 
 /// Downloads and extracts `libmpv-2.dll` right next to `txcaster.exe` (100% portable, zero Registry).
@@ -2079,8 +2318,53 @@ where
     fs::create_dir_all(install_dir)
         .map_err(|e| format!("Cannot create folder {}: {e}", install_dir.display()))?;
 
-    let client = Client::builder()
+    let api_redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many HTTP redirects");
+        }
+        let next = attempt.url();
+        if next.scheme() != "https" {
+            return attempt.error("Blocked redirect to non-HTTPS URL");
+        }
+        let Some(host) = next.host_str().map(str::to_string) else {
+            return attempt.error("Blocked redirect with missing host");
+        };
+        let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if lower != "api.github.com" && !is_allowed_mpv_download_host(&lower) {
+            return attempt.error(format!("Blocked redirect to untrusted host: {host}"));
+        }
+        attempt.follow()
+    });
+
+    let dl_redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many HTTP redirects");
+        }
+        let next = attempt.url();
+        if next.scheme() != "https" {
+            return attempt.error("Blocked redirect to non-HTTPS URL");
+        }
+        let Some(host) = next.host_str().map(str::to_string) else {
+            return attempt.error("Blocked redirect with missing host");
+        };
+        if !is_allowed_mpv_download_host(&host) {
+            return attempt.error(format!("Blocked redirect to untrusted host: {host}"));
+        }
+        attempt.follow()
+    });
+
+    let api_client = Client::builder()
         .https_only(true)
+        .redirect(api_redirect_policy)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .user_agent(format!("TxCaster/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let dl_client = Client::builder()
+        .https_only(true)
+        .redirect(dl_redirect_policy)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
         .user_agent(format!("TxCaster/{APP_VERSION}"))
@@ -2088,34 +2372,43 @@ where
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
     progress_cb("Resolving latest libmpv release...".to_string(), 0, 0);
-    let urls = resolve_windows_mpv_download_urls(&client, arch_key);
-    if urls.is_empty() {
+    let candidates = resolve_windows_mpv_download_urls(&api_client, arch_key);
+    if candidates.is_empty() {
         return Err("Could not locate latest Windows libmpv release on GitHub.".to_string());
     }
 
     let mut last_err = String::from("Unknown error");
-    for (idx, url) in urls.iter().enumerate() {
+    for (idx, cand) in candidates.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err("Download cancelled by user.".to_string());
         }
-        let tmp_dir = std::env::temp_dir().join(format!("txcaster_mpv_dl_{}_{}", std::process::id(), idx));
-        let _ = fs::create_dir_all(&tmp_dir);
+        if !is_allowed_mpv_download_url(&cand.url) {
+            last_err = format!("Blocked untrusted libmpv download URL: {}", cand.url);
+            continue;
+        }
+        let tmp_dir = create_private_temp_dir("txcaster_mpv_dl")?;
 
         let attempt: Result<PathBuf, String> = (|| {
-            log_cb(format!("Downloading libmpv: {url}"));
+            log_cb(format!("Downloading libmpv: {}", cand.url));
             progress_cb("Connecting to GitHub...".to_string(), 0, 0);
 
-            let mut resp = client
-                .get(url)
+            let mut resp = dl_client
+                .get(&cand.url)
                 .send()
                 .map_err(|e| format!("Download failed: {e}"))?;
             if !resp.status().is_success() {
                 return Err(format!("Server returned HTTP {}", resp.status()));
             }
             let total = resp.content_length().unwrap_or(0);
+            if total > MAX_MPV_DOWNLOAD_BYTES {
+                return Err(format!(
+                    "libmpv archive size ({total} bytes) exceeds safety limit ({MAX_MPV_DOWNLOAD_BYTES} bytes)."
+                ));
+            }
             let archive_path = tmp_dir.join("mpv-dev.7z");
             let mut out = File::create(&archive_path)
                 .map_err(|e| format!("Cannot save archive: {e}"))?;
+            let mut hasher = Sha256::new();
             let mut downloaded = 0u64;
             let mut buf = vec![0u8; 131_072];
             loop {
@@ -2126,19 +2419,39 @@ where
                 if n == 0 {
                     break;
                 }
+                downloaded = downloaded.saturating_add(n as u64);
+                if downloaded > MAX_MPV_DOWNLOAD_BYTES {
+                    return Err(format!(
+                        "libmpv download exceeded safety limit ({MAX_MPV_DOWNLOAD_BYTES} bytes)."
+                    ));
+                }
+                hasher.update(&buf[..n]);
                 out.write_all(&buf[..n]).map_err(|e| format!("Disk write error: {e}"))?;
-                downloaded += n as u64;
                 progress_cb("Downloading libmpv...".to_string(), downloaded, total);
             }
             out.flush().map_err(|e| format!("Flush error: {e}"))?;
             drop(out);
 
+            let computed_sha256 = hasher.finalize_hex();
+            if let Some(ref expected) = cand.expected_sha256 {
+                if &computed_sha256 != expected {
+                    return Err(format!(
+                        "libmpv archive SHA-256 mismatch: expected {expected}, got {computed_sha256}"
+                    ));
+                }
+                log_cb(format!("SHA-256 verified for libmpv archive: {computed_sha256}"));
+            }
+
             progress_cb("Extracting libmpv-2.dll...".to_string(), 100, 100);
             let target_dll = install_dir.join("libmpv-2.dll");
+            let uid = Uuid::new_v4().simple().to_string();
+            let staged_dll = install_dir.join(format!(".libmpv-2.dll.{uid}.part"));
+            let backup_dll = install_dir.join(format!(".libmpv-2.dll.{uid}.old"));
             let mut extracted = false;
-            sevenz_rust::decompress_file_with_extract_fn(
+
+            let extract_res = sevenz_rust::decompress_file_with_extract_fn(
                 &archive_path,
-                install_dir,
+                &tmp_dir,
                 |entry, reader, _| {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(sevenz_rust::Error::other("Download cancelled by user."));
@@ -2149,35 +2462,95 @@ where
                         .unwrap_or("")
                         .to_ascii_lowercase();
                     if !entry.is_directory() && (fname == "libmpv-2.dll" || fname == "mpv-2.dll") {
-                        let tmp_out = install_dir.join(format!(
-                            ".libmpv-2.dll.{}.part",
-                            std::process::id()
-                        ));
-                        let copy_res = (|| -> std::io::Result<()> {
-                            let mut f = File::create(&tmp_out)?;
-                            std::io::copy(reader, &mut f)?;
+                        if extracted {
+                            return Err(sevenz_rust::Error::other(
+                                "Archive contains duplicate libmpv DLL entry.",
+                            ));
+                        }
+                        let copy_res = (|r: &mut dyn Read| -> std::io::Result<()> {
+                            let mut f = File::create(&staged_dll)?;
+                            let mut limited = r.take(MAX_EXTRACTED_MPV_DLL_BYTES + 1);
+                            let mut total_written = 0u64;
+                            let mut magic = [0u8; 2];
+                            let mut magic_len = 0usize;
+                            let mut chunk = [0u8; 65_536];
+                            loop {
+                                let n = limited.read(&mut chunk)?;
+                                if n == 0 {
+                                    break;
+                                }
+                                if magic_len < 2 {
+                                    let take = (2 - magic_len).min(n);
+                                    magic[magic_len..magic_len + take]
+                                        .copy_from_slice(&chunk[..take]);
+                                    magic_len += take;
+                                }
+                                total_written = total_written.saturating_add(n as u64);
+                                if total_written > MAX_EXTRACTED_MPV_DLL_BYTES {
+                                    return Err(std::io::Error::other(
+                                        "Extracted libmpv DLL exceeded safety size limit",
+                                    ));
+                                }
+                                f.write_all(&chunk[..n])?;
+                            }
                             f.flush()?;
                             drop(f);
-                            let _ = fs::remove_file(&target_dll);
-                            fs::rename(&tmp_out, &target_dll)?;
+                            if magic_len < 2 || &magic != b"MZ" {
+                                return Err(std::io::Error::other(
+                                    "Extracted libmpv DLL failed PE MZ header verification",
+                                ));
+                            }
                             Ok(())
-                        })();
+                        })(reader);
                         if let Err(e) = copy_res {
-                            let _ = fs::remove_file(&tmp_out);
+                            let _ = fs::remove_file(&staged_dll);
                             return Err(sevenz_rust::Error::io(e));
                         }
                         extracted = true;
                     }
                     Ok(true)
                 },
-            )
-            .map_err(|e| format!("7z extraction failed: {e}"))?;
+            );
+            if let Err(e) = extract_res {
+                let _ = fs::remove_file(&staged_dll);
+                return Err(format!("7z extraction failed: {e}"));
+            }
 
-            if !extracted || !target_dll.is_file() {
+            if !extracted || !staged_dll.is_file() {
+                let _ = fs::remove_file(&staged_dll);
                 return Err("Archive did not contain libmpv-2.dll.".to_string());
             }
-            // Verify DLL loads cleanly
-            let _ = MpvApi::load(&target_dll)?;
+
+            // Safe rename-aside install with automatic rollback if rename or DLL verification fails
+            let moved_old = if target_dll.exists() {
+                fs::rename(&target_dll, &backup_dll).map_err(|e| {
+                    let _ = fs::remove_file(&staged_dll);
+                    format!("Cannot move existing libmpv-2.dll aside: {e}")
+                })?;
+                true
+            } else {
+                false
+            };
+
+            if let Err(e) = fs::rename(&staged_dll, &target_dll) {
+                let _ = fs::remove_file(&staged_dll);
+                if moved_old {
+                    let _ = fs::rename(&backup_dll, &target_dll);
+                }
+                return Err(format!("Cannot install libmpv-2.dll: {e}"));
+            }
+
+            // Verify installed DLL loads cleanly; restore previous working DLL on failure
+            if let Err(e) = MpvApi::load(&target_dll) {
+                let _ = fs::remove_file(&target_dll);
+                if moved_old {
+                    let _ = fs::rename(&backup_dll, &target_dll);
+                }
+                return Err(e);
+            }
+            if moved_old {
+                let _ = fs::remove_file(&backup_dll);
+            }
             Ok(clean_abs_path(target_dll))
         })();
 
@@ -2189,7 +2562,7 @@ where
                     return Err(e);
                 }
                 last_err = e;
-                if idx + 1 < urls.len() {
+                if idx + 1 < candidates.len() {
                     log_cb(format!("Primary libmpv mirror failed ({last_err}), trying fallback..."));
                 }
             }
@@ -2214,7 +2587,7 @@ pub fn set_prevent_display_sleep(prevent: bool) {
 
     static K32_FN: OnceLock<Option<(Library, FnSetThreadExecState)>> = OnceLock::new();
     let entry = K32_FN.get_or_init(|| unsafe {
-        let lib = Library::new("kernel32.dll").ok()?;
+        let lib = load_system32_dll("kernel32.dll").ok()?;
         let func = *lib.get::<FnSetThreadExecState>(b"SetThreadExecutionState\0").ok()?;
         Some((lib, func))
     });
@@ -2366,6 +2739,71 @@ mod tests {
             assert!(!tm.mpv_value().is_empty());
             assert!(!tm.label().is_empty());
         }
+    }
+
+    #[test]
+    fn test_compute_effective_post_process() {
+        let mut color = VideoColorSettings::default();
+        let off = LocalUpscaleSettings::for_preset(UpscalePreset::Off);
+        assert_eq!(compute_effective_post_process(&color, &off, false), (false, 0.0));
+
+        // Color-only settings apply when upscale is Off
+        color.deband = true;
+        color.sharpen = 0.4;
+        assert_eq!(compute_effective_post_process(&color, &off, false), (true, 0.4));
+
+        // Upscale-only deband + sharpen apply when preset is active
+        color.deband = false;
+        color.sharpen = 0.0;
+        let old_rip = LocalUpscaleSettings::for_preset(UpscalePreset::OldRipRescue);
+        let (db, sh) = compute_effective_post_process(&color, &old_rip, false);
+        assert!(db);
+        assert!((sh - 0.15).abs() < 1e-6);
+
+        // Combined sharpen clamps at 1.5
+        color.sharpen = 1.45;
+        let (db2, sh2) = compute_effective_post_process(&color, &old_rip, false);
+        assert!(db2);
+        assert!((sh2 - 1.5).abs() < 1e-6);
+
+        // A/B bypass disables both deband and sharpen
+        assert_eq!(compute_effective_post_process(&color, &old_rip, true), (false, 0.0));
+
+        // Non-finite sharpen values degrade cleanly to 0.0
+        color.sharpen = f32::NAN;
+        let (_, sh_nan) = compute_effective_post_process(&color, &off, false);
+        assert_eq!(sh_nan, 0.0);
+    }
+
+    #[test]
+    fn test_mpv_download_redirect_host_allowlist_and_digest() {
+        assert!(is_allowed_mpv_download_host("github.com"));
+        assert!(is_allowed_mpv_download_host("OBJECTS.GITHUBUSERCONTENT.COM."));
+        assert!(is_allowed_mpv_download_host("release-assets.githubusercontent.com"));
+        assert!(is_allowed_mpv_download_host("codeload.github.com"));
+
+        assert!(!is_allowed_mpv_download_host("api.github.com"));
+        assert!(!is_allowed_mpv_download_host("github.com.attacker.invalid"));
+        assert!(!is_allowed_mpv_download_host("evilgithub.com"));
+        assert!(!is_allowed_mpv_download_host("127.0.0.1"));
+
+        assert!(is_allowed_mpv_download_url(
+            "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20260101/mpv-dev-x86_64.7z"
+        ));
+        assert!(!is_allowed_mpv_download_url(
+            "http://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20260101/mpv-dev-x86_64.7z"
+        ));
+        assert!(!is_allowed_mpv_download_url(
+            "https://evil.example/mpv-dev-x86_64.7z"
+        ));
+
+        let digest_abc = format!("sha256:{}", crate::ffmpeg::sha256_hex(b"abc"));
+        assert_eq!(
+            parse_github_asset_sha256(Some(&digest_abc)).as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(parse_github_asset_sha256(Some("md5:1234")), None);
+        assert_eq!(parse_github_asset_sha256(Some("sha256:nothex")), None);
     }
 
     #[test]

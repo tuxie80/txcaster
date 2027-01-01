@@ -198,8 +198,8 @@ impl ThemeId {
                 gold: Color32::from_rgb(181, 137, 0),
                 gold_bg: Color32::from_rgb(54, 52, 24),
                 gold_border: Color32::from_rgb(142, 112, 20),
-                danger: Color32::from_rgb(220, 50, 47),
-                danger_bg: Color32::from_rgb(66, 30, 36),
+                danger: Color32::from_rgb(252, 130, 124),
+                danger_bg: Color32::from_rgb(54, 22, 26),
             },
             ThemeId::SolarizedLight => Palette {
                 is_light: true,
@@ -237,7 +237,7 @@ impl ThemeId {
                 border_strong: Color32::from_rgb(88, 100, 122),
                 text: Color32::from_rgb(236, 239, 244),
                 text_secondary: Color32::from_rgb(216, 222, 233),
-                muted: Color32::from_rgb(154, 166, 186),
+                muted: Color32::from_rgb(176, 186, 204),
                 accent: Color32::from_rgb(136, 192, 208),
                 accent_secondary: Color32::from_rgb(129, 161, 193),
                 accent_subtle: Color32::from_rgb(48, 68, 82),
@@ -363,8 +363,8 @@ pub fn apply(context: &egui::Context, theme_id: ThemeId) -> Palette {
     style.visuals.panel_fill = p.background;
     style.visuals.window_fill = p.panel;
     style.visuals.window_stroke = Stroke::new(1.2, p.border_strong);
-    style.visuals.window_corner_radius = egui::CornerRadius::same(10);
-    style.visuals.menu_corner_radius = egui::CornerRadius::same(8);
+    style.visuals.window_corner_radius = egui::CornerRadius::same(8);
+    style.visuals.menu_corner_radius = egui::CornerRadius::same(6);
     style.interaction.tooltip_delay = 0.28;
     style.visuals.extreme_bg_color = p.background;
     style.visuals.faint_bg_color = p.surface;
@@ -381,31 +381,31 @@ pub fn apply(context: &egui::Context, theme_id: ThemeId) -> Palette {
     style.visuals.widgets.noninteractive.weak_bg_fill = p.surface;
     style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(5);
 
     style.visuals.widgets.inactive.bg_fill = p.surface;
     style.visuals.widgets.inactive.weak_bg_fill = p.surface;
     style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
     style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
-    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(5);
 
     style.visuals.widgets.hovered.bg_fill = p.hover;
     style.visuals.widgets.hovered.weak_bg_fill = p.hover;
     style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
     style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
-    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(5);
 
     style.visuals.widgets.active.bg_fill = p.selected;
     style.visuals.widgets.active.weak_bg_fill = p.selected;
     style.visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.accent);
     style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
-    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(5);
 
     style.visuals.widgets.open.bg_fill = p.selected;
     style.visuals.widgets.open.weak_bg_fill = p.selected;
     style.visuals.widgets.open.fg_stroke = Stroke::new(1.0, p.text);
     style.visuals.widgets.open.bg_stroke = Stroke::new(1.0, p.selected_border);
-    style.visuals.widgets.open.corner_radius = egui::CornerRadius::same(6);
+    style.visuals.widgets.open.corner_radius = egui::CornerRadius::same(5);
 
     style.visuals.window_shadow = egui::Shadow {
         offset: [0, 8],

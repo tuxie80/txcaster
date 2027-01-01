@@ -39,6 +39,7 @@ fn main() -> eframe::Result<()> {
         initial_file: None,
         autoplay: false,
         start_local: false,
+        start_shaded: false,
         theme_override: None,
         lang_override: None,
         screenshot_out: None,
@@ -49,6 +50,7 @@ fn main() -> eframe::Result<()> {
         match args[i].as_str() {
             "--autoplay" => cfg.autoplay = true,
             "--local" => cfg.start_local = true,
+            "--shade" => cfg.start_shaded = true,
             "--version" | "-V" => {
                 println!("TxCaster v{APP_VERSION}");
                 return Ok(());
@@ -73,10 +75,15 @@ fn main() -> eframe::Result<()> {
         i += 1;
     }
 
+    let init_size = if cfg.start_shaded && !cfg.start_local {
+        [960.0, 96.0]
+    } else {
+        [1000.0, 860.0]
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("TxCaster v{APP_VERSION}"))
-        .with_inner_size([1020.0, 900.0])
-        .with_min_inner_size([840.0, 680.0])
+        .with_inner_size(init_size)
+        .with_min_inner_size([740.0, 84.0])
         .with_drag_and_drop(true)
         .with_app_id("eu.tuxie.txcaster");
 
@@ -145,8 +152,11 @@ fn main() -> eframe::Result<()> {
         }),
     );
     // Ensure detached HTTP / reqwest / OpenGL driver threads can never keep a zombie process alive
-    // after TxCasterApp::drop has finished stopping the TV and cleaning up temp files.
+    // after TxCasterApp::on_exit and TxCasterApp::drop have finished GL teardown, TV stop, and cleanup.
     if res.is_ok() {
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
         std::process::exit(0);
     }
     res

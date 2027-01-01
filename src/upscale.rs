@@ -6,8 +6,18 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ffmpeg::{HwAccel, apply_no_window, detect_hw_accel, run_cmd_status_with_timeout, test_vaapi_encoder};
+use crate::ffmpeg::{
+    HwAccel, apply_no_window, detect_hw_accel, run_cmd_output_with_timeout,
+    run_cmd_status_with_timeout, test_vaapi_encoder,
+};
 use crate::rtx_vsr::{HardwareVsrMode, probe_hardware_vsr};
+
+/// Shared FFmpeg hardware device initialization flags for AMD AMF Super Resolution (`sr_amf`).
+/// Used by both startup capability probing (`upscale.rs`) and production streaming (`ffmpeg.rs`)
+/// so the probe and runtime filtergraph can never drift out of sync.
+pub fn amd_amf_hw_device_args() -> &'static [&'static str] {
+    &["-init_hw_device", "d3d11va=amf", "-filter_hw_device", "amf"]
+}
 
 // =============================================================================
 // Bundled Curated Open-Source GLSL Neural Upscaling & Sharpening Shaders
@@ -141,6 +151,7 @@ pub struct GpuCapabilities {
     pub has_vpp_qsv: bool,
     pub has_zscale: bool,
     pub has_cas: bool,
+    pub has_hqdn3d: bool,
     pub has_gradfun: bool,
     pub has_deband: bool,
     pub has_bwdif: bool,
@@ -171,6 +182,7 @@ impl Default for GpuCapabilities {
             has_vpp_qsv: false,
             has_zscale: false,
             has_cas: false,
+            has_hqdn3d: false,
             has_gradfun: false,
             has_deband: false,
             has_bwdif: false,
@@ -494,7 +506,7 @@ fn query_ffmpeg_filters(ffmpeg_bin: &Path) -> String {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     apply_no_window(&mut cmd);
-    cmd.output()
+    run_cmd_output_with_timeout(&mut cmd, Duration::from_secs(6), None)
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -579,6 +591,7 @@ pub fn probe_gpu_capabilities(
     caps.has_libplacebo = filter_list_contains(&filters, "libplacebo");
     caps.has_zscale = filter_list_contains(&filters, "zscale");
     caps.has_cas = filter_list_contains(&filters, "cas");
+    caps.has_hqdn3d = filter_list_contains(&filters, "hqdn3d");
     caps.has_gradfun = filter_list_contains(&filters, "gradfun");
     caps.has_deband = filter_list_contains(&filters, "deband");
     caps.has_bwdif = filter_list_contains(&filters, "bwdif");
@@ -593,7 +606,7 @@ pub fn probe_gpu_capabilities(
     if caps.hw_accel == HwAccel::Amf && filter_list_contains(&filters, "sr_amf") {
         caps.has_sr_amf = test_ffmpeg_filter_probe(
             ff,
-            &["-init_hw_device", "d3d11va=amf", "-filter_hw_device", "amf"],
+            amd_amf_hw_device_args(),
             "format=nv12,hwupload,sr_amf=w=640:h=360:algorithm=sr1-1:sharpness=0.35,hwdownload,format=nv12",
         );
     }
@@ -1222,6 +1235,19 @@ mod tests {
         assert!(dir.join("shaders").join("tv_cinema_neural.glsl").is_file());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_amd_amf_hw_device_args_and_hqdn3d_default() {
+        assert_eq!(
+            amd_amf_hw_device_args(),
+            &["-init_hw_device", "d3d11va=amf", "-filter_hw_device", "amf"]
+        );
+        let caps = GpuCapabilities::default();
+        assert!(!caps.has_hqdn3d);
+        let sample_filters = " TS. hqdn3d            V->V       Apply a High Quality 3D Denoiser.\n T.. zscale            V->V       Apply resizing.\n";
+        assert!(filter_list_contains(sample_filters, "hqdn3d"));
+        assert!(!filter_list_contains(sample_filters, "gradfun"));
     }
 
     #[test]

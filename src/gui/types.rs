@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use crate::dlna::TVDevice;
-use crate::ffmpeg::MediaInfo;
+use crate::dlna::{DLNAController, TVDevice};
+use crate::ffmpeg::{MediaInfo, StreamSession};
+use crate::http_server::DLNAHTTPServer;
 use crate::i18n::Lang;
 use crate::subtitles::PreparedSubtitle;
 use crate::theme::ThemeId;
@@ -14,6 +15,65 @@ use crate::upscale::GpuCapabilities;
 pub(super) const VIDEO_EXTS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "mov", "ts", "m2ts", "webm", "wmv", "mpg", "mpeg",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilePickPurpose {
+    Video,
+    Subtitle,
+    Font,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScreenshotState {
+    WaitingFrames(u32),
+    CapturedFramesAfter(u32),
+    Done,
+}
+
+pub(super) enum TvWorkerJob {
+    Cast {
+        my_gen: u64,
+        controller: DLNAController,
+        device: Box<TVDevice>,
+        server: Arc<DLNAHTTPServer>,
+        session: Box<StreamSession>,
+        video_url: String,
+        didl: String,
+        was_active_before: bool,
+    },
+    StopGraceful {
+        my_gen: u64,
+        label: &'static str,
+        controller: DLNAController,
+        server: Option<Arc<DLNAHTTPServer>>,
+    },
+    SimpleCmd {
+        my_gen: u64,
+        name: &'static str,
+        controller: DLNAController,
+        cmd: Box<dyn FnOnce(DLNAController) -> Result<(), String> + Send + 'static>,
+    },
+    SeekNative {
+        my_gen: u64,
+        controller: DLNAController,
+        target_sec: f64,
+    },
+    SetVolume {
+        seq: u64,
+        controller: DLNAController,
+        volume: u8,
+    },
+    SetMute {
+        controller: DLNAController,
+        muted: bool,
+    },
+    Outro {
+        my_gen: u64,
+        controller: DLNAController,
+        outro_url: String,
+        didl: String,
+    },
+}
 
 pub(super) enum AppEvent {
     Log(String),
@@ -38,8 +98,13 @@ pub(super) enum AppEvent {
     CastFailed(u64, String),
     TvReachability {
         url: String,
+        probe_gen: u64,
         online: bool,
     },
+    TvProbeFinished {
+        probe_gen: u64,
+    },
+    TvPollAborted,
     TvOffline {
         cast_gen: u64,
         tv_name: String,
@@ -50,6 +115,7 @@ pub(super) enum AppEvent {
         state: String,
         rel_time: f64,
         tv_duration: f64,
+        poll_failed: bool,
     },
     TvVolumeState {
         url: String,
@@ -70,6 +136,10 @@ pub(super) enum AppEvent {
     },
     MpvDownloadDone(Result<PathBuf, String>),
     GpuCapabilitiesDetected(GpuCapabilities),
+    FilePicked {
+        purpose: FilePickPurpose,
+        path: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,6 +203,7 @@ pub struct LaunchConfig {
     pub initial_file: Option<PathBuf>,
     pub autoplay: bool,
     pub start_local: bool,
+    pub start_shaded: bool,
     pub theme_override: Option<ThemeId>,
     pub lang_override: Option<Lang>,
     pub screenshot_out: Option<PathBuf>,
